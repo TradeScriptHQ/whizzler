@@ -66,6 +66,30 @@ impl Method {
     }
 }
 
+/// On macOS, `syspolicyd` caches its first-execution scan per inode.
+/// APFS `clonefile` creates a fresh inode, forcing every restored build script
+/// or proc-macro dylib to re-enter the serial ~0.4 s scan queue even on a 100%
+/// warm store hit. Hardlinking these immutable build-time executables as
+/// read-only (`0o555`) preserves the already-scanned inode while keeping
+/// user-facing output binaries writable via `clonefile`.
+#[cfg(target_os = "macos")]
+fn should_hardlink_exec(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    name.starts_with("build_script_") || name.starts_with("build-script-") || name.ends_with(".dylib")
+}
+
+#[cfg(target_os = "macos")]
+fn hard_link_exec(src: &Path, dst: &Path) -> io::Result<()> {
+    if std::env::var_os("WHIZZLER_STORE_NO_CLONE").is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let md = fs::symlink_metadata(src)?;
+    if !md.is_file() || (md.permissions().mode() & 0o111) == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(src, dst)
+}
+
 #[cfg(target_os = "macos")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     use std::ffi::{c_char, c_int};
@@ -1696,9 +1720,26 @@ impl Store {
             if !self.can_clone_from(file) && self.pack(file, sha)? {
                 return Ok(Method::Copy);
             }
+            let mut hardlinked = false;
+            #[cfg(target_os = "macos")]
+            let method = if should_hardlink_exec(file)
+                && self.with_store_parent(&tmp, || hard_link_exec(file, &tmp)).is_ok()
+            {
+                hardlinked = true;
+                Method::Clone
+            } else {
+                self.with_store_parent(&tmp, || {
+                    clone_or_copy_with_exdev(file, &tmp, || self.note_cross_device())
+                })?
+            };
+            #[cfg(not(target_os = "macos"))]
             let method = self.with_store_parent(&tmp, || {
                 clone_or_copy_with_exdev(file, &tmp, || self.note_cross_device())
             })?;
+            if hardlinked {
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o555));
+            }
             // The file may have changed since `sha` was computed: never
             // publish a blob whose bytes don't match its name.
             verified_bytes(&tmp, sha)?;
@@ -1841,18 +1882,31 @@ impl Store {
         // sibling even when another restore is running in this process.
         let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
-        let (tmp, new_file) = loop {
+        #[cfg(target_os = "macos")]
+        let want_hardlink = output.exec
+            && should_hardlink_exec(&dest)
+            && std::env::var_os("WHIZZLER_STORE_NO_CLONE").is_none();
+        #[cfg(not(target_os = "macos"))]
+        let want_hardlink = false;
+        let (tmp, new_file, hardlinked) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
+            if want_hardlink {
+                match with_parent(&tmp, || fs::hard_link(&blob, &tmp)) {
+                    Ok(()) => break (tmp, None, true),
+                    Err(e) if is_exdev(&e) => self.note_cross_device(),
+                    Err(_) => {}
+                }
+            }
             if !direct_write {
                 match with_parent(&tmp, || clone_file(&blob, &tmp)) {
-                    Ok(()) => break (tmp, None),
+                    Ok(()) => break (tmp, None, false),
                     Err(e) if is_exdev(&e) => self.note_cross_device(),
                     Err(_) => {}
                 }
             }
             match with_parent(&tmp, || fs::File::create_new(&tmp)) {
-                Ok(file) => break (tmp, Some(file)),
+                Ok(file) => break (tmp, Some(file), false),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -1911,7 +1965,8 @@ impl Store {
             {
                 store_file_metadata(&staged.tmp, Some(output.size))?;
                 let mut file = open_regular(&staged.tmp)?;
-                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                let mode = if hardlinked { 0o555 } else if output.exec { 0o755 } else { 0o644 };
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
                 file.set_modified(SystemTime::now())?;
                 // Snapshot the descriptor before reading so its stamp cannot
                 // pick up timestamps from a later write to the verified bytes.
