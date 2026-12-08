@@ -205,6 +205,7 @@ enum Requirement {
     ThreeBlocks,
     ParamPair,
     Loop,
+    LoopStore,
     HasAllocDealloc,
     HasAllocMemOp,
     HasMemOp,
@@ -297,7 +298,8 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
-            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            | "loop_idiom" | "rotate" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            "promote" => Self::LoopStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -316,7 +318,7 @@ impl Requirement {
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
             Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
-            Self::Loop => f.layout.len() < 2,
+            Self::Loop | Self::LoopStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
             _ => false,
@@ -329,6 +331,7 @@ impl Requirement {
             self,
             Self::StackSlotLoop
                 | Self::Loop
+                | Self::LoopStore
                 | Self::HasAllocDealloc
                 | Self::HasAllocMemOp
                 | Self::HasMemOp
@@ -352,6 +355,7 @@ impl Requirement {
             Self::ThreeBlocks => f.layout.len() >= 3,
             Self::ParamPair => f.layout.iter().skip(1).any(|&b| f.block_params(b).len() >= 2),
             Self::Loop => flags.unwrap().has(FuncFlags::LOOP),
+            Self::LoopStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasAllocDealloc => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::DEALLOC),
             Self::HasAllocMemOp => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::MEMOP),
             Self::HasMemOp => flags.unwrap().has(FuncFlags::MEMOP),

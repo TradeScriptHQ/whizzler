@@ -89,7 +89,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut alias: Option<AliasInfo> = None;
-    let iblock = inst_blocks(f);
+    let mut iblock: Option<Vec<Block>> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first: what they store on exit is then in the loop
     // around them, which may promote it again.
@@ -110,7 +110,10 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
             }
             let (base, off) = decompose(f, addr, i64::from(offset));
             let invariant = match base {
-                Base::Val(v) => defined_outside(f, &iblock, v, &in_loop),
+                Base::Val(v) => {
+                    let ib = iblock.get_or_insert_with(|| inst_blocks(f));
+                    defined_outside(f, ib, v, &in_loop)
+                }
                 Base::Slot(_) | Base::Sym(_) => true,
                 Base::Tls(_) | Base::Unknown => false,
             };
