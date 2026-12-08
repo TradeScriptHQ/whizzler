@@ -1935,6 +1935,7 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         "sha1c" | "sha1p" | "sha1m" => (&[V, Type::I32, V], V),
         "sha1h" => (&[Type::I32], Type::I32),
         "pmull64" => (&[Type::I64, Type::I64], V),
+        "fjcvtzs" => (&[Type::F64], Type::I32),
         _ => return false,
     };
     let scalar_ty = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {

@@ -1192,6 +1192,21 @@ fn emit_module(
             key.field(module.opts.triple.as_bytes());
             key.field(name.as_bytes());
             Some(object.with_file_name(format!("{}.bodies", key.hex())))
+        }).or_else(|| {
+            let root = crate::lto::cache_root()?;
+            let id = std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?;
+            let mut key = crate::lto::Key::new();
+            key.field(b"whizzler-dev-bodies-v1");
+            key.field(id.as_encoded_bytes());
+            key.field(module.opts.triple.as_bytes());
+            key.field(&[
+                level_number(module.opts.opt_level),
+                u8::from(module.module.decls.unwind),
+            ]);
+            key.field(name.as_bytes());
+            let dir = root.join("bodies");
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir.join(format!("{}.bodies", key.hex())))
         });
         let mut write_err: Option<std::io::Error> = None;
         let (bytes, _) = prof.generic_activity_with_arg("whizzler compile module", &*name)

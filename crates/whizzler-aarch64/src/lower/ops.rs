@@ -2228,6 +2228,19 @@ impl<'a> Lower<'a> {
             if !self.fp16 { self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: regs[0] }); }
             return Ok(());
         }
+        if name == "fjcvtzs" {
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::Raw {
+                enc: 0x1e7e_0000,
+                regs: [rd, rn, xr(0), xr(0)],
+                shifts: [0, 5, 0, 0],
+                n: 2,
+                ndef: 1,
+                tied: 0,
+            });
+            return Ok(());
+        }
         if let Some(spec) = name.strip_prefix("raw_") {
             return self.lower_a64_raw(inst, spec, args);
         }

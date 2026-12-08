@@ -309,17 +309,15 @@ impl FunctionCache {
             }
         }
         let mut prefetched = Prefetch(prefetched);
-        if !module.decls.whole_program
-            || module.decls.debug.is_some()
-            || module.defined_funcs().count() < 512
-        {
+        let min_funcs = if module.decls.whole_program { 512 } else { 32 };
+        if module.defined_funcs().count() < min_funcs {
             return None;
         }
         let d = &module.decls;
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"whizzler-fn-cache-v3");
+        common.update(b"whizzler-fn-cache-v4");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -330,7 +328,9 @@ impl FunctionCache {
                 | ((d.no_trap_after_noreturn as u8) << 2)
                 | ((d.personality.is_some() as u8) << 3)
                 | ((d.ptr_32 as u8) << 4)
-                | ((d.wasm_simd as u8) << 5);
+                | ((d.wasm_simd as u8) << 5)
+                | ((d.whole_program as u8) << 6)
+                | ((d.debug.is_some() as u8) << 7);
             w.u8(flags);
             if let Some(p) = d.personality {
                 w.varu32(p.0);
