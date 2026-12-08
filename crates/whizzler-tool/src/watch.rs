@@ -170,6 +170,19 @@ fn link_patch_dylib(objs: &[PathBuf], out_dylib: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn send_jit_patch(sock_path: &Path, jit_path: &Path) -> Result<String, String> {
+    let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
+    let msg = format!("JIT\t{}\n", jit_path.display());
+    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).map_err(|e| e.to_string())?;
+    Ok(reply.trim().to_string())
+}
+
+#[cfg(unix)]
 fn send_patch(sock_path: &Path, dylib_path: &Path, syms: &[String]) -> Result<String, String> {
     let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
         .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
@@ -334,12 +347,15 @@ pub fn cmd(args: &[String]) -> i32 {
         let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut objs = Vec::new();
+        let mut jits = Vec::new();
         let mut syms = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&patch_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".patch.o")) {
                     objs.push(p);
+                } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".patch.jit")) {
+                    jits.push(p);
                 } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".patch.syms")) {
                     if let Ok(text) = std::fs::read_to_string(&p) {
                         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -353,6 +369,35 @@ pub fn cmd(args: &[String]) -> i32 {
             eprintln!("whizzler watch: no hot-patchable functions changed ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
             let _ = std::fs::remove_dir_all(&patch_dir);
             continue;
+        }
+
+        // Fast path: load .patch.jit directly into MAP_JIT memory (no clang, no dlopen/syspolicyd!).
+        if !jits.is_empty() && jits.len() == objs.len() {
+            let t_jit = Instant::now();
+            let mut all_ok = true;
+            let mut total_patched = 0usize;
+            for jp in &jits {
+                match send_jit_patch(&sock_path, jp) {
+                    Ok(reply) if reply.starts_with("OK ") => {
+                        total_patched += reply[3..].trim().parse::<usize>().unwrap_or(0);
+                    }
+                    other => {
+                        eprintln!("whizzler watch: MAP_JIT fallback ({other:?}), using .dylib");
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok && total_patched > 0 {
+                eprintln!(
+                    "whizzler watch: hot-patched via MAP_JIT (OK {total_patched}) in {:.0} ms (rustc {:.0} ms, jit {:.1} ms)",
+                    t0.elapsed().as_secs_f64() * 1e3,
+                    compile_ms,
+                    t_jit.elapsed().as_secs_f64() * 1e3
+                );
+                let _ = std::fs::remove_dir_all(&patch_dir);
+                continue;
+            }
         }
 
         let t_link = Instant::now();

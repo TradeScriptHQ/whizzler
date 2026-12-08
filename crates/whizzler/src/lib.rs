@@ -476,8 +476,152 @@ fn emit_hotpatch_object(
     let seq = HOTPATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let stem = format!("{}-{seq}", std::process::id());
     let _ = std::fs::write(dir.join(format!("{stem}.patch.o")), bytes);
-    let _ = std::fs::write(dir.join(format!("{stem}.patch.syms")), exported.join("
-"));
+    let _ = std::fs::write(dir.join(format!("{stem}.patch.syms")), exported.join("\n"));
+    if triple.arch == codegen::Arch::Aarch64
+        && let Some(jit_bytes) = build_jit_patch_bundle(&patch_decls, &dirty_funcs, &keep_data)
+    {
+        let _ = std::fs::write(dir.join(format!("{stem}.patch.jit")), jit_bytes);
+    }
+}
+
+fn build_jit_patch_bundle(
+    decls: &ir::ModuleDecls,
+    funcs: &[(ir::FuncId, CompiledFunction)],
+    keep_data: &[bool],
+) -> Option<Vec<u8>> {
+    use codegen::{RelocKind, RelocTarget};
+    use std::collections::HashMap;
+
+    let mut func_index: HashMap<ir::FuncId, u32> = HashMap::new();
+    for (i, (id, _)) in funcs.iter().enumerate() {
+        func_index.insert(*id, i as u32);
+    }
+    let mut kept_datas: Vec<ir::DataId> = Vec::new();
+    let mut data_index: HashMap<ir::DataId, u32> = HashMap::new();
+    for (i, &k) in keep_data.iter().enumerate() {
+        if k {
+            let id = ir::DataId::new(i);
+            data_index.insert(id, kept_datas.len() as u32);
+            kept_datas.push(id);
+        }
+    }
+    let mut ext_syms: Vec<String> = Vec::new();
+    let mut ext_index: HashMap<String, u32> = HashMap::new();
+    let mut intern_ext = |name: &str| -> u32 {
+        let clean = name;
+        if let Some(&idx) = ext_index.get(clean) {
+            return idx;
+        }
+        let idx = ext_syms.len() as u32;
+        ext_syms.push(clean.to_string());
+        ext_index.insert(clean.to_string(), idx);
+        idx
+    };
+
+    let mut fn_relocs: Vec<Vec<(u32, u8, u8, u32, i64)>> = Vec::with_capacity(funcs.len());
+    for (_, cf) in funcs {
+        let mut out = Vec::with_capacity(cf.relocs.len());
+        for r in &cf.relocs {
+            let kind: u8 = match r.kind {
+                RelocKind::Arm64Call26 => 1,
+                RelocKind::Arm64Page21 => 2,
+                RelocKind::Arm64PageOff12 => 3,
+                RelocKind::Arm64GotPage21 => 4,
+                RelocKind::Arm64GotPageOff12 => 5,
+                RelocKind::Abs64 => 6,
+                _ => return None,
+            };
+            let (t_kind, t_idx): (u8, u32) = match r.target {
+                RelocTarget::Func(f) => {
+                    if let Some(&idx) = func_index.get(&f) {
+                        (0, idx)
+                    } else {
+                        (2, intern_ext(&decls.func(f).name))
+                    }
+                }
+                RelocTarget::Data(d) => {
+                    if let Some(&idx) = data_index.get(&d) {
+                        (1, idx)
+                    } else {
+                        (2, intern_ext(&decls.data(d).name))
+                    }
+                }
+                RelocTarget::LibCall(lc) => (2, intern_ext(lc.symbol_name())),
+                _ => return None,
+            };
+            out.push((r.offset, kind, t_kind, t_idx, r.addend));
+        }
+        fn_relocs.push(out);
+    }
+
+    let mut data_relocs: Vec<Vec<(u32, u8, u32, i64)>> = Vec::with_capacity(kept_datas.len());
+    for &did in &kept_datas {
+        let d = decls.data(did);
+        let mut out = Vec::with_capacity(d.relocs.len());
+        for r in &d.relocs {
+            let (t_kind, t_idx): (u8, u32) = match r.target {
+                ir::Symbol::Func(f) => {
+                    if let Some(&idx) = func_index.get(&f) {
+                        (0, idx)
+                    } else {
+                        (2, intern_ext(&decls.func(f).name))
+                    }
+                }
+                ir::Symbol::Data(dep) => {
+                    if let Some(&idx) = data_index.get(&dep) {
+                        (1, idx)
+                    } else {
+                        (2, intern_ext(&decls.data(dep).name))
+                    }
+                }
+            };
+            out.push((r.offset, t_kind, t_idx, r.addend));
+        }
+        data_relocs.push(out);
+    }
+
+    let mut buf = Vec::with_capacity(4096);
+    buf.extend_from_slice(b"WJ1\0");
+    buf.extend_from_slice(&(funcs.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(kept_datas.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(ext_syms.len() as u32).to_le_bytes());
+    for sym in &ext_syms {
+        buf.extend_from_slice(&(sym.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sym.as_bytes());
+    }
+    for (di, &did) in kept_datas.iter().enumerate() {
+        let d = decls.data(did);
+        buf.extend_from_slice(&(d.align.max(1) as u32).to_le_bytes());
+        buf.extend_from_slice(&(d.bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&d.bytes);
+        let rels = &data_relocs[di];
+        buf.extend_from_slice(&(rels.len() as u32).to_le_bytes());
+        for &(off, tk, ti, add) in rels {
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.push(tk);
+            buf.extend_from_slice(&ti.to_le_bytes());
+            buf.extend_from_slice(&add.to_le_bytes());
+        }
+    }
+    for (fi, (fid, cf)) in funcs.iter().enumerate() {
+        let d = decls.func(*fid);
+        let is_export = u8::from(d.linkage == ir::Linkage::Export && d.name.starts_with("__whizzler_hp_"));
+        buf.extend_from_slice(&(d.name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(d.name.as_bytes());
+        buf.push(is_export);
+        buf.extend_from_slice(&(cf.code.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cf.code);
+        let rels = &fn_relocs[fi];
+        buf.extend_from_slice(&(rels.len() as u32).to_le_bytes());
+        for &(off, kind, tk, ti, add) in rels {
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.push(kind);
+            buf.push(tk);
+            buf.extend_from_slice(&ti.to_le_bytes());
+            buf.extend_from_slice(&add.to_le_bytes());
+        }
+    }
+    Some(buf)
 }
 
 /// Compiles every defined function of `module` (in parallel when worth it).
