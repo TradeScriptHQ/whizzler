@@ -34,6 +34,7 @@ mod self_update;
 mod sha256;
 mod store;
 mod timings;
+mod watch;
 mod wrapper;
 
 use std::process::{Command, ExitCode};
@@ -147,6 +148,7 @@ fn main() -> ExitCode {
         }
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
+        Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
         Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
             let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
             return child_exit_code(timings::cmd(&args));

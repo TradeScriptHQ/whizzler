@@ -370,6 +370,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "whizzler-hotpatch"
+version = "0.1.3"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "whizzler-ir"
 version = "0.1.3"
 dependencies = [

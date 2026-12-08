@@ -215,11 +215,16 @@ pub fn compile_module_hooked(
     }
     lap("prepare");
     let started = phase_start();
-    let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
+    let (funcs, dirty, mut stats) = compile_functions_tracked(&*isa, &module, opts.threads)?;
     lap("codegen");
     let object_opts = whizzler_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
     let obj = whizzler_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
+    if let Ok(patch_dir) = std::env::var("WHIZZLER_HOTPATCH_DIR")
+        && !patch_dir.is_empty()
+    {
+        emit_hotpatch_object(&patch_dir, isa.triple(), &module.decls, &funcs, &dirty);
+    }
     add_phase_time(&CODEGEN_NANOS, started);
     lap("object");
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
@@ -385,6 +390,67 @@ pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
 impl CompileStats {
 }
 
+static HOTPATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn emit_hotpatch_object(
+    patch_dir: &str,
+    triple: &codegen::Triple,
+    decls: &ir::ModuleDecls,
+    funcs: &[(ir::FuncId, CompiledFunction)],
+    dirty: &[bool],
+) {
+    let mut keep = vec![false; decls.funcs.len()];
+    let mut work: Vec<ir::FuncId> = Vec::new();
+    let mut exported: Vec<&str> = Vec::new();
+    let by_id: std::collections::HashMap<ir::FuncId, usize> =
+        funcs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+
+    for ((id, _), &is_dirty) in funcs.iter().zip(dirty.iter()) {
+        if !is_dirty {
+            continue;
+        }
+        let d = decls.func(*id);
+        if d.linkage == ir::Linkage::Export && d.name.starts_with("__whizzler_hp_") {
+            keep[id.index()] = true;
+            work.push(*id);
+            exported.push(d.name.as_str());
+        }
+    }
+    if exported.is_empty() {
+        return;
+    }
+    // Include any local helpers transitively called by the hot-patched functions.
+    while let Some(id) = work.pop() {
+        let Some(&idx) = by_id.get(&id) else { continue };
+        for r in &funcs[idx].1.relocs {
+            if let codegen::RelocTarget::Func(callee) = r.target
+                && !keep[callee.index()]
+                && by_id.contains_key(&callee)
+                && decls.func(callee).linkage == ir::Linkage::Local
+            {
+                keep[callee.index()] = true;
+                work.push(callee);
+            }
+        }
+    }
+    let dirty_funcs: Vec<(ir::FuncId, CompiledFunction)> = funcs
+        .iter()
+        .filter(|(id, _)| keep[id.index()])
+        .map(|(id, cf)| (*id, cf.clone()))
+        .collect();
+    let opts = whizzler_object::ObjectOptions { unwind_info: true, fold_identical: false };
+    let Ok(bytes) = whizzler_object::write_object(triple, decls, &dirty_funcs, &opts) else {
+        return;
+    };
+    let dir = std::path::Path::new(patch_dir);
+    let _ = std::fs::create_dir_all(dir);
+    let seq = HOTPATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("{}-{seq}", std::process::id());
+    let _ = std::fs::write(dir.join(format!("{stem}.patch.o")), bytes);
+    let _ = std::fs::write(dir.join(format!("{stem}.patch.syms")), exported.join("
+"));
+}
+
 /// Compiles every defined function of `module` (in parallel when worth it).
 /// Results are in `FuncId` order.
 pub fn compile_functions(
@@ -392,17 +458,23 @@ pub fn compile_functions(
     module: &ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let (funcs, _, stats) = compile_functions_tracked(isa, module, threads)?;
+    Ok((funcs, stats))
+}
+
+fn compile_functions_tracked(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    threads: usize,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, Vec<bool>, CompileStats), Error> {
     let work: Vec<(ir::FuncId, &ir::Function)> = module.defined_funcs().collect();
     let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
     let total: usize = sizes.iter().sum();
-    // 0: what the process was given (see `ir::threads`), which can grow
-    // while the functions are compiled.
     let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
-    // Small modules don't pay thread start-up (~20-50us per thread).
     let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
+    let mut out: Vec<Option<Result<(CompiledFunction, bool), CodegenError>>> = (0..work.len()).map(|_| None).collect();
     let cache = isa.cache_features().and_then(|features| {
         ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
     });
@@ -411,13 +483,13 @@ pub fn compile_functions(
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
         if let (Some(c), Some(key)) = (&cache, key)
             && let Some(compiled) = c.restore(id, key) {
-            return Ok(compiled);
+            return Ok((compiled, false));
         }
         let compiled = isa.compile_function(decls, f, ctx)?;
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }
-        Ok(compiled)
+        Ok((compiled, true))
     };
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
@@ -425,7 +497,6 @@ pub fn compile_functions(
             *result = Some(compile(k, &mut ctx));
         }
     } else {
-        // Biggest functions first for better load balance.
         let mut order: Vec<usize> = (0..work.len()).collect();
         order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
         let next = AtomicUsize::new(0);
@@ -453,11 +524,13 @@ pub fn compile_functions(
         }
     }
     let mut funcs = Vec::with_capacity(work.len());
+    let mut dirty = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
-        let cf = r.unwrap()?;
+        let (cf, is_dirty) = r.unwrap()?;
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
+        dirty.push(is_dirty);
     }
     if let Some(c) = cache { c.publish(); }
-    Ok((funcs, stats))
+    Ok((funcs, dirty, stats))
 }
