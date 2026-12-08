@@ -1709,7 +1709,7 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         // Where `whizzler timings` collects events.
         "WHIZZLER_TIMINGS_LOG",
         // Where `whizzler watch` collects changed-function patch objects.
-        "WHIZZLER_HOTPATCH_DIR",
+        "WHIZZLER_HOTPATCH_DIR", "WHIZZLER_WATCH_RECORD",
     ];
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {

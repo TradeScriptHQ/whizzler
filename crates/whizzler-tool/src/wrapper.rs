@@ -1898,7 +1898,52 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
 /// Why a unit that can run the `clippy::cargo` lints is not stored.
 const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
+fn record_watch_invocation(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) {
+    let Ok(record_path) = std::env::var("WHIZZLER_WATCH_RECORD") else { return };
+    if record_path.is_empty() {
+        return;
+    }
+    let is_bin = args.windows(2).any(|w| w[0] == "--crate-type" && w[1] == "bin");
+    if !is_bin {
+        return;
+    }
+    let mut full_args: Vec<String> = Vec::with_capacity(compiler.len() + args.len() + extra.len());
+    full_args.extend_from_slice(&compiler[1..]);
+    full_args.extend_from_slice(args);
+    full_args.extend_from_slice(extra);
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            (k.starts_with("CARGO_") && k != "CARGO_MAKEFLAGS")
+                || k == "__WHIZZLER_LTO_CACHE"
+                || k == "__WHIZZLER_LTO_CACHE_ID"
+                || k == "OUT_DIR"
+                || k == "TARGET"
+                || k == "OPT_LEVEL"
+                || k == "PROFILE"
+                || k == "LD_LIBRARY_PATH"
+                || k == "DYLD_FALLBACK_LIBRARY_PATH"
+        })
+        .collect();
+    if bootstrap {
+        env_pairs.push(("RUSTC_BOOTSTRAP".to_string(), "1".to_string()));
+    }
+    if let Some(sdk) = sdkroot {
+        env_pairs.push(("SDKROOT".to_string(), sdk.to_string()));
+    }
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let payload = serde_json::json!({
+        "cwd": cwd,
+        "program": compiler[0],
+        "args": full_args,
+        "env": env_pairs,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(&record_path, bytes);
+    }
+}
+
 fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
+    record_watch_invocation(compiler, args, extra, sdkroot, bootstrap);
     let mut cmd = Command::new(&compiler[0]);
     cmd.args(&compiler[1..]).args(args).args(extra);
     if bootstrap {

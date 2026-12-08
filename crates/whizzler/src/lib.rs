@@ -438,8 +438,37 @@ fn emit_hotpatch_object(
         .filter(|(id, _)| keep[id.index()])
         .map(|(id, cf)| (*id, cf.clone()))
         .collect();
+    // Prune DataDecls not transitively referenced by dirty_funcs so unrelated
+    // vtables/closures in the same CGU don't pull missing local symbols into patch.o.
+    let mut keep_data = vec![false; decls.datas.len()];
+    let mut data_work: Vec<ir::DataId> = Vec::new();
+    for (_, cf) in &dirty_funcs {
+        for r in &cf.relocs {
+            if let codegen::RelocTarget::Data(d) = r.target && !keep_data[d.index()] {
+                keep_data[d.index()] = true;
+                data_work.push(d);
+            }
+        }
+    }
+    while let Some(d) = data_work.pop() {
+        for r in &decls.data(d).relocs {
+            if let ir::Symbol::Data(dep) = r.target && !keep_data[dep.index()] {
+                keep_data[dep.index()] = true;
+                data_work.push(dep);
+            }
+        }
+    }
+    let mut patch_decls = decls.clone();
+    for (i, d) in patch_decls.datas.iter_mut().enumerate() {
+        if !keep_data[i] {
+            d.linkage = ir::Linkage::Import;
+            d.bytes.clear();
+            d.relocs.clear();
+            d.used = false;
+        }
+    }
     let opts = whizzler_object::ObjectOptions { unwind_info: true, fold_identical: false };
-    let Ok(bytes) = whizzler_object::write_object(triple, decls, &dirty_funcs, &opts) else {
+    let Ok(bytes) = whizzler_object::write_object(triple, &patch_decls, &dirty_funcs, &opts) else {
         return;
     };
     let dir = std::path::Path::new(patch_dir);

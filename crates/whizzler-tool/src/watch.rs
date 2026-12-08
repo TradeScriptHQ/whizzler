@@ -1,16 +1,49 @@
 //! `whizzler watch`: live function hot-patching loop.
 //!
-//! 1. Builds the target binary once with exported dynamic symbols.
+//! 1. Builds the target binary once with exported dynamic symbols and records the
+//!    leaf crate's exact `rustc` invocation via `WHIZZLER_WATCH_RECORD`.
 //! 2. Launches the binary with `WHIZZLER_HOTPATCH_SOCK` pointing to a Unix socket.
-//! 3. Watches `.rs` files under `src/`; on save, rebuilds with `WHIZZLER_HOTPATCH_DIR`,
-//!    links any emitted `.patch.o` files into a tiny `.dylib`/`.so`, and sends the
-//!    patch path + symbol list over the socket so the running process hot-swaps them live.
+//! 3. Watches `.rs` files under `src/`; on save, replays `rustc` directly with
+//!    `--emit=obj` (skipping Cargo startup AND full binary linking), links any
+//!    emitted `.patch.o` files into a tiny `.dylib`/`.so`, and sends the patch
+//!    path + symbol list over the socket so the running process hot-swaps live.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
+
+struct RecordedRustc {
+    cwd: String,
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl RecordedRustc {
+    fn from_json(bytes: &[u8]) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let cwd = v.get("cwd")?.as_str()?.to_string();
+        let program = v.get("program")?.as_str()?.to_string();
+        let args = v
+            .get("args")?
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
+        let env = v
+            .get("env")?
+            .as_array()?
+            .iter()
+            .filter_map(|pair| {
+                let a = pair.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+            })
+            .collect();
+        Some(Self { cwd, program, args, env })
+    }
+}
 
 fn usage() -> i32 {
     eprintln!(
@@ -53,7 +86,6 @@ fn find_binary(crate_dir: &Path, bin_name: Option<&str>, release: bool) -> Optio
         let p = profile_dir.join(name);
         return p.is_file().then_some(p);
     }
-    // Infer default package name from Cargo.toml.
     let toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     for line in toml.lines() {
         let line = line.trim();
@@ -66,6 +98,52 @@ fn find_binary(crate_dir: &Path, bin_name: Option<&str>, release: bool) -> Optio
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn replay_rustc_patch(rec: &RecordedRustc, patch_dir: &Path) -> Result<(), i32> {
+    let obj_out = patch_dir.join("obj");
+    let _ = std::fs::create_dir_all(&obj_out);
+
+    let mut args = Vec::with_capacity(rec.args.len());
+    let mut i = 0;
+    while i < rec.args.len() {
+        let a = &rec.args[i];
+        if a.starts_with("--emit=") {
+            // Skip linking completely: only emit object code (which triggers WHIZZLER_HOTPATCH_DIR).
+            args.push("--emit=obj".to_string());
+            i += 1;
+        } else if a == "--emit" {
+            args.push("--emit=obj".to_string());
+            i += 2;
+        } else if a == "--out-dir" {
+            args.push("--out-dir".to_string());
+            args.push(obj_out.to_string_lossy().into_owned());
+            i += 2;
+        } else if a.starts_with("--out-dir=") {
+            args.push(format!("--out-dir={}", obj_out.display()));
+            i += 1;
+        } else if a.starts_with("--error-format=") || a.starts_with("--json=") {
+            i += 1;
+        } else if a == "--error-format" || a == "--json" {
+            i += 2;
+        } else {
+            args.push(a.clone());
+            i += 1;
+        }
+    }
+
+    let mut cmd = Command::new(&rec.program);
+    if !rec.cwd.is_empty() {
+        cmd.current_dir(&rec.cwd);
+    }
+    cmd.args(&args);
+    for (k, v) in &rec.env {
+        cmd.env(k, v);
+    }
+    cmd.env("WHIZZLER_HOTPATCH_DIR", patch_dir);
+    let status = cmd.status().map_err(|_| 1)?;
+    if status.success() { Ok(()) } else { Err(status.code().unwrap_or(1)) }
 }
 
 #[cfg(unix)]
@@ -151,7 +229,11 @@ pub fn cmd(args: &[String]) -> i32 {
         }
     };
 
-    let build_once = |patch_dir: Option<&Path>| -> Result<(), i32> {
+    let pid = std::process::id();
+    let record_path = std::env::temp_dir().join(format!("whizzler-watch-cmd-{pid}.json"));
+    let _ = std::fs::remove_file(&record_path);
+
+    let build_once = |patch_dir: Option<&Path>, record: bool| -> Result<(), i32> {
         let mut c = Command::new(&exe);
         c.current_dir(&crate_dir);
         c.arg("build");
@@ -174,6 +256,9 @@ pub fn cmd(args: &[String]) -> i32 {
             rustflags.push_str(export_flag);
         }
         c.env("RUSTFLAGS", rustflags);
+        if record {
+            c.env("WHIZZLER_WATCH_RECORD", &record_path);
+        }
         if let Some(dir) = patch_dir {
             c.env("WHIZZLER_HOTPATCH_DIR", dir);
         }
@@ -182,15 +267,22 @@ pub fn cmd(args: &[String]) -> i32 {
     };
 
     eprintln!("whizzler watch: initial build...");
-    if let Err(code) = build_once(None) {
+    if let Err(code) = build_once(None, true) {
         return code;
     }
+    let recorded: Option<RecordedRustc> = std::fs::read(&record_path)
+        .ok()
+        .and_then(|b| RecordedRustc::from_json(&b));
+    let _ = std::fs::remove_file(&record_path);
+    if recorded.is_some() {
+        eprintln!("whizzler watch: direct rustc fast-path active (skipping cargo + full link on edits)");
+    }
+
     let Some(bin_path) = find_binary(&crate_dir, bin_name.as_deref(), release) else {
         eprintln!("whizzler watch: could not locate built binary (pass --bin NAME)");
         return 1;
     };
 
-    let pid = std::process::id();
     let sock_path = std::env::temp_dir().join(format!("whizzler-hp-{pid}.sock"));
     let _ = std::fs::remove_file(&sock_path);
 
@@ -219,7 +311,7 @@ pub fn cmd(args: &[String]) -> i32 {
             let _ = std::fs::remove_file(&sock_path);
             return status.code().unwrap_or(0);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
         let now = snapshot_rs_files(&src_dir);
         if now == prev {
             continue;
@@ -230,10 +322,16 @@ pub fn cmd(args: &[String]) -> i32 {
         let patch_dir = std::env::temp_dir().join(format!("whizzler-patch-{pid}-{patch_gen}"));
         let _ = std::fs::remove_dir_all(&patch_dir);
 
-        if build_once(Some(&patch_dir)).is_err() {
+        let compile_res = if let Some(ref rec) = recorded {
+            replay_rustc_patch(rec, &patch_dir)
+        } else {
+            build_once(Some(&patch_dir), false)
+        };
+        if compile_res.is_err() {
             eprintln!("whizzler watch: build failed, waiting for next edit...");
             continue;
         }
+        let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut objs = Vec::new();
         let mut syms = Vec::new();
@@ -269,8 +367,9 @@ pub fn cmd(args: &[String]) -> i32 {
         match send_patch(&sock_path, &dylib, &syms) {
             Ok(reply) => {
                 eprintln!(
-                    "whizzler watch: hot-patched ({reply}) in {:.0} ms (link {:.1} ms)",
+                    "whizzler watch: hot-patched ({reply}) in {:.0} ms (rustc {:.0} ms, link {:.1} ms)",
                     t0.elapsed().as_secs_f64() * 1e3,
+                    compile_ms,
                     link_ms
                 );
             }
