@@ -671,6 +671,16 @@ pub(crate) fn stub() -> Option<String> {
     STUB.lock().unwrap().clone()
 }
 
+/// Clear per-invocation LTO caches between resident daemon compilations.
+pub(crate) fn reset_state() {
+    if let Ok(mut g) = STUB.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = PREFETCH.lock() {
+        *g = None;
+    }
+}
+
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
     auto()

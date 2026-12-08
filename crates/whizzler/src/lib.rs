@@ -246,6 +246,38 @@ pub fn compile_module_hooked(
     Ok((obj, stats))
 }
 
+/// Fast hot-patch-only compilation path used by `whizzlerd` inside `after_analysis`:
+/// optimizes and compiles only the hot-patch module and writes `.patch.jit`/`.patch.o`/`.patch.syms`,
+/// completely skipping full-crate object emission.
+pub fn compile_hotpatch_module(
+    mut module: ir::Module,
+    opts: &CompileOptions,
+    patch_dir: &str,
+) -> Result<(), Error> {
+    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
+    if opts.verify {
+        ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
+    }
+    whizzler_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, None, &opts.triple, opts.inline_policy);
+    if opts.verify {
+        ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
+    }
+    if module.decls.unwind {
+        for body in module.bodies.iter_mut().flatten() {
+            ir::unwind::split_unwind_edges(body);
+        }
+    }
+    if let Some(sa) = &opts.system_alloc {
+        call_system_allocator(&mut module, sa);
+    }
+    for (from, to) in &opts.import_redirects {
+        module.decls.redirect_import(from, to);
+    }
+    let (funcs, dirty, _stats) = compile_functions_tracked(&*isa, &module, opts.threads)?;
+    emit_hotpatch_object(patch_dir, isa.triple(), &module.decls, &funcs, &dirty);
+    Ok(())
+}
+
 /// Emit the stub after the sidecar writer supplies its content-dependent
 /// symbol. The archive and the sidecar can then be checked as a pair.
 pub fn compile_module_deferred_with_marker(

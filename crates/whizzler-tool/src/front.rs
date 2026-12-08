@@ -3186,14 +3186,27 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         }
         installed.push((dest, tc, marker));
     }
-    let bin_step = || -> std::io::Result<()> {
+    let bin_step = || -> std::io::Result<Option<PathBuf>> {
         store::create_private_dir_all(&bin_dir)?;
-        install_binary(&std::env::current_exe()?, &bin)
+        let exe = std::env::current_exe()?;
+        install_binary(&exe, &bin)?;
+        let daemon_name = format!("whizzlerd{}", std::env::consts::EXE_SUFFIX);
+        let installed_daemon = if let Some(src_daemon) = exe.parent().map(|d| d.join(&daemon_name)).filter(|p| p.is_file()) {
+            let dest_daemon = bin_dir.join(&daemon_name);
+            install_binary(&src_daemon, &dest_daemon)?;
+            Some(dest_daemon)
+        } else {
+            None
+        };
+        Ok(installed_daemon)
     };
-    if let Err(e) = bin_step() {
-        eprintln!("whizzler: setup failed: {e}");
-        return 1;
-    }
+    let installed_daemon = match bin_step() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("whizzler: setup failed: {e}");
+            return 1;
+        }
+    };
     for (dest, tc, marker) in &installed {
         println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
         match &marker.toolchain {
@@ -3207,6 +3220,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
     }
     println!("whizzler      {}", bin.display());
+    if let Some(d) = installed_daemon {
+        println!("whizzlerd     {}", d.display());
+    }
     for check in [crate::doctor::whizzler_on_path(), crate::doctor::ccache()].into_iter().flatten() {
         println!("{check}");
     }

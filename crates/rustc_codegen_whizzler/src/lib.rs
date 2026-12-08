@@ -72,6 +72,83 @@ use rustc_target::spec::{Arch, Env, Os};
 
 pub struct WhizzlerCodegenBackend;
 
+/// Reset per-invocation static caches before starting another compilation inside
+/// a resident `whizzlerd` daemon process.
+pub fn reset_daemon_state() {
+    driver::reset_state();
+    lto::reset_state();
+}
+
+/// Fast-path hot-patch compilation called from `whizzlerd`'s `Callbacks::after_analysis`.
+/// Returns `Ok(true)` if hot-patch bundles were emitted directly (caller may return
+/// `Compilation::Stop`), or `Ok(false)` to fall back to normal full codegen.
+pub fn compile_hotpatch_direct(tcx: TyCtxt<'_>, patch_dir: &str) -> Result<bool, String> {
+    driver::compile_hotpatch_direct(tcx, patch_dir)
+}
+
+/// In-memory `.rmeta` cache for `whizzlerd`: avoids re-opening, parsing `ar`
+/// archives, and remapping `std` + dependency metadata on every hot-patch edit.
+/// Keyed by `(path, mtime, file_len)` so rebuilt dependencies invalidate cleanly.
+struct CachingMetadataLoader;
+
+type RmetaKey = (std::path::PathBuf, Option<std::time::SystemTime>, u64);
+
+fn rmeta_cache() -> &'static std::sync::RwLock<rustc_hash::FxHashMap<RmetaKey, std::sync::Arc<Vec<u8>>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<rustc_hash::FxHashMap<RmetaKey, std::sync::Arc<Vec<u8>>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(rustc_hash::FxHashMap::default()))
+}
+
+impl CachingMetadataLoader {
+    fn load_cached(
+        path: &std::path::Path,
+        loader: impl FnOnce() -> Result<rustc_data_structures::owned_slice::OwnedSlice, String>,
+    ) -> Result<rustc_data_structures::owned_slice::OwnedSlice, String> {
+        let key = std::fs::metadata(path)
+            .ok()
+            .map(|m| (path.to_path_buf(), m.modified().ok(), m.len()));
+        if let Some(ref k) = key
+            && let Ok(guard) = rmeta_cache().read()
+            && let Some(bytes) = guard.get(k)
+        {
+            return Ok(rustc_data_structures::owned_slice::slice_owned(
+                std::sync::Arc::clone(bytes),
+                |v| v.as_slice(),
+            ));
+        }
+        let slice = loader()?;
+        if let Some(k) = key {
+            let arc = std::sync::Arc::new(slice.to_vec());
+            if let Ok(mut guard) = rmeta_cache().write() {
+                guard.insert(k, std::sync::Arc::clone(&arc));
+            }
+            return Ok(rustc_data_structures::owned_slice::slice_owned(arc, |v| v.as_slice()));
+        }
+        Ok(slice)
+    }
+}
+
+impl rustc_metadata::creader::MetadataLoader for CachingMetadataLoader {
+    fn get_rlib_metadata(
+        &self,
+        target: &rustc_target::spec::Target,
+        path: &std::path::Path,
+    ) -> Result<rustc_data_structures::owned_slice::OwnedSlice, String> {
+        let inner = rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
+        Self::load_cached(path, || inner.get_rlib_metadata(target, path))
+    }
+
+    fn get_dylib_metadata(
+        &self,
+        target: &rustc_target::spec::Target,
+        path: &std::path::Path,
+    ) -> Result<rustc_data_structures::owned_slice::OwnedSlice, String> {
+        let inner = rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
+        Self::load_cached(path, || inner.get_dylib_metadata(target, path))
+    }
+}
+
 /// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
 /// or `x86_64-pc-windows-msvc`).
 /// The imports `llvm.wasm.memory.size.i32` and `llvm.wasm.memory.grow.i32`
@@ -111,6 +188,10 @@ pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) ->
 impl CodegenBackend for WhizzlerCodegenBackend {
     fn name(&self) -> &'static str {
         "whizzler"
+    }
+
+    fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
+        Box::new(CachingMetadataLoader)
     }
 
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {

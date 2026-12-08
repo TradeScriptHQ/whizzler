@@ -206,8 +206,10 @@ version = "0.1.3"
 dependencies = [
  "ar_archive_writer",
  "blake3",
+ "libc",
  "object 0.37.3",
  "rustc-hash",
+ "serde_json",
  "smallvec",
  "whizzler",
  "whizzler-ir",

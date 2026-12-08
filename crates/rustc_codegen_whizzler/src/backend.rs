@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use whizzler::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use whizzler::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, TlsModel, TlsOptions, compile_hotpatch_module, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// Whether whizzler has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]

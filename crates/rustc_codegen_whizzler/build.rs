@@ -12,11 +12,27 @@ fn rustc_minor_version() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+fn rustc_sysroot() -> Option<String> {
+    let rustc = std::env::var_os("RUSTC")?;
+    let out = std::process::Command::new(rustc).args(["--print", "sysroot"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(whizzler_sectioned_std)");
     println!("cargo::rustc-check-cfg=cfg(whizzler_rustc_1_102)");
     println!("cargo::rerun-if-changed=build.rs");
     if rustc_minor_version().is_some_and(|v| v >= (1, 102)) {
         println!("cargo::rustc-cfg=whizzler_rustc_1_102");
+    }
+    if cfg!(unix)
+        && let Some(sysroot) = rustc_sysroot()
+    {
+        println!("cargo::rustc-link-arg-bin=whizzlerd=-Wl,-rpath,{sysroot}/lib");
     }
 }

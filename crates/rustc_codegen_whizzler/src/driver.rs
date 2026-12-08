@@ -101,8 +101,118 @@ impl WhizzlerModule {
     }
 }
 
+/// Direct hot-patch lowering & emission called from `whizzlerd`'s `after_analysis`.
+/// Lowers only `__whizzler_hp_*` functions and their transitive local/generic callees,
+/// skipping full-crate monomorphization, CGU partitioning, coordinator threads,
+/// full-crate `.o` emission, and `link`.
+///
+/// Fails closed: returns `Ok(false)` (falling back to full `rustc` codegen) if inline
+/// assembly, naked functions, or unresolvable items are encountered.
+pub(crate) fn compile_hotpatch_direct(tcx: TyCtxt<'_>, patch_dir: &str) -> Result<bool, String> {
+    use rustc_middle::ty::{Instance, InstanceKind};
+
+    if tcx.dcx().has_errors().is_some() {
+        return Err("compilation had errors".to_string());
+    }
+
+    let mut roots: Vec<Instance<'_>> = Vec::new();
+    for &local_def_id in tcx.mir_keys(()) {
+        let def_id = local_def_id.to_def_id();
+        let attrs = tcx.codegen_fn_attrs(def_id);
+        let Some(sym) = attrs.symbol_name else { continue };
+        if !sym.as_str().starts_with("__whizzler_hp_") {
+            continue;
+        }
+        if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+            return Ok(false);
+        }
+        roots.push(Instance::mono(tcx, def_id));
+    }
+    if roots.is_empty() {
+        return Ok(true);
+    }
+
+    let mut mcx = ModuleCx::new(tcx);
+    let mut lowered: FxHashSet<Instance<'_>> = FxHashSet::default();
+    let mut worklist: Vec<Instance<'_>> = Vec::new();
+
+    for inst in roots {
+        let attrs = tcx.codegen_instance_attrs(inst.def);
+        mcx.declare_instance_with_attrs(inst, crate::backend::ir::Linkage::Export, &attrs);
+        lowered.insert(inst);
+        worklist.push(inst);
+    }
+
+    while let Some(inst) = worklist.pop() {
+        crate::base::codegen_fn(&mut mcx, inst);
+        if !mcx.asm.is_empty() {
+            return Ok(false);
+        }
+        // Check if lowering `inst` referenced any local, generic, or shim callees
+        // that must also be defined inside the hot-patch bundle.
+        let pending: Vec<(Instance<'_>, crate::backend::ir::FuncId)> = mcx
+            .instances
+            .iter()
+            .filter_map(|(&callee, &fid)| {
+                if lowered.contains(&callee) {
+                    return None;
+                }
+                if matches!(callee.def, InstanceKind::Virtual(..)) {
+                    return None;
+                }
+                let def_id = callee.def_id();
+                if tcx.is_foreign_item(def_id) {
+                    return None;
+                }
+                let is_local_or_generic = def_id.is_local()
+                    || !callee.args.is_empty()
+                    || matches!(callee.def, InstanceKind::Shim(_));
+                if !is_local_or_generic {
+                    return None;
+                }
+                // Only lower if MIR is actually available for this instance.
+                if matches!(callee.def, InstanceKind::Item(_)) && !tcx.is_mir_available(def_id) {
+                    return None;
+                }
+                Some((callee, fid))
+            })
+            .collect();
+
+        for (callee, fid) in pending {
+            let attrs = tcx.codegen_instance_attrs(callee.def);
+            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                return Ok(false);
+            }
+            mcx.module.decls.funcs[fid.index()].linkage = crate::backend::ir::Linkage::Local;
+            lowered.insert(callee);
+            worklist.push(callee);
+        }
+    }
+
+    mcx.finalize_constants();
+    let opts = compile_options(tcx);
+    crate::backend::compile_hotpatch_module(mcx.module, &opts, patch_dir)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// The CGUs lowered by [`lower_ahead`], until rustc asks for them.
 static LOWERED: std::sync::Mutex<Option<FxHashMap<Symbol, WhizzlerModule>>> = std::sync::Mutex::new(None);
+
+/// Clear per-invocation static state so a resident daemon (`whizzlerd`) can
+/// safely run repeated compilations inside one process.
+pub(crate) fn reset_state() {
+    if let Ok(mut g) = LOWERED.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = MERGED.lock() {
+        g.paths.clear();
+        g.helpers.clear();
+    }
+    if let Ok(mut g) = DEFERRED.lock() {
+        *g = None;
+    }
+}
 
 /// Lowers every CGU of an optimized crate on rustc's thread pool, before
 /// rustc's own scheduler starts.
