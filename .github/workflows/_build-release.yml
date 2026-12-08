@@ -1,0 +1,147 @@
+# Builds the release archives for every host and publishes them on the
+# GitHub release `tag`. Called by release.yml (stable tags) and nightly.yml
+# (the rolling `nightly` pre-release).
+name: Build release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (v0.1.0, nightly)
+        required: true
+        type: string
+      channel:
+        description: stable or nightly
+        required: true
+        type: string
+      ref:
+        description: Commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - name: Install stable toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Build whizzler and the nightly backend
+        env:
+          WHIZZLER_BUILD_TAG: ${{ inputs.tag }}
+          WHIZZLER_BUILD_CHANNEL: ${{ inputs.channel }}
+          WHIZZLER_BUILD_SHA: ${{ inputs.ref }}
+        run: cargo build --release --locked -p whizzler-tool -p rustc_codegen_whizzler --target-dir target-release
+      - name: Build the stable (1.100.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.100.1 build --release --locked -p rustc_codegen_whizzler --target-dir target-release-stable
+      - name: Package
+        env:
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+          GIT_SHA: ${{ inputs.ref }}
+          TARGET: ${{ matrix.target }}
+          TARGET_DIR: target-release/release
+          STABLE_PLUGIN_DIR: target-release-stable/release
+          STABLE_TOOLCHAIN: "1.100.1"
+          OUT_DIR: dist
+        run: scripts/release/package.sh
+      - name: Smoke test the packaged binary and dual plugins
+        run: |
+          mkdir smoke && tar -xzf dist/*.tar.gz -C smoke
+          smoke/bin/whizzler --whizzler-version
+          test -f smoke/backend/librustc_codegen_whizzler.*
+          test -f "smoke/backend/$WHIZZLER_TOOLCHAIN"/librustc_codegen_whizzler.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whizzler-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: whizzler-*
+          merge-multiple: true
+      - name: SHA256SUMS.txt and manifest.json
+        env:
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+          GIT_SHA: ${{ inputs.ref }}
+        run: |
+          set -eu
+          cd dist
+          sha256sum whizzler-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          toolchain=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' ../rust-toolchain.toml)
+          printf '{\n  "name": "whizzler",\n  "version": "%s",\n  "channel": "%s",\n  "git_sha": "%s",\n  "rustc_toolchain": "1.100.1",\n  "rustc_toolchains": ["1.100.1", "%s"],\n  "built_at": "%s"\n}\n' \
+            "$TAG" "$CHANNEL" "$GIT_SHA" "$toolchain" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > manifest.json
+      - name: Publish the stable release
+        if: inputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "whizzler $TAG" --generate-notes
+          fi
+      - name: Publish the nightly pre-release
+        if: inputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GIT_SHA: ${{ inputs.ref }}
+        run: |
+          set -eu
+          # shellcheck disable=SC2016 # literal backticks in the notes
+          notes=$(printf 'Rolling nightly build of `main`.\n\nCommit: %s\nBuilt: %s\n\nInstall:\n\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh -s -- --nightly\n' \
+            "$GIT_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$GITHUB_REPOSITORY")
+          # Assets first, tag last: nightly.yml skips a build only when the
+          # tag already points at main, so a failed upload is retried next run.
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly dist/* --clobber
+            gh release edit nightly --prerelease --title "whizzler nightly" --notes "$notes"
+          else
+            gh release create nightly dist/* --prerelease --title "whizzler nightly" --notes "$notes" --target "$GIT_SHA"
+          fi
+          git tag -f nightly "$GIT_SHA"
+          git push -f origin refs/tags/nightly

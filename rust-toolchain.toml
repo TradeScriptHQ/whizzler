@@ -1,0 +1,7 @@
+# The nightly whizzler is built and tested with: rustc 1.102.0-nightly 8eb778d04.
+# rustc_codegen_whizzler links against rustc internals, so the exact nightly
+# matters. `whizzler setup` records it, and `whizzler` builds with it whatever
+# `nightly` becomes.
+[toolchain]
+channel = "nightly-2026-11-13"
+components = ["rustc-dev", "llvm-tools", "rust-src"]

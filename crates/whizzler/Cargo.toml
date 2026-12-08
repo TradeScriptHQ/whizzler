@@ -1,0 +1,19 @@
+[package]
+name = "whizzler"
+description = "whizzler: a fast compiler backend for Rust (facade crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+whizzler-ir.workspace = true
+whizzler-opt.workspace = true
+whizzler-codegen.workspace = true
+whizzler-aarch64.workspace = true
+whizzler-x86_64.workspace = true
+whizzler-object.workspace = true
+
+object = { workspace = true, features = ["read_core", "archive"] }
+
+[dev-dependencies]
+object = { workspace = true, features = ["read"] }

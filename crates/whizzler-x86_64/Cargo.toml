@@ -1,0 +1,15 @@
+[package]
+name = "whizzler-x86_64"
+description = "x86-64 backend of whizzler: instruction selection, SysV ABI, encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+whizzler-ir.workspace = true
+whizzler-codegen.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+object = { workspace = true, features = ["read"] }

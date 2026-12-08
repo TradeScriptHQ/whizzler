@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build and publish, e.g. v0.1.0 (default the ref the workflow runs on)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          tag=${INPUT_TAG:-$GITHUB_REF_NAME}
+          case "$tag" in
+            *[!A-Za-z0-9._+-]*) echo "::error::release tag '$tag' has characters outside [A-Za-z0-9._+-]"; exit 1 ;;
+            v[0-9]*) ;;
+            *) echo "::error::release tags look like v0.1.0, got '$tag'"; exit 1 ;;
+          esac
+          sha=$(git rev-parse "refs/tags/$tag^{commit}")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: resolve
+    uses: ./.github/workflows/_build-release.yml
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      channel: stable
+      ref: ${{ needs.resolve.outputs.sha }}

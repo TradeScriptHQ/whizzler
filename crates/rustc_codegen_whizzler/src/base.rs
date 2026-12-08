@@ -1,0 +1,2260 @@
+//! MIR -> whizzler IR lowering of a function body.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use whizzler_ir::builder::{FunctionBuilder, SsaState};
+use whizzler_ir::{
+    AbiParam, Block, DataId, FuncId, InlineHint, IntCC, Linkage, MemFlags, MemOpKind, Signature, Symbol as IrSym,
+    Type, UnaryOp, Value,
+};
+use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_index::{Idx, IndexVec};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir::interpret::AllocId;
+use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
+use rustc_middle::mir::{self, *};
+use rustc_middle::ty::adjustment::PointerCoercion;
+use rustc_middle::ty::layout::{
+    self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
+    TyAndLayout,
+};
+#[cfg(not(whizzler_rustc_1_102))]
+use rustc_middle::ty::consts::ConstExt;
+use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
+use rustc_span::{BytePos, SourceFile, Span};
+use rustc_target::callconv::FnAbi;
+use rustc_target::spec::{HasTargetSpec, Target};
+
+use crate::place::{CPlace, CValue, Pointer, bug};
+
+// ============================================================== module context
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum TodoItem {
+    Alloc(AllocId),
+    Static(rustc_hir::def_id::DefId),
+}
+
+/// Per-CGU state: the whizzler module being built plus caches.
+pub(crate) struct ModuleCx<'tcx> {
+    pub tcx: TyCtxt<'tcx>,
+    pub module: whizzler_ir::Module,
+    pub instances: FxHashMap<Instance<'tcx>, FuncId>,
+    pub statics: FxHashMap<rustc_hir::def_id::DefId, (DataId, bool)>,
+    pub anon_allocs: FxHashMap<AllocId, DataId>,
+    pub weak_import_cells: FxHashMap<IrSym, DataId>,
+    pub todo: Vec<TodoItem>,
+    pub done: FxHashSet<TodoItem>,
+    pub ssa: SsaState,
+    pub dump_ir: Option<String>,
+    /// Source file start in rustc's source map to file index in this CGU's line table.
+    debug_files: FxHashMap<BytePos, u32>,
+    /// Displayed file name to file index in `module.decls.debug.files`.
+    debug_file_names: FxHashMap<String, u32>,
+    /// Last looked-up `(SourceFile, file_index)` to avoid repeated SourceMap binary searches.
+    last_debug_file: Option<(Arc<SourceFile>, u32)>,
+    /// Last looked-up line byte range `(lo, hi, file_index, line_1based)`.
+    last_debug_line: Option<(BytePos, BytePos, u32, u32)>,
+    /// Cached `def_path_str` per `DefId` (shared across monomorphizations of the same item).
+    def_path_names: FxHashMap<rustc_hir::def_id::DefId, String>,
+    /// Cached `fp16` target-feature check per `DefId` (AArch64 only, when `explicit_fp16` is `None`).
+    fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
+    pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
+    /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
+    layouts: RefCell<FxHashMap<Ty<'tcx>, TyAndLayout<'tcx>>>,
+    fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
+    /// Hoisted `+fp16` / `-fp16` from `-C target-feature` (AArch64 only).
+    explicit_fp16: Option<bool>,
+    /// `-Z stack-protector`, given to every function (the backend decides
+    /// from the optimized body which ones get a canary).
+    stack_protector: whizzler_ir::StackProtector,
+    /// Panics unwind (`-Cpanic=unwind`): calls get unwind edges to the MIR
+    /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
+    /// blocks are dead.
+    pub unwind: bool,
+    /// Assembly for the system assembler: `global_asm!` (no name) and the
+    /// wrappers of out-of-line `asm!` blocks (by symbol name).
+    pub asm: Vec<(String, String)>,
+    /// Functions and statics the assembly names (`sym` operands): they
+    /// must stay visible to the linker, the assembly being its own object.
+    pub asm_syms: Vec<String>,
+}
+
+impl<'tcx> ModuleCx<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let dump_ir = if crate::env_flag("WHIZZLER_DUMP_IR") {
+            Some(std::env::var("WHIZZLER_DUMP_FILTER").unwrap_or_default())
+        } else {
+            None
+        };
+        // Landing pads need the LSDA and personality in the object's unwind
+        // tables: written for Mach-O, ELF and MinGW x64. Elsewhere panics keep the
+        // old behaviour (no cleanup code: build with `-Cpanic=abort`).
+        let unwind = tcx.sess.panic_strategy().unwinds()
+            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
+                || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu")
+            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
+            && !crate::env_flag("WHIZZLER_NO_UNWIND");
+        let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+            tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
+                "+fp16" => Some(true),
+                "-fp16" => Some(false),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        // `Session::stack_protector` is `None` on targets without support
+        // (rustc warns about the flag there). This rustc has no `basic`
+        // mode; the IR's `Basic` serves whizzler IR written by hand.
+        let stack_protector = match tcx.sess.stack_protector() {
+            rustc_target::spec::StackProtector::None => whizzler_ir::StackProtector::None,
+            #[cfg(not(whizzler_rustc_1_102))]
+            rustc_target::spec::StackProtector::Basic => whizzler_ir::StackProtector::Basic,
+            rustc_target::spec::StackProtector::Strong => whizzler_ir::StackProtector::Strong,
+            rustc_target::spec::StackProtector::All => whizzler_ir::StackProtector::All,
+        };
+        let mut module = whizzler_ir::Module::new();
+        module.decls.ptr_32 = tcx.sess.target.pointer_width == 32;
+        // `simd128` in the session's features: what `cfg(target_feature)` sees.
+        module.decls.wasm_simd = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+            && tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("simd128"));
+        module.decls.unwind = unwind;
+        module.decls.no_trap_after_noreturn = true;
+        module.decls.unreachable_traps = !crate::env_flag("WHIZZLER_KEEP_UNREACHABLE");
+        if tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::None && !crate::env_flag("WHIZZLER_NO_DEBUGINFO") {
+            module.decls.debug = Some(Box::new(whizzler_ir::DebugInfo {
+                producer: "whizzler (rustc_codegen_whizzler)".to_string(),
+                name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
+                comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
+                files: Vec::new(),
+                funcs: Vec::new(),
+            }));
+        }
+        ModuleCx {
+            tcx,
+            unwind,
+            asm: Vec::new(),
+            asm_syms: Vec::new(),
+            module,
+            instances: FxHashMap::default(),
+            statics: FxHashMap::default(),
+            anon_allocs: FxHashMap::default(),
+            weak_import_cells: FxHashMap::default(),
+            todo: Vec::new(),
+            done: FxHashSet::default(),
+            ssa: SsaState::default(),
+            dump_ir,
+            debug_files: FxHashMap::default(),
+            debug_file_names: FxHashMap::default(),
+            last_debug_file: None,
+            last_debug_line: None,
+            def_path_names: FxHashMap::default(),
+            fp16_defs: FxHashMap::default(),
+            x86_detect_kept_mask: None,
+            layouts: RefCell::new(FxHashMap::default()),
+            fn_abis: RefCell::new(FxHashMap::default()),
+            explicit_fp16,
+            stack_protector,
+        }
+    }
+
+    pub fn reserve_mono_items(&mut self, count: usize) {
+        self.instances.reserve(count);
+        self.module.decls.funcs.reserve(count);
+        self.module.bodies.reserve(count);
+        if let Some(dbg) = self.module.decls.debug.as_mut() {
+            dbg.funcs.reserve(count);
+        }
+    }
+
+    #[inline]
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        if let Some(&layout) = self.layouts.borrow().get(&ty) {
+            return layout;
+        }
+        let layout = FullyMonomorphizedLayoutCx(self.tcx).layout_of(ty);
+        self.layouts.borrow_mut().insert(ty, layout);
+        layout
+    }
+
+    pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+        if let Some(&abi) = self.fn_abis.borrow().get(&instance) {
+            return abi;
+        }
+        let abi = crate::abi::native_fn_abi(
+            self.tcx,
+            FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty()),
+        );
+        self.fn_abis.borrow_mut().insert(instance, abi);
+        abi
+    }
+
+    /// Declares `instance` with the given linkage (or upgrades an import).
+    pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage) -> FuncId {
+        let attrs = self.tcx.codegen_instance_attrs(instance.def);
+        self.declare_instance_with_attrs(instance, linkage, &attrs)
+    }
+
+    /// Like [`Self::declare_instance`], reusing already-fetched `codegen_instance_attrs`.
+    pub fn declare_instance_with_attrs(
+        &mut self,
+        instance: Instance<'tcx>,
+        linkage: Linkage,
+        attrs: &rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs,
+    ) -> FuncId {
+        let tcx = self.tcx;
+        let name = crate::instance_symbol_name(tcx, instance);
+        let fn_abi = self.fn_abi(instance);
+        let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
+        let id = self.module.declare_func(name, sig, linkage);
+        let decl = &mut self.module.decls.funcs[id.index()];
+        if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+            let def_id = instance.def_id();
+            if linkage.is_definition() && attrs.target_features.iter().any(|f| f.name.as_str() == "atomics") {
+                tcx.dcx().fatal("rustc_codegen_whizzler: wasm32 +atomics requires LLVM; whizzler only supports unshared memory");
+            }
+            if let Some(module) = tcx.wasm_import_module_map(def_id.krate).get(&def_id) {
+                let name = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(def_id));
+                let name = name.as_str().strip_prefix('\x01').unwrap_or(name.as_str()).to_string();
+                decl.wasm_import = Some(Box::new(whizzler_ir::WasmImport { module: module.clone(), name }));
+            }
+        }
+        use rustc_attr_ir::InlineAttr;
+        decl.inline = match attrs.inline {
+            InlineAttr::None => InlineHint::None,
+            InlineAttr::Hint => InlineHint::Hint,
+            InlineAttr::Always | InlineAttr::Force { .. } => InlineHint::Always,
+            InlineAttr::Never => InlineHint::Never,
+        };
+        decl.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        if linkage.is_definition() && let Some(section) = attrs.link_section {
+            decl.section = Some(section.as_str().to_string());
+        }
+        decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
+        if self.unwind {
+            // A diverging function may still unwind into its caller's
+            // landing pads: `noreturn` (nothing of the caller runs after
+            // the call) does not hold.
+            decl.cold |= fn_abi.ret.layout.is_uninhabited();
+            decl.nounwind = !fn_abi.can_unwind || std_leaf_never_unwinds(tcx, instance);
+        } else {
+            decl.noreturn = fn_abi.ret.layout.is_uninhabited();
+        }
+        self.instances.insert(instance, id);
+        id
+    }
+
+    /// Function id for calling `instance` (declared as an import if not
+    /// defined in this CGU).
+    pub fn get_func(&mut self, instance: Instance<'tcx>) -> FuncId {
+        if let Some(&id) = self.instances.get(&instance) {
+            return id;
+        }
+        self.declare_instance(instance, Linkage::Import)
+    }
+
+    /// Declares an external C function by name.
+    pub fn lib_func(&mut self, name: &str, params: &[Type], returns: &[Type]) -> FuncId {
+        if let Some(id) = self.module.decls.func_by_name(name)
+            && self.module.decls.func(id).linkage != Linkage::WeakImport
+        {
+            return id;
+        }
+        let mut sig = Signature::new(params, returns);
+        // Apple arm64: caller extends narrow int args.
+        for p in &mut sig.params {
+            if p.ty.is_int() && p.ty.bits() < 32 {
+                p.ext = whizzler_ir::ArgExt::Zext;
+            }
+        }
+        let id = self.module.declare_func(name, sig, Linkage::Import);
+        // C functions do not unwind (the unwinder's own entry point aside).
+        self.module.decls.funcs[id.index()].nounwind = name != "_Unwind_Resume";
+        id
+    }
+
+    pub fn finalize_constants(&mut self) {
+        crate::constant::define_all_allocs(self);
+    }
+}
+
+// ============================================================ function context
+
+pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
+    pub mcx: &'m mut ModuleCx<'tcx>,
+    pub tcx: TyCtxt<'tcx>,
+    pub instance: Instance<'tcx>,
+    pub mir: &'tcx Body<'tcx>,
+    pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
+    pub bcx: FunctionBuilder<'f>,
+    pub block_map: IndexVec<BasicBlock, Block>,
+    pub local_map: IndexVec<Local, CPlace<'tcx>>,
+    pub caller_location: Option<CValue<'tcx>>,
+    /// Emit `nonnull` markers (only when optimizing).
+    pub emit_nonnull: bool,
+    /// Emit slot lifetime markers for `StorageLive`/`StorageDead` (only when optimizing).
+    pub emit_lifetimes: bool,
+    /// Where a call of the terminator being translated unwinds to.
+    pub unwind_dest: Option<Block>,
+    /// Landing pad per MIR cleanup block.
+    pub landing_pads: FxHashMap<BasicBlock, Block>,
+    /// Landing pad of `UnwindAction::Terminate`, per reason.
+    pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
+    /// The exception pointer on its way from a landing pad to `resume`.
+    pub exc_var: Option<whizzler_ir::builder::Variable>,
+    /// Most recently resolved `(span, packed_loc)` for debug line stamping.
+    last_debug_span: Option<(Span, u64)>,
+}
+
+impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
+    #[inline]
+    fn handle_layout_err(&self, err: LayoutError<'tcx>, span: Span, ty: Ty<'tcx>) -> ! {
+        FullyMonomorphizedLayoutCx(self.tcx).handle_layout_err(err, span, ty)
+    }
+}
+
+impl<'tcx> FnAbiOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
+    #[inline]
+    fn handle_fn_abi_err(&self, err: FnAbiError<'tcx>, span: Span, req: FnAbiRequest<'tcx>) -> ! {
+        FullyMonomorphizedLayoutCx(self.tcx).handle_fn_abi_err(err, span, req)
+    }
+}
+
+impl<'tcx> layout::HasTyCtxt<'tcx> for FunctionCx<'_, '_, 'tcx> {
+    fn tcx<'b>(&'b self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+}
+
+impl<'tcx> rustc_abi::HasDataLayout for FunctionCx<'_, '_, 'tcx> {
+    fn data_layout(&self) -> &rustc_abi::TargetDataLayout {
+        &self.tcx.data_layout
+    }
+}
+
+impl<'tcx> layout::HasTypingEnv<'tcx> for FunctionCx<'_, '_, 'tcx> {
+    fn typing_env(&self) -> ty::TypingEnv<'tcx> {
+        ty::TypingEnv::fully_monomorphized()
+    }
+}
+
+impl<'tcx> HasTargetSpec for FunctionCx<'_, '_, 'tcx> {
+    fn target_spec(&self) -> &Target {
+        &self.tcx.sess.target
+    }
+}
+
+pub(crate) struct FullyMonomorphizedLayoutCx<'tcx>(pub TyCtxt<'tcx>);
+
+impl<'tcx> LayoutOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
+    #[inline]
+    fn handle_layout_err(&self, err: LayoutError<'tcx>, span: Span, ty: Ty<'tcx>) -> ! {
+        if let LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. } | LayoutError::ReferencesError(_) = err {
+            self.0.sess.dcx().span_fatal(span, err.to_string())
+        } else {
+            self.0.sess.dcx().span_fatal(span, format!("failed to get layout for `{}`: {}", ty, err))
+        }
+    }
+}
+
+impl<'tcx> FnAbiOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
+    #[inline]
+    fn handle_fn_abi_err(&self, err: FnAbiError<'tcx>, span: Span, req: FnAbiRequest<'tcx>) -> ! {
+        layout::codegen_handle_fn_abi_err(self.0, err, span, req).raise_fatal()
+    }
+}
+
+impl<'tcx> layout::HasTyCtxt<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
+    fn tcx<'b>(&'b self) -> TyCtxt<'tcx> {
+        self.0
+    }
+}
+
+impl<'tcx> rustc_abi::HasDataLayout for FullyMonomorphizedLayoutCx<'tcx> {
+    fn data_layout(&self) -> &rustc_abi::TargetDataLayout {
+        &self.0.data_layout
+    }
+}
+
+impl<'tcx> layout::HasTypingEnv<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
+    fn typing_env(&self) -> ty::TypingEnv<'tcx> {
+        ty::TypingEnv::fully_monomorphized()
+    }
+}
+
+impl<'tcx> HasTargetSpec for FullyMonomorphizedLayoutCx<'tcx> {
+    fn target_spec(&self) -> &Target {
+        &self.0.sess.target
+    }
+}
+
+pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
+    try_scalar_to_ir(tcx, s).unwrap_or_else(|| match s.primitive() {
+        // Names the plugin: the wrapper then compiles the crate with LLVM.
+        Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal(format!(
+            "rustc_codegen_whizzler: scalar f16 is only supported on AArch64 targets, not `{}`",
+            tcx.sess.target.llvm_target
+        )),
+        other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_whizzler")),
+    })
+}
+
+#[inline]
+pub(crate) fn ptr_ty(tcx: TyCtxt<'_>) -> Type {
+    if tcx.sess.target.pointer_width == 32 { Type::I32 } else { Type::I64 }
+}
+
+pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
+    use rustc_abi::{Float, Integer};
+    Some(match s.primitive() {
+        Primitive::Int(i, _) => match i {
+            Integer::I8 => Type::I8,
+            Integer::I16 => Type::I16,
+            Integer::I32 => Type::I32,
+            Integer::I64 => Type::I64,
+            Integer::I128 => Type::I128,
+        },
+        Primitive::Float(f) => match f {
+            Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
+            Float::F32 => Type::F32,
+            Float::F64 => Type::F64,
+            Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
+            _ => return None,
+        },
+        Primitive::Pointer(_) => ptr_ty(tcx),
+    })
+}
+
+impl<'tcx> FunctionCx<'_, '_, 'tcx> {
+    #[inline]
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.mcx.layout_of(ty)
+    }
+
+    #[inline]
+    pub fn monomorphize<T>(&self, value: T) -> T
+    where
+        T: TypeFoldable<TyCtxt<'tcx>> + Copy,
+    {
+        if !value.has_type_flags(ty::TypeFlags::all().difference(ty::TypeFlags::HAS_RE_ERASED)) {
+            return value;
+        }
+        self.instance.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            self.typing_env(),
+            ty::EarlyBinder::bind(self.tcx, value),
+        )
+    }
+
+    #[inline]
+    pub fn ptr_ty(&self) -> Type {
+        ptr_ty(self.tcx)
+    }
+
+    #[inline]
+    pub fn scalar_ty(&self, s: Scalar) -> Type {
+        scalar_to_ir(self.tcx, s)
+    }
+
+    /// Wraps `v` in a `nonnull` marker if values of scalar `s` can never be
+    /// zero (references, `NonNull`, `Box`, `NonZero*`), so the optimizer can
+    /// fold the null checks of `Option<&T>` and friends.
+    /// Load flags implied by a scalar's validity range (`bool`: 0 or 1).
+    pub fn scalar_load_flags(&self, s: Scalar) -> MemFlags {
+        match s {
+            Scalar::Initialized { value: Primitive::Int(rustc_abi::Integer::I8, _), valid_range }
+                if valid_range.start == 0 && valid_range.end == 1 =>
+            {
+                MemFlags::BOOL
+            }
+            _ => MemFlags::default(),
+        }
+    }
+
+    pub fn mark_nonnull(&mut self, v: Value, s: Scalar) -> Value {
+        if !self.emit_nonnull || !matches!(s.primitive(), Primitive::Pointer(_) | Primitive::Int(..)) {
+            return v;
+        }
+        let ty = self.bcx.ty(v);
+        if !ty.is_int() || ty.bits() > 64 || s.valid_range(&self.tcx).contains(0) {
+            return v;
+        }
+        match self.bcx.func.value_inst_data(v) {
+            Some(whizzler_ir::InstData::Iconst { .. })
+            | Some(whizzler_ir::InstData::StackAddr { .. })
+            | Some(whizzler_ir::InstData::SymbolAddr { .. })
+            | Some(whizzler_ir::InstData::Unary { op: UnaryOp::NonNull, .. }) => v,
+            _ => self.bcx.unary(UnaryOp::NonNull, ty, v),
+        }
+    }
+
+    /// Applies [`Self::mark_nonnull`] to the scalar(s) of a by-value `CValue`.
+    pub fn mark_value(&mut self, v: CValue<'tcx>) -> CValue<'tcx> {
+        let layout = v.layout();
+        match layout.backend_repr {
+            BackendRepr::Scalar(s) => match v.try_scalar() {
+                Some(x) => CValue::by_val(self.mark_nonnull(x, s), layout),
+                None => v,
+            },
+            BackendRepr::ScalarPair { a, b, .. } => match v.try_scalar_pair() {
+                Some((x, y)) => {
+                    let x = self.mark_nonnull(x, a);
+                    let y = self.mark_nonnull(y, b);
+                    CValue::by_val_pair(x, y, layout)
+                }
+                None => v,
+            },
+            _ => v,
+        }
+    }
+
+    pub fn type_has_metadata(&self, ty: Ty<'tcx>) -> bool {
+        self.tcx.type_has_metadata(ty, self.typing_env())
+    }
+
+    #[inline]
+    pub fn get_block(&self, bb: BasicBlock) -> Block {
+        self.block_map[bb]
+    }
+
+    /// How a field of `parent` maps onto parent's SSA components:
+    /// `Some(0)`/`Some(1)` = scalar component a/b, `Some(2)` = the whole pair.
+    pub fn scalar_projection(
+        &self,
+        parent: TyAndLayout<'tcx>,
+        field: TyAndLayout<'tcx>,
+        offset: Size,
+    ) -> Option<u8> {
+        match (parent.backend_repr, field.backend_repr) {
+            (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) if offset == Size::ZERO && field.size == parent.size => {
+                Some(0)
+            }
+            (BackendRepr::ScalarPair { a, b, b_offset }, BackendRepr::Scalar(fs)) => {
+                let dl = &self.tcx.data_layout;
+                if offset == Size::ZERO && fs.size(dl) == a.size(dl) {
+                    Some(0)
+                } else if offset == b_offset && fs.size(dl) == b.size(dl) {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            (BackendRepr::ScalarPair { b_offset: pb, .. }, BackendRepr::ScalarPair { b_offset: fb, .. })
+                if offset == Size::ZERO && field.size == parent.size && pb == fb =>
+            {
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn create_stack_slot(&mut self, size: u32, align: u32) -> Pointer {
+        // Keep x86 vector slots visible to promotion and copy propagation.
+        // The backend aligns surviving slots inside a fixed frame on Win64
+        // (for SEH), and realigns the frame on System V.
+        let native_slot = self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && align <= 4096;
+        if align <= 16 || native_slot {
+            let ss = self.bcx.func.create_stack_slot(size.max(1), align);
+            Pointer::stack_slot(ss)
+        } else {
+            // Over-aligned: allocate extra space and realign dynamically.
+            let padded = size.checked_add(align).unwrap_or_else(|| {
+                self.tcx.sess.dcx().fatal(format!("stack slot of {size} bytes aligned to {align} exceeds 4 GiB"))
+            });
+            let ss = self.bcx.func.create_stack_slot(padded, 16);
+            let ptr_ty = self.ptr_ty();
+            let base = self.bcx.stack_addr(ss, 0);
+            let mask = self.bcx.iconst(ptr_ty, (align - 1) as i64);
+            let t = self.bcx.iadd(base, mask);
+            let m = self.bcx.iconst(ptr_ty, !((align as i64) - 1));
+            Pointer::new(self.bcx.band(t, m))
+        }
+    }
+
+    /// Integer/float/pointer constant of a scalar layout.
+    pub fn const_scalar_value(&mut self, layout: TyAndLayout<'tcx>, bits: u128) -> Value {
+        let ty = match layout.backend_repr {
+            BackendRepr::Scalar(s) => self.scalar_ty(s),
+            _ => Type::int(layout.size.bits() as u32).unwrap_or_else(|| bug(format_args!("const of {:?}", layout.ty))),
+        };
+        self.iconst_bits(ty, bits)
+    }
+
+    pub fn iconst_bits(&mut self, ty: Type, bits: u128) -> Value {
+        match ty {
+            Type::V128 => self.bcx.vconst(bits),
+            Type::F16 => self.bcx.fconst_bits(Type::F16, bits as u16 as u64),
+            Type::F32 => self.bcx.fconst_bits(Type::F32, bits as u32 as u64),
+            Type::F64 => self.bcx.fconst_bits(Type::F64, bits as u64),
+            Type::I128 => {
+                if (bits as i128) == (bits as i64 as i128) {
+                    self.bcx.iconst(Type::I128, bits as i64)
+                } else {
+                    // lo | (hi << 64)
+                    let lo = self.bcx.iconst(Type::I64, bits as u64 as i64);
+                    let hi = self.bcx.iconst(Type::I64, (bits >> 64) as u64 as i64);
+                    let lo = self.bcx.unary(UnaryOp::Uext, Type::I128, lo);
+                    let hi = self.bcx.unary(UnaryOp::Uext, Type::I128, hi);
+                    let s = self.bcx.iconst(Type::I128, 64);
+                    let hi = self.bcx.ishl(hi, s);
+                    self.bcx.bor(lo, hi)
+                }
+            }
+            _ => self.bcx.iconst(ty, bits as u64 as i64),
+        }
+    }
+
+    /// Memory copy of a constant number of bytes.
+    pub fn emit_memcpy(&mut self, dst: Pointer, src: Pointer, size: u64, align: u64) {
+        if size == 0 {
+            return;
+        }
+        // Small copies: explicit loads/stores (the optimizer can promote them).
+        // AArch64 (like x86-64) handles unaligned accesses in hardware, so use
+        // the widest chunks regardless of alignment: 8, then 4/2/1 for the tail.
+        let unaligned_ok = self.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            || self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            || self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+        // On wasm32 an 8-byte chunk of a 4-aligned aggregate straddles two
+        // `usize` fields (a `Range`, a slice iterator): SROA would then pack
+        // both into one `i64` and hide the loop index from the loop passes.
+        // Only copies between stack slots (what SROA promotes) are split,
+        // and only at O2/O3, where the loop vectorizer runs: elsewhere the
+        // wider chunks are fewer instructions.
+        use rustc_session::config::OptLevel;
+        let stack_copy = matches!((dst.base, src.base), (crate::place::PointerBase::Stack(_), crate::place::PointerBase::Stack(_)));
+        let speed = matches!(self.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive);
+        let widest = if self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && stack_copy && speed { align.clamp(4, 8) } else { 8 };
+        if size <= 64 {
+            let mut off = 0;
+            while off < size {
+                let rem = size - off;
+                let unit = [8u64, 4, 2, 1]
+                    .into_iter()
+                    .find(|&u| u <= widest && u <= rem && (unaligned_ok || (align >= u && off % u == 0)))
+                    .unwrap_or(1);
+                let ty = Type::int((unit * 8) as u32).unwrap();
+                let flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
+                let v = src.offset_i64(self, off as i64).load(self, ty, flags);
+                dst.offset_i64(self, off as i64).store(self, v, flags);
+                off += unit;
+            }
+            return;
+        }
+        let d = dst.get_addr(self);
+        let s = src.get_addr(self);
+        let len = self.bcx.iconst(self.ptr_ty(), size as i64);
+        self.bcx.memop(MemOpKind::Copy, d, s, len);
+    }
+
+    pub fn get_local_place(&self, local: Local) -> CPlace<'tcx> {
+        self.local_map[local]
+    }
+
+    pub fn get_caller_location(&mut self, source_info: mir::SourceInfo) -> CValue<'tcx> {
+        let caller_location = self.caller_location;
+        self.mir.caller_location_span(source_info, caller_location, self.tcx, |span| {
+            let const_loc = self.tcx.span_as_caller_location(span);
+            crate::constant::codegen_const_value(self, const_loc, self.tcx.caller_location_ty())
+        })
+    }
+
+    pub fn symbol_addr(&mut self, sym: IrSym) -> Value {
+        self.bcx.symbol_addr(sym, 0)
+    }
+
+    /// Calls a libc/compiler-builtins function by name.
+    pub fn lib_call(&mut self, name: &str, params: &[Type], returns: &[Type], args: &[Value]) -> smallvec::SmallVec<[Value; 2]> {
+        let id = self.mcx.lib_func(name, params, returns);
+        let inst = self.bcx.call(id, args, returns);
+        self.bcx.func.inst_results(inst).collect()
+    }
+}
+
+// ================================================================ SSA analysis
+
+struct SsaAnalysis<'a, 'm, 'f, 'tcx> {
+    fx: &'a FunctionCx<'m, 'f, 'tcx>,
+    locals: IndexVec<Local, LocalInfo<'tcx>>,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct LocalInfo<'tcx> {
+    pub layout: TyAndLayout<'tcx>,
+    pub needs_address: bool,
+}
+
+impl<'tcx> LocalInfo<'tcx> {
+    fn new(layout: TyAndLayout<'tcx>) -> Self {
+        let needs_address = !matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. });
+        Self { layout, needs_address }
+    }
+}
+
+impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
+        let local = &mut self.locals[place.local];
+        if local.needs_address {
+            return;
+        }
+        match context {
+            PlaceContext::NonMutatingUse(
+                NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow | NonMutatingUseContext::RawBorrow,
+            )
+            | PlaceContext::MutatingUse(
+                MutatingUseContext::Borrow
+                | MutatingUseContext::RawBorrow
+                | MutatingUseContext::Drop
+                | MutatingUseContext::AsmOutput,
+            ) => {
+                local.needs_address = true;
+                return;
+            }
+            _ => {}
+        }
+        if place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+            return;
+        }
+        // Projections must stay within the SSA components of the local.
+        let fx = self.fx;
+        let mut layout = local.layout;
+        for elem in place.projection {
+            match elem {
+                PlaceElem::Deref => return, // the rest is memory
+                PlaceElem::Field(f, _) => {
+                    let fl = layout.field(fx, f.index());
+                    if fl.is_zst() {
+                        return;
+                    }
+                    if fx.scalar_projection(layout, fl, layout.fields.offset(f.index())).is_none() {
+                        local.needs_address = true;
+                        return;
+                    }
+                    layout = fl;
+                }
+                PlaceElem::Downcast(_, v) => layout = layout.for_variant(fx, v),
+                PlaceElem::OpaqueCast(_) | PlaceElem::UnwrapUnsafeBinder(_) => {
+                    local.needs_address = true;
+                    return;
+                }
+                _ => {
+                    local.needs_address = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// =================================================================== codegen_fn
+
+/// Index of the file of `span` in the module's debug info, its line and
+/// its column (1-based, in bytes from the start of the line, as with the
+/// LLVM backend: no scan of the source text; 0 for a position without a
+/// line).
+pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32, u32)> {
+    if span.is_dummy() || mcx.module.decls.debug.is_none() {
+        return None;
+    }
+    let pos = span.lo();
+    if let Some((lo, hi, file, line)) = mcx.last_debug_line
+        && pos >= lo
+        && pos < hi
+    {
+        return Some((file, line, (pos - lo).0 + 1));
+    }
+    if let Some((ref sf, file)) = mcx.last_debug_file
+        && pos >= sf.start_pos
+        && pos < sf.end_position()
+    {
+        let (line, col) = match sf.lookup_line(sf.relative_position(pos)) {
+            Some(idx) => {
+                let bounds = sf.line_bounds(idx);
+                let line = (idx + 1) as u32;
+                mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
+                (line, (pos - bounds.start).0 + 1)
+            }
+            None => (0, 0),
+        };
+        return Some((file, line, col));
+    }
+    let dbg = mcx.module.decls.debug.as_mut()?;
+    let (source, line_idx) = match mcx.tcx.sess.source_map().lookup_line(pos) {
+        Ok(loc) => (loc.sf, Some(loc.line)),
+        Err(empty_file) => (empty_file, None),
+    };
+    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty();
+    let file = *mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
+        // `--remap-path-prefix` decides, as with the other backends. Without
+        // it the standard library's sources keep their local names.
+        let name = if remapped {
+            source.name.display(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string()
+        } else {
+            source.name.prefer_local_unconditionally().to_string()
+        };
+        // Different source files can have the same displayed name.
+        *mcx.debug_file_names.entry(name).or_insert_with_key(|name| {
+            dbg.files.push(name.clone());
+            (dbg.files.len() - 1) as u32
+        })
+    });
+    let (line, col) = match line_idx {
+        Some(idx) => {
+            let bounds = source.line_bounds(idx);
+            let line = (idx + 1) as u32;
+            mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
+            (line, (pos - bounds.start).0 + 1)
+        }
+        None => (0, 0),
+    };
+    mcx.last_debug_file = Some((source, file));
+    Some((file, line, col))
+}
+
+/// Stamps instructions in `[before..after)` with the packed source location
+/// of `span` (only called when `after > before`).
+#[inline]
+fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize, span: Span) {
+    if fx.bcx.func.locs.len() < before {
+        fx.bcx.func.locs.resize(before, 0);
+    }
+    let loc = if let Some((prev_span, prev_loc)) = fx.last_debug_span
+        && prev_span == span
+    {
+        prev_loc
+    } else {
+        // A statement from a macro expansion is at the macro's use (what
+        // `#[collapse_debuginfo]` asks for, as with the LLVM backend).
+        let collapsed = if span.is_dummy() || span.ctxt() == fx.mir.span.ctxt() {
+            span
+        } else {
+            rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span)
+        };
+        let loc = match debug_loc(fx.mcx, collapsed) {
+            Some((file, line, col)) => whizzler_ir::pack_loc(file, line, col),
+            None => 0,
+        };
+        fx.last_debug_span = Some((span, loc));
+        loc
+    };
+    fx.bcx.func.locs.resize(after, loc);
+}
+
+fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
+    let Some((file, line, _)) = debug_loc(mcx, span) else { return };
+    let tcx = mcx.tcx;
+    let name = mcx
+        .def_path_names
+        .entry(instance.def_id())
+        .or_insert_with(|| rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())))
+        .clone();
+    let dbg = mcx.module.decls.debug.as_mut().unwrap();
+    dbg.funcs.push(whizzler_ir::DebugFunc {
+        func,
+        name,
+        linkage_name: symbol_name.strip_prefix('\x01').unwrap_or(symbol_name).to_string(),
+        file,
+        line,
+    });
+}
+
+pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
+    let tcx = mcx.tcx;
+    let func_id = mcx.get_func(instance);
+    let mir = tcx.instance_mir(instance.def);
+    let fn_abi = mcx.fn_abi(instance);
+    let decl = mcx.module.decls.func(func_id);
+
+    let mut func = whizzler_ir::Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), mcx.module.decls.ptr_32);
+    let blocks = mir.basic_blocks.len();
+    let est_stmts: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len() + 1).sum();
+    let est_insts = (est_stmts * 2).max(16);
+    func.blocks.reserve(blocks);
+    func.layout.reserve(blocks);
+    func.insts.reserve(est_insts);
+    func.results.reserve(est_insts);
+    func.values.reserve(est_insts);
+    func.pool.reserve(est_insts);
+    if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+        let fp16 = match mcx.explicit_fp16 {
+            Some(v) => v,
+            None => *mcx
+                .fp16_defs
+                .entry(instance.def_id())
+                .or_insert_with(|| tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16")),
+        };
+        func.aarch64_fp16 = Some(fp16);
+    }
+    func.stack_protector = mcx.stack_protector;
+    if mcx.module.decls.debug.is_some() {
+        func.locs.reserve(est_insts);
+        record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
+    }
+    let mut ssa = std::mem::take(&mut mcx.ssa);
+    {
+        let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
+        let block_map: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| bcx.create_block()).collect();
+        // MIR's start block has no predecessors. Define the ABI parameters
+        // there so even a leaf function needs just one whizzler block.
+        let start_block = block_map[START_BLOCK];
+        let mut fx = FunctionCx {
+            mcx: &mut *mcx,
+            tcx,
+            instance,
+            mir,
+            fn_abi,
+            bcx,
+            block_map,
+            local_map: IndexVec::with_capacity(mir.local_decls.len()),
+            caller_location: None,
+            emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            emit_lifetimes: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            unwind_dest: None,
+            landing_pads: FxHashMap::default(),
+            terminate_pads: Vec::new(),
+            exc_var: None,
+            last_debug_span: None,
+        };
+        codegen_fn_body(&mut fx, start_block);
+        fx.bcx.finalize();
+    }
+    if mcx.unwind {
+        // One landing-pad block per unwind edge, without block arguments:
+        // the optimizer then never has to compute anything "on" an unwind
+        // edge (which leaves from the middle of its block).
+        whizzler_ir::unwind::split_unwind_edges(&mut func);
+    }
+    mcx.ssa = ssa;
+    if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+        mark_pointer_params(&mut func, fn_abi);
+    }
+
+    if let Some(filter) = &mcx.dump_ir
+        && func.name.contains(filter.as_str())
+    {
+        eprintln!("{}", whizzler_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
+    }
+    // (Per function: the environment is read once.)
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if (cfg!(debug_assertions) || *VERIFY.get_or_init(|| crate::env_flag("WHIZZLER_VERIFY")))
+        && let Err(e) = whizzler_ir::verify::verify_function(&func, Some(&mcx.module.decls))
+    {
+        eprintln!("{}", whizzler_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
+        tcx.dcx().fatal(format!("{e}"));
+    }
+    mcx.module.define_func(func_id, func);
+}
+
+/// Records what rustc guarantees about the memory behind each pointer
+/// parameter, see [`crate::abi::PointerFacts`]. The `ro_args` pass flags
+/// loads through the readonly ones `readonly notrap scoped` (also after
+/// inlining), so LICM can hoist them, e.g. a sort pivot.
+fn mark_pointer_params<'tcx>(
+    func: &mut whizzler_ir::Function,
+    fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
+) {
+    if fn_abi.c_variadic {
+        return;
+    }
+    let Some(entry) = func.entry_block() else { return };
+    let num_params = func.block_params(entry).len();
+    crate::abi::for_each_pointer_fact(fn_abi, num_params, |idx, facts| {
+        if facts.noalias {
+            func.noalias_args.push(idx);
+        }
+        if facts.dereferenceable > 0 {
+            func.deref_args.push((idx, facts.dereferenceable));
+            if facts.readonly {
+                func.ro_args.push((idx, facts.dereferenceable));
+            }
+        }
+    });
+}
+
+/// Leaf functions of std's runtime that never unwind. They are not
+/// generic and not `#[inline]`: a program calls the copy compiled into
+/// libstd, whose body whizzler never sees, so nothing infers it (LLVM does,
+/// from std's bitcode, when std takes part in LTO). Every `MutexGuard`
+/// drop calls the first two; a landing pad for them is dead code.
+///
+/// * `panic_count::is_zero_slow_path` reads a `const` thread-local `Cell`
+///   that has no destructor (`LocalKey::with` cannot fail on those);
+/// * the pthread mutex `unlock` and both `drop`s are libc calls
+///   (`pthread_mutex_unlock`, `_trylock`, `_destroy`) whose results only
+///   `debug_assert!`s read, off in the libstd that ships.
+///
+/// Matched by the path of the function or, for a method, of its type.
+fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    let did = instance.def_id();
+    if did.is_local() || !matches!(instance.def, ty::InstanceKind::Item(_)) || tcx.crate_name(did.krate) != rustc_span::sym::std {
+        return false;
+    }
+    let Some(name) = tcx.opt_item_name(did) else { return false };
+    if !matches!(name.as_str(), "is_zero_slow_path" | "unlock" | "drop") {
+        return false;
+    }
+    // Only the libstd that ships with the toolchain (debug assertions off,
+    // checked above): a std built from source (`-Zbuild-std`,
+    // `WHIZZLER_BUILD_STD`) may have its `debug_assert!`s on, and those panic.
+    let src = tcx.used_crate_source(did.krate);
+    if !src.rlib.as_ref().is_some_and(|p| p.to_string_lossy().contains("/lib/rustlib/")) {
+        return false;
+    }
+    let parent = tcx.parent(did);
+    let owner = if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
+        match tcx.type_of(parent).skip_binder().kind() {
+            ty::Adt(adt, _) => adt.did(),
+            _ => return false,
+        }
+    } else {
+        parent
+    };
+    let owner = tcx.def_path(owner).to_string_no_crate_verbose();
+    matches!(
+        (owner.as_str(), name.as_str()),
+        ("::panicking::panic_count", "is_zero_slow_path")
+            | ("::sys::pal::unix::sync::mutex::Mutex", "unlock" | "drop")
+            | ("::sys::sync::mutex::pthread::Mutex", "drop")
+    )
+}
+
+/// An `assume` whose condition is known to be false in this session.
+fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) -> bool {
+    match &stmt.kind {
+        StatementKind::Intrinsic(i) => match &**i {
+            NonDivergingIntrinsic::Assume(Operand::RuntimeChecks(c)) => !c.value(fx.tcx.sess),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
+    // Entry block params = function params.
+    for i in 0..fx.bcx.func.sig.params.len() {
+        let ty = fx.bcx.func.sig.params[i].ty;
+        fx.bcx.append_block_param(start_block, ty);
+    }
+    fx.bcx.switch_to_block(start_block);
+    fx.bcx.seal_block(start_block);
+    // Compute each local's layout once for both SSA analysis and the
+    // prelude. Stop before querying any temporary of an uncallable body.
+    let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
+    locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
+    for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
+        let layout = fx.layout_of(fx.monomorphize(decl.ty));
+        if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
+            fx.bcx.trap(1);
+            return;
+        }
+        locals.push(LocalInfo::new(layout));
+    }
+    let mut analysis = SsaAnalysis { fx, locals };
+    analysis.visit_body(fx.mir);
+    let locals = analysis.locals;
+    crate::abi::codegen_fn_prelude(fx, start_block, locals);
+
+    let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
+    let predecessors = fx.mir.basic_blocks.predecessors();
+    for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
+        let block = fx.get_block(bb);
+        fx.bcx.switch_to_block(block);
+        // Lowering an incoming MIR edge can introduce intermediate whizzler
+        // blocks (e.g. landing pads), but emits the whole edge before it
+        // moves to the next MIR block. Read directly through completed
+        // predecessors instead of building and then removing trivial phis.
+        if bb != START_BLOCK && predecessors[bb].iter().all(|&pred| pred < bb) {
+            fx.bcx.seal_block(block);
+        }
+        if !reachable.contains(bb) || (bb_data.is_cleanup && !fx.mcx.unwind) {
+            // panic=abort: cleanup blocks are dead.
+            fx.bcx.set_cold(block);
+            fx.bcx.trap(1);
+            continue;
+        }
+        if bb_data.is_cleanup {
+            fx.bcx.set_cold(block);
+        }
+        if bb_data.statements.iter().any(|s| assumes_false(fx, s)) {
+            // `assume(false)`: reaching the block is UB. This is how MIR
+            // spells a disabled `if ub_checks() { precondition_check() }`
+            // whose else branch was unreachable.
+            fx.bcx.set_cold(block);
+            fx.bcx.trap(1);
+            continue;
+        }
+        let debug = fx.mcx.module.decls.debug.is_some();
+        if debug {
+            for stmt in &bb_data.statements {
+                let before = fx.bcx.func.insts.len();
+                codegen_stmt(fx, stmt);
+                let after = fx.bcx.func.insts.len();
+                if after > before {
+                    stamp_debug_loc(fx, before, after, stmt.source_info.span);
+                }
+            }
+            let before = fx.bcx.func.insts.len();
+            codegen_terminator(fx, bb, bb_data);
+            let after = fx.bcx.func.insts.len();
+            if after > before {
+                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info.span);
+            }
+        } else {
+            for stmt in &bb_data.statements {
+                codegen_stmt(fx, stmt);
+            }
+            codegen_terminator(fx, bb, bb_data);
+        }
+    }
+}
+
+/// The exception pointer variable of the function.
+fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> whizzler_ir::builder::Variable {
+    if let Some(v) = fx.exc_var {
+        return v;
+    }
+    let v = fx.bcx.declare_var(fx.ptr_ty());
+    fx.exc_var = Some(v);
+    v
+}
+
+/// Declares the personality routine of the functions with landing pads.
+pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
+    if fx.mcx.module.decls.personality.is_some() {
+        return;
+    }
+    let id = match fx.tcx.lang_items().eh_personality() {
+        Some(def_id) => fx.mcx.get_func(Instance::mono(fx.tcx, def_id)),
+        None => fx.mcx.module.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
+    };
+    fx.mcx.module.decls.personality = Some(id);
+}
+
+/// The block a call of the current terminator unwinds to, if it needs one.
+fn unwind_block<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, action: UnwindAction, span: Span) -> Option<Block> {
+    if !fx.mcx.unwind {
+        return None;
+    }
+    let saved = fx.bcx.current_block();
+    let pad = match action {
+        UnwindAction::Continue | UnwindAction::Unreachable => return None,
+        UnwindAction::Cleanup(bb) => {
+            if let Some(&b) = fx.landing_pads.get(&bb) {
+                return Some(b);
+            }
+            let pad = fx.bcx.create_block();
+            fx.bcx.set_cold(pad);
+            fx.bcx.switch_to_block(pad);
+            let e = fx.bcx.landingpad();
+            let var = exc_var(fx);
+            fx.bcx.def_var(var, e);
+            let target = fx.get_block(bb);
+            fx.bcx.jump(target, &[]);
+            fx.landing_pads.insert(bb, pad);
+            pad
+        }
+        UnwindAction::Terminate(reason) => {
+            if let Some(&(_, b)) = fx.terminate_pads.iter().find(|(r, _)| *r == reason) {
+                return Some(b);
+            }
+            let pad = fx.bcx.create_block();
+            fx.bcx.set_cold(pad);
+            fx.bcx.switch_to_block(pad);
+            fx.bcx.landingpad();
+            codegen_panic_inner(fx, reason.lang_item(), &[], span);
+            fx.terminate_pads.push((reason, pad));
+            pad
+        }
+    };
+    declare_personality(fx);
+    if let Some(b) = saved {
+        fx.bcx.switch_to_block(b);
+    }
+    Some(pad)
+}
+
+/// Ends the current block after a call that may unwind to the current
+/// unwind destination; the code that follows runs when the call returns.
+pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: bool) {
+    if let Some(pad) = fx.unwind_dest
+        && can_unwind
+    {
+        let cont = fx.bcx.create_block();
+        fx.bcx.invoke(cont, pad, false);
+        fx.bcx.switch_to_block(cont);
+        fx.bcx.seal_block(cont);
+    }
+}
+
+fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, bb_data: &'tcx BasicBlockData<'tcx>) {
+    let source_info = bb_data.terminator().source_info;
+    let _ = bb;
+    fx.unwind_dest = match &bb_data.terminator().kind {
+        TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
+            unwind_block(fx, *unwind, source_info.span)
+        }
+        _ => None,
+    };
+    codegen_terminator_inner(fx, bb_data);
+    fx.unwind_dest = None;
+}
+
+fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'tcx BasicBlockData<'tcx>) {
+    let source_info = bb_data.terminator().source_info;
+    match &bb_data.terminator().kind {
+        TerminatorKind::Goto { target, .. } => {
+            let block = fx.get_block(*target);
+            fx.bcx.jump(block, &[]);
+        }
+        TerminatorKind::Return => crate::abi::codegen_return(fx),
+        TerminatorKind::Assert { cond, expected, msg, target, unwind: _ } => {
+            if !fx.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
+                let target = fx.get_block(*target);
+                fx.bcx.jump(target, &[]);
+                return;
+            }
+            let cond = codegen_operand(fx, cond).load_scalar(fx);
+            let target = fx.get_block(*target);
+            let failure = fx.bcx.create_block();
+            fx.bcx.set_cold(failure);
+            if *expected {
+                fx.bcx.brif(cond, target, &[], failure, &[]);
+            } else {
+                fx.bcx.brif(cond, failure, &[], target, &[]);
+            }
+            fx.bcx.switch_to_block(failure);
+            fx.bcx.seal_block(failure);
+            match &**msg {
+                AssertKind::BoundsCheck { len, index } => {
+                    let len = codegen_operand(fx, len).load_scalar(fx);
+                    let index = codegen_operand(fx, index).load_scalar(fx);
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(fx, LangItem::PanicBoundsCheck, &[index, len, location], source_info.span);
+                }
+                AssertKind::MisalignedPointerDereference { required, found } => {
+                    let required = codegen_operand(fx, required).load_scalar(fx);
+                    let found = codegen_operand(fx, found).load_scalar(fx);
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(
+                        fx,
+                        LangItem::PanicMisalignedPointerDereference,
+                        &[required, found, location],
+                        source_info.span,
+                    );
+                }
+                AssertKind::NullPointerDereference => {
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(fx, LangItem::PanicNullPointerDereference, &[location], source_info.span);
+                }
+                AssertKind::NullReferenceConstructed => {
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(fx, LangItem::PanicNullReferenceConstructed, &[location], source_info.span);
+                }
+                AssertKind::InvalidEnumConstruction(source) => {
+                    let source = codegen_operand(fx, source).load_scalar(fx);
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(
+                        fx,
+                        LangItem::PanicInvalidEnumConstruction,
+                        &[source, location],
+                        source_info.span,
+                    );
+                }
+                _ => {
+                    let location = fx.get_caller_location(source_info).load_scalar(fx);
+                    codegen_panic_inner(fx, msg.panic_function(), &[location], source_info.span);
+                }
+            }
+        }
+        TerminatorKind::SwitchInt { discr, targets } => {
+            let discr = codegen_operand(fx, discr);
+            let switch_ty = discr.layout().ty;
+            let discr = discr.load_scalar(fx);
+            let otherwise = fx.get_block(targets.otherwise());
+            let n = targets.iter().count();
+            if n == 1 {
+                let (val, b) = targets.iter().next().unwrap();
+                let b = fx.get_block(b);
+                if val == 0 {
+                    // discr == 0 ? b : otherwise
+                    fx.bcx.brif(discr, otherwise, &[], b, &[]);
+                } else if val == 1 && switch_ty == fx.tcx.types.bool {
+                    fx.bcx.brif(discr, b, &[], otherwise, &[]);
+                } else {
+                    let c = fx.iconst_bits(fx.bcx.ty(discr), val);
+                    let cmp = fx.bcx.icmp(IntCC::Eq, discr, c);
+                    fx.bcx.brif(cmp, b, &[], otherwise, &[]);
+                }
+            } else {
+                let ty = fx.bcx.ty(discr);
+                if ty == Type::I128 {
+                    // Lower to a compare chain.
+                    for (val, b) in targets.iter() {
+                        let b = fx.get_block(b);
+                        let c = fx.iconst_bits(Type::I128, val);
+                        let cmp = fx.bcx.icmp(IntCC::Eq, discr, c);
+                        let next = fx.bcx.create_block();
+                        fx.bcx.brif(cmp, b, &[], next, &[]);
+                        fx.bcx.switch_to_block(next);
+                        fx.bcx.seal_block(next);
+                    }
+                    fx.bcx.jump(otherwise, &[]);
+                } else {
+                    let cases: Vec<(u64, Block)> =
+                        targets.iter().map(|(v, b)| ((v as u64) & ty.mask(), fx.get_block(b))).collect();
+                    fx.bcx.switch(discr, &cases, otherwise);
+                }
+            }
+        }
+        TerminatorKind::Call { func, args, destination, target, fn_span, .. } => {
+            crate::abi::codegen_terminator_call(
+                fx,
+                mir::SourceInfo { span: *fn_span, ..source_info },
+                func,
+                args,
+                *destination,
+                *target,
+            );
+        }
+        TerminatorKind::TailCall { func, args, fn_span } => {
+            // Lower as a normal call followed by a return.
+            let ret = fx.get_local_place(RETURN_PLACE);
+            let dest_local_place = Place::return_place();
+            let _ = ret;
+            let tmp_block = fx.bcx.create_block();
+            crate::abi::codegen_terminator_call_to_block(
+                fx,
+                mir::SourceInfo { span: *fn_span, ..source_info },
+                func,
+                args,
+                dest_local_place,
+                Some(tmp_block),
+            );
+            fx.bcx.switch_to_block(tmp_block);
+            fx.bcx.seal_block(tmp_block);
+            crate::abi::codegen_return(fx);
+        }
+        TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
+            codegen_inline_asm(fx, source_info.span, template, operands, *options, targets);
+        }
+        TerminatorKind::UnwindTerminate(reason) => {
+            codegen_panic_inner(fx, reason.lang_item(), &[], source_info.span);
+        }
+        TerminatorKind::UnwindResume if fx.mcx.unwind => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+            let var = exc_var(fx);
+            let e = fx.bcx.use_var(var);
+            let ptr = fx.ptr_ty();
+            let id = fx.mcx.lib_func("_Unwind_Resume", &[ptr], &[]);
+            fx.mcx.module.decls.funcs[id.index()].cold = true;
+            fx.bcx.call(id, &[e], &[]);
+            fx.bcx.trap(1);
+        }
+        TerminatorKind::UnwindResume | TerminatorKind::Unreachable => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+            fx.bcx.trap(1);
+        }
+        TerminatorKind::Yield { .. }
+        | TerminatorKind::FalseEdge { .. }
+        | TerminatorKind::FalseUnwind { .. }
+        | TerminatorKind::CoroutineDrop => bug(format_args!("shouldn't exist at codegen {:?}", bb_data.terminator())),
+        TerminatorKind::Drop { place, target, .. } => {
+            let drop_place = codegen_place(fx, *place);
+            crate::abi::codegen_drop(fx, source_info, drop_place, *target);
+        }
+    }
+}
+
+fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) {
+    match &stmt.kind {
+        StatementKind::SetDiscriminant { place, variant_index } => {
+            let place = codegen_place(fx, **place);
+            codegen_set_discriminant(fx, place, *variant_index);
+        }
+        StatementKind::Assign(to_place_and_rval) => {
+            let lval = codegen_place(fx, to_place_and_rval.0);
+            codegen_rvalue(fx, lval, &to_place_and_rval.1);
+        }
+        StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+            if fx.emit_lifetimes
+                && let Some(slot) = fx.local_map[*local].own_stack_slot()
+            {
+                if matches!(stmt.kind, StatementKind::StorageLive(_)) {
+                    fx.bcx.lifetime_start(slot);
+                } else {
+                    fx.bcx.lifetime_end(slot);
+                }
+            }
+        }
+        StatementKind::ConstEvalCounter
+        | StatementKind::Nop
+        | StatementKind::FakeRead(..)
+        | StatementKind::PlaceMention(..)
+        | StatementKind::BackwardIncompatibleDropHint { .. }
+        | StatementKind::AscribeUserType(..)
+        | StatementKind::Coverage(..) => {}
+        StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+            NonDivergingIntrinsic::Assume(_) => {}
+            NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
+                let dst = codegen_operand(fx, dst);
+                let pointee = dst.layout().ty.builtin_deref(true).unwrap();
+                let elem_size = fx.layout_of(pointee).size.bytes();
+                let dst = dst.load_scalar(fx);
+                let src = codegen_operand(fx, src).load_scalar(fx);
+                let count = codegen_operand(fx, count).load_scalar(fx);
+                let bytes = fx.bcx.imul_imm(count, elem_size as i64);
+                fx.bcx.memop(MemOpKind::Copy, dst, src, bytes);
+            }
+        },
+    }
+}
+
+fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, rvalue: &Rvalue<'tcx>) {
+    let dest_layout = lval.layout();
+    match *rvalue {
+        Rvalue::Use(Operand::Constant(ref c), _) => crate::constant::write_constant_operand(fx, lval, c),
+        Rvalue::Use(ref operand, _) => {
+            let val = codegen_operand(fx, operand);
+            lval.write_cvalue(fx, val);
+        }
+        Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
+            let place = codegen_place(fx, place);
+            let r = place.place_ref(fx, dest_layout);
+            lval.write_cvalue(fx, r);
+        }
+        Rvalue::Reborrow(_, _, place) => {
+            let cplace = codegen_place(fx, place);
+            let val = cplace.to_cvalue(fx);
+            lval.write_cvalue_transmute(fx, val);
+        }
+        Rvalue::ThreadLocalRef(def_id) => {
+            let val = crate::constant::codegen_tls_ref(fx, def_id, dest_layout);
+            lval.write_cvalue(fx, val);
+        }
+        Rvalue::BinaryOp(bin_op, ref lhs_rhs) => {
+            let lhs = codegen_operand(fx, &lhs_rhs.0);
+            let rhs = codegen_operand(fx, &lhs_rhs.1);
+            let res = if let Some(op) = bin_op.overflowing_to_wrapping() {
+                crate::num::codegen_checked_int_binop(fx, op, lhs, rhs)
+            } else {
+                crate::num::codegen_binop(fx, bin_op, lhs, rhs)
+            };
+            lval.write_cvalue(fx, res);
+        }
+        Rvalue::UnaryOp(un_op, ref operand) => {
+            let operand = codegen_operand(fx, operand);
+            let layout = operand.layout();
+            let res = match un_op {
+                UnOp::Not => {
+                    let val = operand.load_scalar(fx);
+                    match layout.ty.kind() {
+                        ty::Bool => {
+                            let one = fx.bcx.iconst(Type::I8, 1);
+                            CValue::by_val(fx.bcx.bxor(val, one), layout)
+                        }
+                        ty::Uint(_) | ty::Int(_) => {
+                            let ty = fx.bcx.ty(val);
+                            CValue::by_val(fx.bcx.unary(UnaryOp::Bnot, ty, val), layout)
+                        }
+                        _ => bug(format_args!("Not on {:?}", layout.ty)),
+                    }
+                }
+                UnOp::Neg => {
+                    let val = operand.load_scalar(fx);
+                    let ty = fx.bcx.ty(val);
+                    match layout.ty.kind() {
+                        ty::Int(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Ineg, ty, val), layout),
+                        ty::Float(ty::FloatTy::F128) if ty == Type::V128 => {
+                            let bits = fx.bitcast_to(val, Type::I128);
+                            let sign = fx.iconst_bits(Type::I128, 1 << 127);
+                            let bits = fx.bcx.bxor(bits, sign);
+                            CValue::by_val(fx.bitcast_to(bits, ty), layout)
+                        }
+                        ty::Float(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Fneg, ty, val), layout),
+                        _ => bug(format_args!("Neg on {:?}", layout.ty)),
+                    }
+                }
+                UnOp::PtrMetadata => match layout.backend_repr {
+                    BackendRepr::Scalar(_) => CValue::zst(dest_layout),
+                    BackendRepr::ScalarPair { .. } => CValue::by_val(operand.load_scalar_pair(fx).1, dest_layout),
+                    _ => bug(format_args!("PtrMetadata of {:?}", layout.ty)),
+                },
+            };
+            lval.write_cvalue(fx, res);
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _), ref operand, _) => {
+            let from_ty = fx.monomorphize(operand.ty(&fx.mir.local_decls, fx.tcx));
+            match *from_ty.kind() {
+                ty::FnDef(def_id, args) => {
+                    let instance =
+                        Instance::resolve_for_fn_ptr(fx.tcx, fx.typing_env(), def_id, args.no_bound_vars().unwrap())
+                            .unwrap();
+                    let fid = fx.mcx.get_func(instance);
+                    let addr = fx.symbol_addr(IrSym::Func(fid));
+                    lval.write_cvalue(fx, CValue::by_val(addr, dest_layout));
+                }
+                _ => bug(format_args!("ReifyFnPointer on {:?}", from_ty)),
+            }
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::UnsafeFnPointer, _), ref operand, _) => {
+            let operand = codegen_operand(fx, operand);
+            lval.write_cvalue(fx, operand.transmute_layout(dest_layout));
+        }
+        Rvalue::Cast(
+            CastKind::PointerCoercion(PointerCoercion::MutToConstPointer | PointerCoercion::ArrayToPointer, _),
+            ..,
+        ) => bug(format_args!("{rvalue:?} should not appear in codegen")),
+        Rvalue::Cast(
+            CastKind::IntToInt
+            | CastKind::FloatToFloat
+            | CastKind::FloatToInt
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr
+            | CastKind::PtrToPtr
+            | CastKind::PointerExposeProvenance
+            | CastKind::PointerWithExposedProvenance,
+            ref operand,
+            to_ty,
+        ) => {
+            let operand = codegen_operand(fx, operand);
+            let from_ty = operand.layout().ty;
+            let to_ty = fx.monomorphize(to_ty);
+            let is_wide = |fx: &FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>| {
+                matches!(layout.backend_repr, BackendRepr::ScalarPair { .. })
+                    && layout.ty.builtin_deref(true).is_some_and(|p| fx.type_has_metadata(p))
+            };
+            if is_wide(fx, operand.layout()) {
+                if is_wide(fx, dest_layout) {
+                    lval.write_cvalue(fx, operand.transmute_layout(dest_layout));
+                } else {
+                    let (ptr, _) = operand.load_scalar_pair(fx);
+                    lval.write_cvalue(fx, CValue::by_val(ptr, dest_layout));
+                }
+            } else {
+                let from = operand.load_scalar(fx);
+                let to_ir = match dest_layout.backend_repr {
+                    BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                    _ => bug(format_args!("cast to non-scalar {to_ty:?}")),
+                };
+                let res = crate::num::int_or_float_cast(fx, from, type_sign(from_ty), to_ir, type_sign(to_ty));
+                lval.write_cvalue(fx, CValue::by_val(res, dest_layout));
+            }
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ClosureFnPointer(_), _), ref operand, _) => {
+            let operand = codegen_operand(fx, operand);
+            match *operand.layout().ty.kind() {
+                ty::Closure(def_id, args) => {
+                    let instance = Instance::resolve_closure(fx.tcx, def_id, args, ty::ClosureKind::FnOnce);
+                    let fid = fx.mcx.get_func(instance);
+                    let addr = fx.symbol_addr(IrSym::Func(fid));
+                    lval.write_cvalue(fx, CValue::by_val(addr, dest_layout));
+                }
+                _ => bug(format_args!("{} cannot be cast to a fn ptr", operand.layout().ty)),
+            }
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), ref operand, _) => {
+            let operand = codegen_operand(fx, operand);
+            coerce_unsized_into(fx, operand, lval);
+        }
+        Rvalue::Cast(CastKind::Transmute | CastKind::BoxDerefTransmute | CastKind::Subtype, ref operand, _) => {
+            let operand = codegen_operand(fx, operand);
+            lval.write_cvalue_transmute(fx, operand);
+        }
+        Rvalue::Discriminant(place) => {
+            let place = codegen_place(fx, place);
+            let value = place.to_cvalue(fx);
+            codegen_get_discriminant(fx, lval, value, dest_layout);
+        }
+        Rvalue::Repeat(ref operand, times) => {
+            let times = fx.monomorphize(times).try_to_target_usize(fx.tcx).expect("monomorphic const");
+            let operand = if let Operand::Constant(c) = operand {
+                let (val, ty) = crate::constant::eval_constant(fx, c);
+                if dest_layout.is_zst() || val.all_bytes_uninit(fx.tcx) {
+                    return;
+                }
+                // An integer bit pattern (including the bits of a float)
+                // covers the whole element. Never splat pointer provenance
+                // or the arbitrary bytes of padding and uninitialized data.
+                if let Some(int) = val.try_to_scalar_int()
+                    && int.size().bytes().checked_mul(times) == Some(dest_layout.size.bytes())
+                {
+                    let bits = int.to_bits(int.size());
+                    let byte = bits as u8;
+                    if bits == int.size().truncate(u128::from_le_bytes([byte; 16])) {
+                        let dst = lval.to_ptr().get_addr(fx);
+                        let v = fx.bcx.iconst(Type::I8, i64::from(byte));
+                        let len = fx.bcx.iconst(fx.ptr_ty(), dest_layout.size.bytes() as i64);
+                        fx.bcx.memop(MemOpKind::Set, dst, v, len);
+                        return;
+                    }
+                }
+                crate::constant::codegen_const_value(fx, val, ty)
+            } else {
+                codegen_operand(fx, operand)
+            };
+            if dest_layout.is_zst() {
+                return;
+            }
+            let elem_size = operand.layout().size.bytes();
+            if elem_size == 1 {
+                // A one-byte element need not be a scalar (`MaybeUninit<AtomicU8>`
+                // is a union in memory): then its byte is read from memory.
+                let val = if operand.layout().backend_repr.is_scalar() {
+                    let val = operand.load_scalar(fx);
+                    fx.bitcast_to(val, Type::I8)
+                } else {
+                    let ptr = operand.force_stack(fx).0;
+                    ptr.load(fx, Type::I8, whizzler_ir::MemFlags::default())
+                };
+                let addr = lval.to_ptr().get_addr(fx);
+                let len = fx.bcx.iconst(fx.ptr_ty(), times as i64);
+                fx.bcx.memop(MemOpKind::Set, addr, val, len);
+            } else if times <= 8 {
+                for i in 0..times {
+                    let to = lval.place_constant_index(fx, i);
+                    to.write_cvalue(fx, operand);
+                }
+            } else {
+                let loop_block = fx.bcx.create_block();
+                let body = fx.bcx.create_block();
+                let done = fx.bcx.create_block();
+                let ptr = fx.ptr_ty();
+                let index = fx.bcx.append_block_param(loop_block, ptr);
+                let zero = fx.bcx.iconst(ptr, 0);
+                fx.bcx.jump(loop_block, &[zero]);
+                fx.bcx.switch_to_block(loop_block);
+                let c = fx.bcx.icmp_imm(IntCC::Eq, index, times as i64);
+                fx.bcx.brif(c, done, &[], body, &[]);
+                fx.bcx.switch_to_block(body);
+                fx.bcx.seal_block(body);
+                let to = lval.place_index(fx, index);
+                to.write_cvalue(fx, operand);
+                let next = fx.bcx.iadd_imm(index, 1);
+                fx.bcx.jump(loop_block, &[next]);
+                fx.bcx.seal_block(loop_block);
+                fx.bcx.switch_to_block(done);
+                fx.bcx.seal_block(done);
+            }
+        }
+        Rvalue::Aggregate(ref kind, ref operands) if matches!(**kind, AggregateKind::RawPtr(..)) => {
+            let [data, meta] = &*operands.raw else { bug(format_args!("RawPtr fields")) };
+            let data = codegen_operand(fx, data);
+            let meta = codegen_operand(fx, meta);
+            let v = if meta.layout().is_zst() {
+                data.transmute_layout(dest_layout)
+            } else {
+                let d = data.load_scalar(fx);
+                let m = meta.load_scalar(fx);
+                CValue::by_val_pair(d, m, dest_layout)
+            };
+            lval.write_cvalue(fx, v);
+        }
+        Rvalue::Aggregate(ref kind, ref operands) => {
+            let (variant_index, variant_dest, active_field_index) = match **kind {
+                mir::AggregateKind::Adt(_, variant_index, _, _, active_field_index) => {
+                    (variant_index, lval.downcast_variant(fx, variant_index), active_field_index)
+                }
+                _ => (rustc_abi::FIRST_VARIANT, lval, None),
+            };
+            // Scalar-pair aggregates written to SSA vars: build the pair directly.
+            for (i, operand) in operands.iter_enumerated() {
+                let field_index = active_field_index.unwrap_or(i);
+                let field = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
+                    if let mir::AggregateKind::Array(_) = **kind {
+                        variant_dest.place_constant_index(fx, u64::from(field_index.as_u32()))
+                    } else {
+                        variant_dest.place_field(fx, field_index)
+                    }
+                };
+                if let Operand::Constant(c) = operand {
+                    let to = field(fx);
+                    crate::constant::write_constant_operand(fx, to, c);
+                    continue;
+                }
+                let operand = codegen_operand(fx, operand);
+                let to = field(fx);
+                to.write_cvalue(fx, operand);
+            }
+            codegen_set_discriminant(fx, lval, variant_index);
+        }
+        Rvalue::WrapUnsafeBinder(ref operand, _) => {
+            let operand = codegen_operand(fx, operand);
+            lval.write_cvalue_transmute(fx, operand);
+        }
+        Rvalue::CopyForDeref(_) => bug(format_args!("CopyForDeref in codegen")),
+    }
+}
+
+pub(crate) fn type_sign(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Int(..))
+}
+
+fn codegen_array_len<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>) -> Value {
+    match *place.layout().ty.kind() {
+        ty::Array(_, len) => {
+            let len = fx.monomorphize(len).try_to_target_usize(fx.tcx).expect("monomorphic const") as i64;
+            fx.bcx.iconst(fx.ptr_ty(), len)
+        }
+        ty::Slice(_) | ty::Str => place.to_ptr_unsized().1,
+        _ => bug(format_args!("array len of {:?}", place.layout().ty)),
+    }
+}
+
+pub(crate) fn codegen_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: Place<'tcx>) -> CPlace<'tcx> {
+    let mut cplace = fx.get_local_place(place.local);
+    for elem in place.projection {
+        match elem {
+            PlaceElem::Deref => cplace = cplace.place_deref(fx),
+            PlaceElem::OpaqueCast(ty) => bug(format_args!("OpaqueCast({ty}) in codegen")),
+            PlaceElem::PhantomDeref => bug(format_args!("PhantomDeref in codegen")),
+            PlaceElem::UnwrapUnsafeBinder(ty) => {
+                let ty = fx.monomorphize(ty);
+                cplace = cplace.place_transmute_type(fx, ty);
+            }
+            PlaceElem::Field(field, _) => cplace = cplace.place_field(fx, field),
+            PlaceElem::Index(local) => {
+                let index = fx.get_local_place(local).to_cvalue(fx).load_scalar(fx);
+                cplace = cplace.place_index(fx, index);
+            }
+            PlaceElem::ConstantIndex { offset, from_end: false, .. } => cplace = cplace.place_constant_index(fx, offset),
+            PlaceElem::ConstantIndex { offset, from_end: true, .. } => {
+                let len = codegen_array_len(fx, cplace);
+                let index = fx.bcx.iadd_imm(len, -(offset as i64));
+                cplace = cplace.place_index(fx, index);
+            }
+            PlaceElem::Subslice { from, to, from_end } => match cplace.layout().ty.kind() {
+                ty::Array(elem_ty, _) => {
+                    let elem_layout = fx.layout_of(*elem_ty);
+                    let ptr = cplace.to_ptr();
+                    let p = ptr.offset_i64(fx, elem_layout.size.bytes() as i64 * from as i64);
+                    cplace = CPlace::for_ptr(p, fx.layout_of(Ty::new_array(fx.tcx, *elem_ty, to - from)));
+                }
+                ty::Slice(elem_ty) => {
+                    assert!(from_end);
+                    let elem_layout = fx.layout_of(*elem_ty);
+                    let (ptr, len) = cplace.to_ptr_unsized();
+                    let p = ptr.offset_i64(fx, elem_layout.size.bytes() as i64 * from as i64);
+                    let l = fx.bcx.iadd_imm(len, -((from + to) as i64));
+                    cplace = CPlace::for_ptr_with_extra(p, l, cplace.layout());
+                }
+                _ => unreachable!(),
+            },
+            PlaceElem::Downcast(_, variant) => cplace = cplace.downcast_variant(fx, variant),
+        }
+    }
+    cplace
+}
+
+pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: &Operand<'tcx>) -> CValue<'tcx> {
+    match operand {
+        Operand::Move(place) | Operand::Copy(place) => {
+            let cplace = codegen_place(fx, *place);
+            cplace.to_cvalue(fx)
+        }
+        Operand::Constant(const_) => crate::constant::codegen_constant_operand(fx, const_),
+        Operand::RuntimeChecks(checks) => {
+            let val = checks.value(fx.tcx.sess);
+            let layout = fx.layout_of(fx.tcx.types.bool);
+            CValue::const_val(fx, layout, val as u128)
+        }
+    }
+}
+
+// ===================================================================== panics
+
+pub(crate) fn codegen_panic_nounwind<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, msg_str: &str, span: Span) {
+    let msg_ptr = crate::constant::pointer_for_anonymous_str(fx, msg_str);
+    let msg_len = fx.bcx.iconst(fx.ptr_ty(), msg_str.len() as i64);
+    codegen_panic_inner(fx, LangItem::PanicNounwind, &[msg_ptr, msg_len], span);
+}
+
+pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_item: LangItem, args: &[Value], span: Span) {
+    let cur = fx.bcx.current_block().unwrap();
+    fx.bcx.set_cold(cur);
+    let def_id = fx.tcx.require_lang_item(lang_item, span);
+    let instance = Instance::mono(fx.tcx, def_id);
+    if rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization(fx.tcx, instance) {
+        fx.bcx.trap(2);
+        return;
+    }
+    let symbol_name = crate::instance_symbol_name(fx.tcx, instance);
+    let sig = Signature {
+        params: args.iter().map(|&a| AbiParam::new(fx.bcx.ty(a))).collect(),
+        returns: vec![],
+        ..Default::default()
+    };
+    let id = fx.mcx.module.declare_func(symbol_name, sig, Linkage::Import);
+    fx.mcx.module.decls.funcs[id.index()].cold = true;
+    if fx.mcx.unwind {
+        let can_unwind = fx.mcx.fn_abi(instance).can_unwind;
+        fx.mcx.module.decls.funcs[id.index()].nounwind |= !can_unwind;
+        fx.bcx.call(id, args, &[]);
+        invoke_after_call(fx, can_unwind);
+    } else {
+        fx.mcx.module.decls.funcs[id.index()].noreturn = true;
+        fx.bcx.call(id, args, &[]);
+    }
+    fx.bcx.trap(1);
+}
+
+// ================================================================ ADT helpers
+
+pub(crate) fn codegen_set_discriminant<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>, variant_index: VariantIdx) {
+    let layout = place.layout();
+    if layout.is_variant_uninhabited(variant_index) {
+        return;
+    }
+    match layout.variants {
+        Variants::Empty => unreachable!(),
+        Variants::Single { index } => assert_eq!(index, variant_index),
+        Variants::Multiple { tag: _, tag_field, tag_encoding: TagEncoding::Direct, variants: _ } => {
+            let ptr = place.place_field(fx, tag_field);
+            let to = layout.ty.discriminant_for_variant(fx.tcx, variant_index).unwrap().val;
+            let to = ptr.layout().size.truncate(to);
+            let v = fx.const_scalar_value(ptr.layout(), to);
+            ptr.write_cvalue(fx, CValue::by_val(v, ptr.layout()));
+        }
+        Variants::Multiple {
+            tag: _,
+            tag_field,
+            tag_encoding: TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start },
+            variants: _,
+        } => {
+            if variant_index != untagged_variant {
+                let niche = place.place_field(fx, tag_field);
+                let niche_value = variant_index.as_u32() - niche_variants.start.as_u32();
+                let niche_value = (niche_value as u128).wrapping_add(niche_start);
+                let niche_value = niche.layout().size.truncate(niche_value);
+                let v = fx.const_scalar_value(niche.layout(), niche_value);
+                niche.write_cvalue(fx, CValue::by_val(v, niche.layout()));
+            }
+        }
+    }
+}
+
+pub(crate) fn codegen_get_discriminant<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    dest: CPlace<'tcx>,
+    value: CValue<'tcx>,
+    dest_layout: TyAndLayout<'tcx>,
+) {
+    let layout = value.layout();
+    if layout.is_uninhabited() {
+        return;
+    }
+    let cast_to = match dest_layout.backend_repr {
+        BackendRepr::Scalar(s) => fx.scalar_ty(s),
+        _ => bug(format_args!("discriminant dest")),
+    };
+    let (tag_scalar, tag_field, tag_encoding) = match &layout.variants {
+        Variants::Empty => unreachable!(),
+        Variants::Single { index } => {
+            let discr_val = layout
+                .ty
+                .discriminant_for_variant(fx.tcx, *index)
+                .map_or(u128::from(index.as_u32()), |discr| discr.val);
+            let v = fx.iconst_bits(cast_to, dest_layout.size.truncate(discr_val));
+            dest.write_cvalue(fx, CValue::by_val(v, dest_layout));
+            return;
+        }
+        Variants::Multiple { tag, tag_field, tag_encoding, variants: _ } => (tag, *tag_field, tag_encoding),
+    };
+    let tag = value.value_field(fx, tag_field);
+    let tag = tag.load_scalar(fx);
+    let tag_ty = fx.bcx.ty(tag);
+    let tag = if tag_ty.is_float() { fx.bitcast_to(tag, tag_ty.as_int()) } else { tag };
+    match *tag_encoding {
+        TagEncoding::Direct => {
+            let signed = match tag_scalar.primitive() {
+                Primitive::Int(_, signed) => signed,
+                _ => false,
+            };
+            let val = fx.bcx.int_cast(tag, cast_to, signed);
+            dest.write_cvalue(fx, CValue::by_val(val, dest_layout));
+        }
+        TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start } => {
+            let relative_max = niche_variants.last.as_u32() - niche_variants.start.as_u32();
+            let tag_ty = fx.bcx.ty(tag);
+            let ns = fx.iconst_bits(tag_ty, niche_start & mask128(tag_ty));
+            // For Option and other binary enums the predicate itself is
+            // the discriminant. Its polarity follows the layout.
+            let tagged = niche_variants.start.as_u32();
+            if relative_max == 0 && matches!((tagged, untagged_variant.as_u32()), (0, 1) | (1, 0)) {
+                let cc = if tagged == 1 { IntCC::Eq } else { IntCC::Ne };
+                let bit = fx.bcx.icmp(cc, tag, ns);
+                let discr = fx.bcx.int_cast(bit, cast_to, false);
+                dest.write_cvalue(fx, CValue::by_val(discr, dest_layout));
+                return;
+            }
+            let (is_niche, tagged_discr, delta) = if relative_max == 0 {
+                let is_niche = fx.bcx.icmp(IntCC::Eq, tag, ns);
+                let tagged = fx.bcx.iconst(cast_to, i64::from(tagged));
+                (is_niche, tagged, 0)
+            } else {
+                let relative = fx.bcx.isub(tag, ns);
+                let cast_tag = fx.bcx.int_cast(relative, cast_to, false);
+                let rm = fx.iconst_bits(tag_ty, relative_max as u128);
+                let is_niche = fx.bcx.icmp(IntCC::Ule, relative, rm);
+                (is_niche, cast_tag, i64::from(tagged))
+            };
+            let tagged_discr = if delta == 0 { tagged_discr } else { fx.bcx.iadd_imm(tagged_discr, delta) };
+            let untagged = fx.bcx.iconst(cast_to, untagged_variant.as_u32() as i64);
+            let discr = fx.bcx.select(is_niche, tagged_discr, untagged);
+            dest.write_cvalue(fx, CValue::by_val(discr, dest_layout));
+        }
+    }
+}
+
+fn mask128(ty: Type) -> u128 {
+    if ty.bits() >= 128 { u128::MAX } else { (1u128 << ty.bits()) - 1 }
+}
+
+pub(crate) fn vtable_flags() -> MemFlags {
+    MemFlags::trusted().with(MemFlags::READONLY)
+}
+
+pub(crate) fn vtable_entry(fx: &mut FunctionCx<'_, '_, '_>, vtable: Value, idx: usize) -> Value {
+    let ptr = fx.ptr_ty();
+    fx.bcx.load(ptr, vtable_flags(), vtable, (idx * ptr.bytes() as usize) as i32)
+}
+
+/// Computes `(size, align)` of a possibly unsized value.
+pub(crate) fn size_and_align_of<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    layout: TyAndLayout<'tcx>,
+    info: Option<Value>,
+) -> (Value, Value) {
+    let ptr = fx.ptr_ty();
+    if layout.is_sized() {
+        return (
+            fx.bcx.iconst(ptr, layout.size.bytes() as i64),
+            fx.bcx.iconst(ptr, layout.align.bytes() as i64),
+        );
+    }
+    let ty = layout.ty;
+    match ty.kind() {
+        ty::Dynamic(..) => (
+            vtable_entry(fx, info.unwrap(), ty::COMMON_VTABLE_ENTRIES_SIZE),
+            vtable_entry(fx, info.unwrap(), ty::COMMON_VTABLE_ENTRIES_ALIGN),
+        ),
+        ty::Slice(_) | ty::Str => {
+            let unit = layout.field(fx, 0);
+            (
+                fx.bcx.imul_imm(info.unwrap(), unit.size.bytes() as i64),
+                fx.bcx.iconst(ptr, unit.align.bytes() as i64),
+            )
+        }
+        ty::Adt(..) | ty::Tuple(..) => {
+            let i = layout.fields.count() - 1;
+            let unsized_offset_unadjusted = fx.bcx.iconst(ptr, layout.fields.offset(i).bytes() as i64);
+            let sized_align = fx.bcx.iconst(ptr, layout.align.bytes() as i64);
+            let field_layout = layout.field(fx, i);
+            let (unsized_size, mut unsized_align) = size_and_align_of(fx, field_layout, info);
+            if let ty::Adt(def, _) = ty.kind()
+                && let Some(packed) = def.repr().pack
+            {
+                let packed = fx.bcx.iconst(ptr, packed.bytes() as i64);
+                let cmp = fx.bcx.icmp(IntCC::Ult, unsized_align, packed);
+                unsized_align = fx.bcx.select(cmp, unsized_align, packed);
+            }
+            let cmp = fx.bcx.icmp(IntCC::Ugt, sized_align, unsized_align);
+            let full_align = fx.bcx.select(cmp, sized_align, unsized_align);
+            let full_size = fx.bcx.iadd(unsized_offset_unadjusted, unsized_size);
+            let addend = fx.bcx.iadd_imm(full_align, -1);
+            let add = fx.bcx.iadd(full_size, addend);
+            let neg = fx.bcx.unary(UnaryOp::Ineg, ptr, full_align);
+            let full_size = fx.bcx.band(add, neg);
+            (full_size, full_align)
+        }
+        _ => fx.tcx.dcx().fatal(format!("size_and_align_of for {ty} is not supported")),
+    }
+}
+
+fn unsized_info<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, source: Ty<'tcx>, target: Ty<'tcx>, old_info: Option<Value>) -> Value {
+    let (source, target) = fx.tcx.struct_lockstep_tails_for_codegen(source, target, fx.typing_env());
+    match (&source.kind(), &target.kind()) {
+        (&ty::Array(_, len), &ty::Slice(_)) => {
+            fx.bcx.iconst(fx.ptr_ty(), len.try_to_target_usize(fx.tcx).expect("monomorphic const") as i64)
+        }
+        (&ty::Dynamic(data_a, _), &ty::Dynamic(data_b, _)) => {
+            let old_info = old_info.expect("missing old info for trait upcasting");
+            let b_principal = data_b.principal_def_id();
+            if data_a.principal_def_id() == b_principal || b_principal.is_none() {
+                return old_info;
+            }
+            match fx.tcx.supertrait_vtable_slot((source, target)) {
+                Some(idx) => vtable_entry(fx, old_info, idx),
+                None => old_info,
+            }
+        }
+        (_, ty::Dynamic(data, ..)) => {
+            let trait_ref = data.principal().map(|p| fx.tcx.instantiate_bound_regions_with_erased(p));
+            crate::constant::vtable_addr(fx, source, trait_ref)
+        }
+        _ => bug(format_args!("unsized_info: invalid unsizing {source:?} -> {target:?}")),
+    }
+}
+
+fn unsize_ptr<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    src: Value,
+    src_layout: TyAndLayout<'tcx>,
+    dst_layout: TyAndLayout<'tcx>,
+    old_info: Option<Value>,
+) -> (Value, Value) {
+    match (&src_layout.ty.kind(), &dst_layout.ty.kind()) {
+        (&ty::Ref(_, a, _), &ty::Ref(_, b, _))
+        | (&ty::Ref(_, a, _), &ty::RawPtr(b, _))
+        | (&ty::RawPtr(a, _), &ty::RawPtr(b, _)) => (src, unsized_info(fx, *a, *b, old_info)),
+        (&ty::Adt(def_a, _), &ty::Adt(def_b, _)) => {
+            assert_eq!(def_a, def_b);
+            if src_layout == dst_layout {
+                return (src, old_info.unwrap());
+            }
+            let mut result = None;
+            for i in 0..src_layout.fields.count() {
+                let src_f = src_layout.field(fx, i);
+                if src_f.is_1zst() {
+                    continue;
+                }
+                let dst_f = dst_layout.field(fx, i);
+                result = Some(unsize_ptr(fx, src, src_f, dst_f, old_info));
+            }
+            result.unwrap()
+        }
+        _ => bug(format_args!("unsize_ptr: bad types")),
+    }
+}
+
+pub(crate) fn coerce_unsized_into<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, src: CValue<'tcx>, dst: CPlace<'tcx>) {
+    let src_ty = src.layout().ty;
+    let dst_ty = dst.layout().ty;
+    match (&src_ty.kind(), &dst_ty.kind()) {
+        (ty::Pat(a, _), ty::Pat(b, _)) => {
+            let src = src.transmute_layout(fx.layout_of(*a));
+            let dst = dst.place_transmute_type(fx, *b);
+            coerce_unsized_into(fx, src, dst)
+        }
+        (&ty::Ref(..), &ty::Ref(..)) | (&ty::Ref(..), &ty::RawPtr(..)) | (&ty::RawPtr(..), &ty::RawPtr(..)) => {
+            let (base, info) = if fx.layout_of(src.layout().ty.builtin_deref(true).unwrap()).is_unsized() {
+                let (old_base, old_info) = src.load_scalar_pair(fx);
+                unsize_ptr(fx, old_base, src.layout(), dst.layout(), Some(old_info))
+            } else {
+                let base = src.load_scalar(fx);
+                unsize_ptr(fx, base, src.layout(), dst.layout(), None)
+            };
+            dst.write_cvalue(fx, CValue::by_val_pair(base, info, dst.layout()));
+        }
+        (&ty::Adt(def_a, _), &ty::Adt(def_b, _)) => {
+            assert_eq!(def_a, def_b);
+            for i in 0..def_a.variant(rustc_abi::FIRST_VARIANT).fields.len() {
+                let src_f = src.value_field(fx, FieldIdx::new(i));
+                let dst_f = dst.place_field(fx, FieldIdx::new(i));
+                if dst_f.layout().is_zst() {
+                    continue;
+                }
+                if src_f.layout().ty == dst_f.layout().ty {
+                    dst_f.write_cvalue(fx, src_f);
+                } else {
+                    coerce_unsized_into(fx, src_f, dst_f);
+                }
+            }
+        }
+        _ => bug(format_args!("coerce_unsized_into: invalid coercion {src_ty:?} -> {dst_ty:?}")),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_virtual(instance: Instance<'_>) -> bool {
+    matches!(instance.def, InstanceKind::Virtual(..))
+}
+
+
+/// Inline assembly. Supported: templates with no instructions (only
+/// comments/whitespace, e.g. `asm!("/*{0}*/", inout(reg) x)` used as an
+/// optimization barrier) and a few no-operand hints/barriers. The asm does
+/// nothing, so `inout` operands keep their input value.
+fn codegen_inline_asm<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    span: Span,
+    template: &[rustc_ast::InlineAsmTemplatePiece],
+    operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
+    targets: &[BasicBlock],
+) {
+    use rustc_ast::InlineAsmTemplatePiece;
+    // Unwinding out of assembly needs an unwind edge on the call and unwind tables for the assembly; neither is made
+    // yet, so a panic would abort past every `catch_unwind`. LLVM compiles the crate instead.
+    if options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND) {
+        fx.tcx.dcx().span_fatal(span, "inline assembly with options(may_unwind) is not supported by rustc_codegen_whizzler yet");
+    }
+    // aarch64: straight-line templates are assembled instruction by instruction.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && crate::asm::try_codegen_aarch64(fx, template, operands) {
+        match targets.first() {
+            Some(&t) => {
+                let b = fx.get_block(t);
+                fx.bcx.jump(b, &[]);
+            }
+            None => fx.bcx.trap(1),
+        }
+        return;
+    }
+    let mut text = String::new();
+    for piece in template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) => text.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { .. } => text.push_str("{}"),
+        }
+    }
+    // Strip comments and whitespace (and keep a copy with its statements apart).
+    let mut code = String::new();
+    let mut statements = String::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |e| &r[e + 2..]);
+        } else if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |e| &rest[e..]);
+        } else {
+            let c = rest.chars().next().unwrap();
+            if !c.is_whitespace() && c != ';' {
+                code.push(c);
+            }
+            statements.push(if c == ';' { '\n' } else { c.to_ascii_lowercase() });
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let code = code.to_ascii_lowercase();
+    // `brk #imm` that does not return (std's `__fastfail` on Windows on ARM
+    // is `brk 0xF003`): use the trap instruction directly only without
+    // operands. Exception handlers can observe input registers, so pass
+    // operand-bearing templates through the assembler wrapper.
+    if targets.is_empty()
+        && operands.is_empty()
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && let Some(imm) = code.strip_prefix("brk")
+    {
+        let imm = imm.trim_start_matches('#');
+        let value = match imm.strip_prefix("0x") {
+            Some(h) => u16::from_str_radix(h, 16).ok(),
+            None => imm.parse::<u16>().ok(),
+        };
+        if let Some(v) = value.filter(|&v| v >= whizzler_ir::TRAP_BRK_IMM) {
+            fx.bcx.trap(v);
+            return;
+        }
+    }
+    // Windows x64 uses the same hardware feature detection as its prebuilt std.
+    // Preserve the full instruction template, including CPUID and XGETBV.
+    let native_detection = crate::is_win64(&fx.tcx.sess.target);
+    // (a `cpuid` instruction, not the word in a label, symbol, or `#` comment)
+    let runs_cpuid = statements.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or("").trim();
+        let l = match l.split_once(':') {
+            Some((label, rest)) if !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') => rest.trim(),
+            _ => l,
+        };
+        l.split_whitespace().next() == Some("cpuid")
+    });
+    // `__cpuid_count`: the instruction, with the features whizzler cannot
+    // compile code for hidden (see `codegen_cpuid`).
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && !native_detection && runs_cpuid
+        && crate::simd::codegen_cpuid(fx, operands)
+    {
+        match targets.first() {
+            Some(&t) => {
+                let b = fx.get_block(t);
+                fx.bcx.jump(b, &[]);
+            }
+            None => fx.bcx.trap(1),
+        }
+        return;
+    }
+    // Any other form of x86 feature detection: the CPU reports
+    // nothing, so only the compile-time (baseline) features are used and
+    // code behind run-time detection is never selected.
+    let no_features = !native_detection && (runs_cpuid || code == "xgetbv");
+    let hint = matches!(code.as_str(), "nop" | "pause" | "mfence" | "lfence" | "sfence");
+    match code.as_str() {
+        "" => {}
+        // x86 hints and fences are the exact instruction when the assembler is at hand.
+        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false) => {
+            match targets.first() {
+                Some(&t) => {
+                    let b = fx.get_block(t);
+                    fx.bcx.jump(b, &[]);
+                }
+                None => fx.bcx.trap(1),
+            }
+            return;
+        }
+        "nop" | "yield" | "pause" => {}
+        "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
+            fx.bcx.fence(whizzler_ir::AtomicOrdering::SeqCst)
+        }
+        _ if no_features => {}
+        // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
+        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
+            match targets.first() {
+                Some(&t) => {
+                    let b = fx.get_block(t);
+                    fx.bcx.jump(b, &[]);
+                }
+                None => fx.bcx.trap(1),
+            }
+            return;
+        }
+        _ => fx.tcx.dcx().span_fatal(
+            span,
+            format!("inline assembly is not supported by rustc_codegen_whizzler yet (template: `{}`)", text.trim()),
+        ),
+    }
+    for op in operands {
+        match op {
+            // a zero of the output's own width (a `u64` output gets 64 zero bits)
+            InlineAsmOperand::InOut { in_value, out_place: Some(place), .. } if no_features => {
+                codegen_operand(fx, in_value);
+                let p = codegen_place(fx, *place);
+                let zero = crate::place::CValue::const_val(fx, p.layout(), 0);
+                p.write_cvalue(fx, zero);
+            }
+            InlineAsmOperand::Out { place: Some(place), .. } if no_features => {
+                let p = codegen_place(fx, *place);
+                let zero = crate::place::CValue::const_val(fx, p.layout(), 0);
+                p.write_cvalue(fx, zero);
+            }
+            InlineAsmOperand::InOut { in_value, out_place: Some(place), .. } => {
+                let v = codegen_operand(fx, in_value);
+                let p = codegen_place(fx, *place);
+                p.write_cvalue(fx, v);
+            }
+            InlineAsmOperand::In { value, .. } => {
+                codegen_operand(fx, value);
+            }
+            InlineAsmOperand::Out { place: None, .. }
+            | InlineAsmOperand::InOut { out_place: None, .. }
+            | InlineAsmOperand::Const { .. }
+            | InlineAsmOperand::SymFn { .. }
+            | InlineAsmOperand::SymStatic { .. } => {}
+            InlineAsmOperand::Out { place: Some(_), .. } | InlineAsmOperand::Label { .. } => fx.tcx.dcx().span_fatal(
+                span,
+                "inline assembly with outputs or labels is not supported by rustc_codegen_whizzler yet",
+            ),
+        }
+    }
+    match targets.first() {
+        Some(&t) => {
+            let b = fx.get_block(t);
+            fx.bcx.jump(b, &[]);
+        }
+        None => fx.bcx.trap(1),
+    }
+}

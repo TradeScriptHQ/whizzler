@@ -1,0 +1,12 @@
+[package]
+name = "whizzler-opt"
+description = "Target-independent optimization passes for whizzler IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+whizzler-ir.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+

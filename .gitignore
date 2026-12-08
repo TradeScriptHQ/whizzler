@@ -1,0 +1,13 @@
+/target
+/target-*
+*.o
+/bench/out
+bench/*/Cargo.lock
+bench/*/*/Cargo.lock
+bench/**/rust-toolchain.toml
+
+/benchmarks/shopify-function/target
+/benchmarks/shopify-function/Cargo.lock
+
+# accidental local copies (rsync to a missing ssh host)
+/rohansharma@*

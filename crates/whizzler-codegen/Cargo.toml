@@ -1,0 +1,13 @@
+[package]
+name = "whizzler-codegen"
+description = "Target-independent machine layer of whizzler: ISA trait, relocations, register allocation, legalization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_bytes = "0.11"
+serde = { version = "1", features = ["derive"] }
+whizzler-ir.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
