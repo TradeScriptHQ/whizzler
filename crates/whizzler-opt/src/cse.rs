@@ -982,6 +982,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         let entry = f.layout[0];
         let insts = f.block_insts(entry);
         let live = insts.len();
+        if live <= 1 {
+            return removed;
+        }
         let mut loads = 0usize;
         let mut has_store = false;
         for &i in insts {
@@ -1061,6 +1064,11 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut block_has_load = tables.block_has_load;
     block_has_load.clear();
     block_has_load.resize(nblocks, false);
+    // Incoming edge counts, fused into the RPO load scan (unreachable blocks
+    // were already removed above, so `dt.rpo` visits every block in `f.layout`).
+    let mut npreds = tables.npreds;
+    npreds.clear();
+    npreds.resize(nblocks, 0);
     let mut loads = 0usize;
     let mut load_block = Block::INVALID;
     let mut has_store = false;
@@ -1068,6 +1076,27 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     for &b in &dt.rpo {
         let insts = f.block_insts(b);
         live += insts.len();
+        if let Some(&t) = insts.last() {
+            match *f.inst(t) {
+                InstData::Jump { dest } => npreds[dest.block.index()] += 1,
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    npreds[then_dest.block.index()] += 1;
+                    npreds[else_dest.block.index()] += 1;
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    npreds[normal.block.index()] += 1;
+                    npreds[unwind.block.index()] += 1;
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &f.switches[table.index()];
+                    for &(_, bc) in &sw.cases {
+                        npreds[bc.block.index()] += 1;
+                    }
+                    npreds[sw.default.block.index()] += 1;
+                }
+                _ => {}
+            }
+        }
         let mut b_load = false;
         for &i in insts {
             match f.inst(i) {
@@ -1106,33 +1135,6 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &dt.rpo, cx, !removed)) } else { None };
-    // Incoming edge counts.
-    let mut npreds = tables.npreds;
-    npreds.clear();
-    npreds.resize(nblocks, 0);
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            match *f.inst(t) {
-                InstData::Jump { dest } => npreds[dest.block.index()] += 1,
-                InstData::Brif { then_dest, else_dest, .. } => {
-                    npreds[then_dest.block.index()] += 1;
-                    npreds[else_dest.block.index()] += 1;
-                }
-                InstData::Invoke { normal, unwind, .. } => {
-                    npreds[normal.block.index()] += 1;
-                    npreds[unwind.block.index()] += 1;
-                }
-                InstData::Switch { table, .. } => {
-                    let sw = &f.switches[table.index()];
-                    for &(_, bc) in &sw.cases {
-                        npreds[bc.block.index()] += 1;
-                    }
-                    npreds[sw.default.block.index()] += 1;
-                }
-                _ => {}
-            }
-        }
-    }
     // A unique edge from the immediate dominator inherits its memory facts
     // directly. Only the other blocks ask which paths clobber memory.
     let needs_regions = has_loads && dt.rpo.iter().skip(1).any(|&b| {
@@ -1414,7 +1416,7 @@ impl Tables {
                 m.clear();
             }
         }
-        reset(&mut t.pure, 4096);
+        reset(&mut t.pure, 512);
         reset(&mut t.pure_large, 512);
         reset(&mut t.facts, 1024);
         reset(&mut t.rel, 1024);

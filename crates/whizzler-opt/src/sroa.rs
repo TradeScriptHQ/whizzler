@@ -27,15 +27,26 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    // Only a copy from a data symbol can initialize a slot to constant
-    // data. Other copies need no whole-function constant-copy analysis.
-    let c = f.layout_insts().any(|(_, i)| match *f.inst(i) {
-        InstData::MemOp { kind: MemOpKind::Copy, args: [_, src, _] } => {
-            matches!(f.value_inst_data(src), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
+    let (mut a, mut has_der, has_const_copy, mut all_reachable) = crate::slotfwd::run_with_info(f, cx);
+    let c = if has_const_copy && crate::slotfwd::const_copies(f, cx) {
+        let (a2, hd2, _, ar2) = crate::slotfwd::run_with_info(f, cx);
+        a |= a2;
+        has_der = hd2;
+        all_reachable = ar2;
+        true
+    } else {
+        false
+    };
+    if !has_der && all_reachable {
+        let mut relaxed = false;
+        for slot in &mut f.slots {
+            if slot.align > 16 {
+                slot.align = 16;
+                relaxed = true;
+            }
         }
-        _ => false,
-    }) && crate::slotfwd::const_copies(f, cx);
-    let a = crate::slotfwd::run(f, cx);
+        return a | c | relaxed;
+    }
     sroa(f) | a | c
 }
 
@@ -451,6 +462,13 @@ pub fn sroa(f: &mut Function) -> bool {
             slot.align = 16;
             relaxed = true;
         }
+    }
+    if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
+        kept_derived = an.derived;
+        if kept_derived.capacity() <= (1 << 16) {
+            let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
+        }
+        return removed || relaxed;
     }
     let mut reach: Option<Reach> = None;
     let mut regions = restrict(f, cfg, entry, &mut an, &mut reach);

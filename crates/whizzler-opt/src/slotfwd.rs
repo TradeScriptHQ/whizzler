@@ -70,15 +70,15 @@ fn recycle_scratch(sc: SlotFwdScratch) {
     }
 }
 
-fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) {
+fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) -> (bool, bool) {
     if crate::util::pipe_operands_resolved(f) {
-        slot_accesses_inner::<true>(f, decls, rpo, sc);
+        slot_accesses_inner::<true>(f, decls, rpo, sc)
     } else {
-        slot_accesses_inner::<false>(f, decls, rpo, sc);
+        slot_accesses_inner::<false>(f, decls, rpo, sc)
     }
 }
 
-fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) {
+fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) -> (bool, bool) {
     #[inline(always)]
     fn res<const R: bool>(f: &Function, v: Value) -> Value {
         if R { v } else { f.resolve(v) }
@@ -99,6 +99,7 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
     // Derived addresses: value -> (slot, offset if constant).
     let mut der = Derived { index: std::mem::take(&mut sc.der_index), data: std::mem::take(&mut sc.der_data) };
     let mut has_der = false;
+    let mut has_const_copy = false;
     for &b in rpo {
         for (k, &i) in f.block_insts(b).iter().enumerate() {
             let access = |value, offset, size| Access { value, block: b, pos: k as u32, offset, size: size as u16 };
@@ -183,9 +184,14 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                     }
                 }
                 InstData::Call { callee, .. } if is_mem_read_call(decls, callee) => {}
-                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, _, _] } => {
+                InstData::MemOp { kind: kind @ (MemOpKind::Copy | MemOpKind::Move), args: [dst, src, _] } => {
                     if let Some((s, _)) = der.get(res::<RESOLVED>(f, dst)) {
                         slots[s as usize].bad = true;
+                        if kind == MemOpKind::Copy
+                            && matches!(f.value_inst_data(res::<RESOLVED>(f, src)), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
+                        {
+                            has_const_copy = true;
+                        }
                     }
                 }
                 InstData::AtomicLoad { addr: arg, .. } | InstData::Splat { arg, .. } => {
@@ -241,16 +247,33 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
     }
     sc.der_index = der.index;
     sc.der_data = der.data;
+    (has_der, has_const_copy)
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    run_with_info(f, cx).0
+}
+
+/// Runs constant slot forwarding and also reports whether the function has any
+/// reachable `StackAddr`, any `MemOp::Copy` into a slot from read-only data,
+/// and whether all layout blocks were reachable in RPO.
+pub(crate) fn run_with_info(f: &mut Function, cx: &PassCtx) -> (bool, bool, bool, bool) {
     if f.slots.is_empty() {
-        return false;
+        return (false, false, false, true);
     }
     let mut sc = SLOTFWD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    {
+    let (has_der, has_const_copy, all_reachable) = {
         let ana = crate::util::analyses_rpo(f);
-        slot_accesses(f, cx.decls, ana.rpo(), &mut sc);
+        let rpo = ana.rpo();
+        let (hd, hcc) = slot_accesses(f, cx.decls, rpo, &mut sc);
+        (hd, hcc, rpo.len() == f.layout.len())
+    };
+    if !has_der {
+        if sc.slots.capacity() > 512 {
+            sc.slots = Vec::new();
+        }
+        recycle_scratch(sc);
+        return (false, false, false, all_reachable);
     }
     let mut dom: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut changed = false;
@@ -300,7 +323,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if changed {
         resolve_aliases_bloom(f, alias_bloom);
     }
-    changed
+    (changed, has_der, has_const_copy, all_reachable)
 }
 
 /// Derived addresses, `value -> (slot, offset if constant)`, as a dense
