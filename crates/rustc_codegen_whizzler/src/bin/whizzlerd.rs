@@ -23,6 +23,8 @@ use std::time::Instant;
 
 struct DaemonCallbacks {
     patch_dir: Option<String>,
+    delta_rlib: Option<String>,
+    delta_hit: bool,
     prewarm: bool,
     direct_err: Option<String>,
 }
@@ -54,6 +56,19 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
                 }
             }
         }
+        if let Some(ref delta_rlib) = self.delta_rlib {
+            match rustc_codegen_whizzler::try_compile_delta(tcx, std::path::Path::new(delta_rlib)) {
+                Ok(true) => {
+                    self.delta_hit = true;
+                    return rustc_driver::Compilation::Stop;
+                }
+                Ok(false) => return rustc_driver::Compilation::Continue,
+                Err(e) => {
+                    self.direct_err = Some(e);
+                    return rustc_driver::Compilation::Stop;
+                }
+            }
+        }
         rustc_driver::Compilation::Continue
     }
 }
@@ -63,6 +78,7 @@ struct CompileRequest {
     args: Vec<String>,
     env: Vec<(String, String)>,
     patch_dir: Option<String>,
+    delta_rlib: Option<String>,
     strip_incremental: bool,
     prewarm: bool,
     stdout_path: Option<String>,
@@ -102,6 +118,11 @@ impl CompileRequest {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let delta_rlib = v
+            .get("delta_rlib")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let strip_incremental = v
             .get("strip_incremental")
             .and_then(|x| x.as_bool())
@@ -125,6 +146,7 @@ impl CompileRequest {
             args,
             env,
             patch_dir,
+            delta_rlib,
             strip_incremental,
             prewarm,
             stdout_path,
@@ -249,7 +271,7 @@ impl Drop for StdioRedirect {
     }
 }
 
-fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
+fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
     let t0 = Instant::now();
 
     if !req.cwd.is_empty() {
@@ -278,17 +300,20 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
     let _stdio = StdioRedirect::install(req.stdout_path.as_deref(), req.stderr_path.as_deref());
 
     let patch_dir = req.patch_dir.clone();
+    let delta_rlib = req.delta_rlib.clone();
     let prewarm = req.prewarm;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut callbacks = DaemonCallbacks {
             patch_dir,
+            delta_rlib,
+            delta_hit: false,
             prewarm,
             direct_err: None,
         };
         let res = rustc_driver::catch_fatal_errors(|| {
             rustc_driver::compiler_entrypoint(&rustc_args, &mut callbacks);
         });
-        (res, callbacks.direct_err)
+        (res, callbacks.direct_err, callbacks.delta_hit)
     }));
 
     #[cfg(unix)]
@@ -304,9 +329,9 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     match result {
-        Ok((Ok(()), None)) => (true, 0, elapsed_ms),
-        Ok((_, Some(_))) | Ok((Err(_), _)) => (false, 1, elapsed_ms),
-        Err(_) => (false, 101, elapsed_ms),
+        Ok((Ok(()), None, delta_hit)) => (true, 0, elapsed_ms, delta_hit),
+        Ok((_, Some(_), _)) | Ok((Err(_), _, _)) => (false, 1, elapsed_ms, false),
+        Err(_) => (false, 101, elapsed_ms, false),
     }
 }
 
@@ -449,9 +474,9 @@ fn main() {
                     busy.store(true, Ordering::Relaxed);
                     let reply = match CompileRequest::from_json(trimmed) {
                         Ok(req) => {
-                            let (ok, exit_code, compile_ms) = handle_compile(req);
+                            let (ok, exit_code, compile_ms, delta_hit) = handle_compile(req);
                             format!(
-                                "{{\"ok\":{ok},\"exit_code\":{exit_code},\"compile_ms\":{compile_ms:.2}}}\n"
+                                "{{\"ok\":{ok},\"exit_code\":{exit_code},\"compile_ms\":{compile_ms:.2},\"delta_hit\":{delta_hit}}}\n"
                             )
                         }
                         Err(e) => {

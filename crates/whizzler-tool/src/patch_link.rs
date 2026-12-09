@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
 
-use whizzler_object::patch::{PatchOutcome, patch_macho_arm64};
+use whizzler_object::patch::{PatchOutcome, patch_macho_arm64_with_roots};
 
 use crate::sha256::Sha256;
 
@@ -537,6 +537,85 @@ fn log_enabled() -> bool {
     std::env::var_os("WHIZZLER_PATCH_LINK_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Exit code of a link that refused to hand `ld64` `.rlib`s a delta compile
+/// left stale (see `fail_delta_closed`).
+const DELTA_FALLBACK_EXIT_CODE: i32 = 86;
+
+// Delta sidecars live in `<profile>/.whizzler-delta/` so Cargo's pre-compile
+// `out/` cleanup never wipes them.
+fn delta_dir_for(rlib: &Path) -> PathBuf {
+    let base = rlib
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "debug" || n == "release"))
+        .or_else(|| rlib.parent())
+        .unwrap_or_else(|| Path::new("."));
+    base.join(".whizzler-delta")
+}
+
+fn delta_sidecar_path(rlib: &Path, suffix: &str) -> PathBuf {
+    let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+    delta_dir_for(rlib).join(format!("{name}.{suffix}"))
+}
+
+fn delta_obj_path(rlib: &Path) -> PathBuf {
+    delta_sidecar_path(rlib, "whizzler-delta.o")
+}
+
+fn delta_roots_path(rlib: &Path) -> PathBuf {
+    delta_sidecar_path(rlib, "whizzler-delta.roots")
+}
+
+fn delta_abi_path(rlib: &Path) -> PathBuf {
+    delta_sidecar_path(rlib, "whizzler-abi")
+}
+
+/// Every `.rlib` input with a delta object beside it, whether or not the
+/// rest of the arguments parse.
+fn delta_rlibs_in(args: &[String]) -> Vec<PathBuf> {
+    let expanded = expand_response_args(args);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for arg in expanded.as_deref().unwrap_or(args) {
+        if arg.ends_with(".rlib") && !arg.starts_with('-') {
+            let rlib = PathBuf::from(arg);
+            if delta_obj_path(&rlib).is_file() && !out.contains(&rlib) {
+                out.push(rlib);
+            }
+        }
+    }
+    out
+}
+
+/// The non-empty lines of a `.whizzler-delta.roots` file; `None` if it cannot be read.
+fn read_delta_roots(path: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
+/// A delta patch that was not applied never reaches `ld64`: the `.rlib`s on
+/// disk are stale. Deletes each one with its sidecars, so cargo compiles the
+/// crate whole on the next run, and marks the session so `front.rs` runs that
+/// build at once with `WHIZZLER_DELTA=0`.
+fn fail_delta_closed(delta_rlibs: &[PathBuf], session: Option<&Path>) -> i32 {
+    for rlib in delta_rlibs {
+        let _ = fs::remove_file(delta_obj_path(rlib));
+        let _ = fs::remove_file(delta_roots_path(rlib));
+        let _ = fs::remove_file(delta_abi_path(rlib));
+        for ext in ["rlib", "rmeta", "d"] {
+            let _ = fs::remove_file(delta_sidecar_path(rlib, &format!("whizzler-base-{ext}")));
+        }
+        let _ = fs::remove_file(rlib);
+    }
+    if let Some(session) = session {
+        let list: String = delta_rlibs.iter().map(|r| format!("{}\n", r.display())).collect();
+        let _ = fs::write(crate::front::delta_fallback_file(session), list);
+    }
+    eprintln!(
+        "whizzler: delta patch could not be applied; removed {} stale .rlib(s) so cargo compiles them again",
+        delta_rlibs.len()
+    );
+    DELTA_FALLBACK_EXIT_CODE
+}
+
 fn run_real_linker(real_linker: &str, args: &[String]) -> i32 {
     match Command::new(real_linker)
         .args(args)
@@ -559,6 +638,9 @@ pub fn run(args: &[String]) -> i32 {
 
     let t0 = Instant::now();
     let parsed = parse_link_args(args);
+    // `.rlib`s a delta compile left stale, a `.whizzler-delta.o` standing in
+    // for each: patched in, or the link fails closed below.
+    let delta_rlibs = delta_rlibs_in(args);
 
     if let Some(ref p) = parsed
         && p.is_executable
@@ -610,7 +692,11 @@ pub fn run(args: &[String]) -> i32 {
                 // to extract only modified `*.o` members. Exact member-name set match is required.
                 let mut extract_dir: Option<TempExtractDir> = None;
                 let mut extract_idx = 0usize;
-                if all_hashed && p.rlibs.len() != prev_manifest.rlibs.len() {
+                let mut required_roots: Vec<String> = Vec::new();
+                // A delta `.rlib` that is not a target `.rlib` would be skipped below: fail closed.
+                if all_hashed
+                    && (p.rlibs.len() != prev_manifest.rlibs.len() || !delta_rlibs.iter().all(|d| p.rlibs.contains(d)))
+                {
                     all_hashed = false;
                 }
                 if all_hashed {
@@ -624,6 +710,21 @@ pub fn run(args: &[String]) -> i32 {
                             all_hashed = false;
                             break;
                         };
+                        // A delta compile moved only this `.rlib`'s mtime: its bytes are the
+                        // base's, and the delta object beside it is the change (0ms, no parse).
+                        if delta_rlibs.contains(rlib) {
+                            if prev_rlib.size != id.size || changed_paths.len() >= 32 {
+                                all_hashed = false;
+                                break;
+                            }
+                            let Some(roots) = read_delta_roots(&delta_roots_path(rlib)) else {
+                                all_hashed = false;
+                                break;
+                            };
+                            required_roots.extend(roots);
+                            changed_paths.push(delta_obj_path(rlib));
+                            continue;
+                        }
                         if prev_rlib.size == id.size
                             && prev_rlib.mtime_nanos == id.mtime_nanos
                             && prev_rlib.ctime_nanos == id.ctime_nanos
@@ -716,7 +817,8 @@ pub fn run(args: &[String]) -> i32 {
                 if all_hashed && !changed_paths.is_empty() && changed_paths.len() <= 32 {
                     if cow_clone(&prev_bin, &p.output).is_ok() {
                         let refs: Vec<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
-                        match patch_macho_arm64(&p.output, &refs) {
+                        let root_refs: Vec<&str> = required_roots.iter().map(String::as_str).collect();
+                        match patch_macho_arm64_with_roots(&p.output, &refs, &root_refs) {
                             Ok(PatchOutcome::Patched(report)) => {
                                 if log_enabled() {
                                     eprintln!(
@@ -748,6 +850,13 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
+    }
+
+    // Every path that patched returned above: a delta that was not applied
+    // must not reach `ld64`, which would link the stale `.rlib`s.
+    if !delta_rlibs.is_empty() {
+        let session = std::env::var_os("__WHIZZLER_SESSION").filter(|s| !s.is_empty()).map(PathBuf::from);
+        return fail_delta_closed(&delta_rlibs, session.as_deref());
     }
 
     // Full link via the real system linker
@@ -1027,5 +1136,78 @@ mod tests {
             direct_obj_key(Path::new("/tmp/out/app.b0557599-cgu.0.rcgu.o")),
             "/tmp/out/app.b0557599-cgu.0.rcgu.o"
         );
+    }
+
+    #[test]
+    fn delta_sidecars_are_named_after_the_rlib() {
+        let rlib = Path::new("/tmp/target/debug/deps/libfoo-1234.rlib");
+        assert_eq!(
+            delta_obj_path(rlib),
+            PathBuf::from("/tmp/target/debug/.whizzler-delta/libfoo-1234.rlib.whizzler-delta.o")
+        );
+        assert_eq!(
+            delta_roots_path(rlib),
+            PathBuf::from("/tmp/target/debug/.whizzler-delta/libfoo-1234.rlib.whizzler-delta.roots")
+        );
+        assert_eq!(
+            delta_abi_path(rlib),
+            PathBuf::from("/tmp/target/debug/.whizzler-delta/libfoo-1234.rlib.whizzler-abi")
+        );
+        assert_eq!(
+            crate::front::delta_fallback_file(Path::new("/tmp/s/session.log")),
+            PathBuf::from("/tmp/s/session.delta-fallback")
+        );
+    }
+
+    #[test]
+    fn delta_rlibs_found_through_response_files_and_roots_read_fail_closed() {
+        let dir = crate::store::test_dir("patch-link-delta-scan");
+        let delta = dir.join("libdelta.rlib");
+        let plain = dir.join("libplain.rlib");
+        fs::write(&delta, b"").unwrap();
+        fs::write(&plain, b"").unwrap();
+        fs::create_dir_all(delta_dir_for(&delta)).unwrap();
+        fs::write(delta_obj_path(&delta), b"").unwrap();
+        let rsp = dir.join("link.rsp");
+        fs::write(&rsp, format!("{}\n\"{}\"\n", plain.display(), delta.display())).unwrap();
+        let args = vec!["-o".to_string(), dir.join("app").display().to_string(), format!("@{}", rsp.display())];
+        assert_eq!(delta_rlibs_in(&args), vec![delta.clone()]);
+
+        let roots = delta_roots_path(&delta);
+        assert_eq!(read_delta_roots(&roots), None);
+        fs::write(&roots, "_foo::bar\n\n  baz  \n").unwrap();
+        assert_eq!(read_delta_roots(&roots), Some(vec!["_foo::bar".to_string(), "baz".to_string()]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delta_fallback_deletes_stale_rlib_and_sidecars_and_marks_session() {
+        let dir = crate::store::test_dir("patch-link-delta-fallback");
+        let stale = dir.join("libstale.rlib");
+        let other = dir.join("libother.rlib");
+        fs::create_dir_all(delta_dir_for(&stale)).unwrap();
+        let sidecars = [delta_obj_path(&stale), delta_roots_path(&stale), delta_abi_path(&stale)];
+        for p in sidecars.iter().chain([&stale, &other]) {
+            fs::write(p, b"x").unwrap();
+        }
+        let session = dir.join("session.log");
+
+        assert_eq!(fail_delta_closed(&[stale.clone()], Some(&session)), DELTA_FALLBACK_EXIT_CODE);
+        assert!(!stale.exists(), "stale .rlib must be deleted so cargo recompiles it");
+        for p in &sidecars {
+            assert!(!p.exists(), "{} must be deleted", p.display());
+        }
+        assert!(other.is_file());
+        let marker = crate::front::delta_fallback_file(&session);
+        assert!(marker.is_file());
+        assert!(fs::read_to_string(&marker).unwrap().contains("libstale.rlib"));
+
+        // Without a session there is no marker, and the link still fails closed.
+        fs::write(&stale, b"x").unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(fail_delta_closed(&[stale.clone()], None), DELTA_FALLBACK_EXIT_CODE);
+        assert!(!stale.exists());
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

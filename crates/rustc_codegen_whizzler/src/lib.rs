@@ -49,6 +49,7 @@ mod asm;
 mod backend;
 mod base;
 mod constant;
+mod delta;
 mod driver;
 mod intrinsics;
 mod lto;
@@ -90,6 +91,14 @@ pub fn enable_ram_body_cache() {
 /// `Compilation::Stop`), or `Ok(false)` to fall back to normal full codegen.
 pub fn compile_hotpatch_direct(tcx: TyCtxt<'_>, patch_dir: &str) -> Result<bool, String> {
     driver::compile_hotpatch_direct(tcx, patch_dir)
+}
+
+/// Incremental delta compilation called from `whizzlerd`'s `Callbacks::after_analysis`.
+/// Returns `Ok(true)` if a body-only delta `.o` (or clean no-op) was emitted and the
+/// daemon should stop before `.rmeta`/mono-walk/`.rlib`, or `Ok(false)` to continue
+/// with a full compile (after refreshing `.whizzler-abi`).
+pub fn try_compile_delta(tcx: TyCtxt<'_>, rlib_path: &std::path::Path) -> Result<bool, String> {
+    delta::try_compile_delta(tcx, rlib_path)
 }
 
 /// In-memory `.rmeta` cache for `whizzlerd`: avoids re-opening, parsing `ar`

@@ -194,10 +194,23 @@ fn connect_or_spawn(whizzlerd: &Path, sock_path: &Path) -> Option<UnixStream> {
     UnixStream::connect(sock_path).ok()
 }
 
+/// What a warm `whizzlerd` worker made of one `rustc` invocation.
+#[derive(Debug)]
+pub struct CompileResult {
+    pub exit_code: i32,
+    pub stderr: Vec<u8>,
+    pub stdout: Vec<u8>,
+    /// The worker compiled only what changed, into the delta beside the
+    /// `delta_rlib` it was given: rustc's outputs are the previous
+    /// build's.
+    pub delta_hit: bool,
+}
+
 /// Try to compile a single `rustc` invocation through a warm `whizzlerd` pool
-/// worker. Returns `Some((exit_code, stderr_bytes, stdout_bytes))` on success
-/// (including Rust compile errors with non-zero exit codes), or `None` to fall
-/// back cleanly to spawning `rustc`.
+/// worker. Returns `Some(result)` on success (including Rust compile errors
+/// with non-zero exit codes), or `None` to fall back cleanly to spawning
+/// `rustc`. `delta_rlib`: the rlib of a warm incremental library, which the
+/// worker may compile as a delta of its previous build.
 #[cfg(unix)]
 pub fn try_compile(
     compiler: &[String],
@@ -205,7 +218,8 @@ pub fn try_compile(
     extra: &[String],
     sdkroot: Option<&str>,
     bootstrap: bool,
-) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    delta_rlib: Option<&Path>,
+) -> Option<CompileResult> {
     if !is_eligible(compiler, args, extra) {
         return None;
     }
@@ -258,7 +272,7 @@ pub fn try_compile(
         env.push(("RUSTC_BOOTSTRAP".to_string(), "1".to_string()));
     }
 
-    let req = serde_json::json!({
+    let mut req = serde_json::json!({
         "cwd": cwd,
         "args": all_args,
         "env": env,
@@ -266,6 +280,9 @@ pub fn try_compile(
         "stdout_path": stdout_path.to_string_lossy(),
         "stderr_path": stderr_path.to_string_lossy(),
     });
+    if let Some(rlib) = delta_rlib {
+        req["delta_rlib"] = serde_json::Value::from(rlib.to_string_lossy());
+    }
     let mut line = serde_json::to_string(&req).ok()?;
     line.push('\n');
 
@@ -289,9 +306,11 @@ pub fn try_compile(
         return None;
     }
 
-    let stdout_bytes = fs::read(&stdout_path).unwrap_or_default();
-    let stderr_bytes = fs::read(&stderr_path).unwrap_or_default();
-    Some((exit_code, stderr_bytes, stdout_bytes))
+    let delta_hit = v.get("delta_hit").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    let stdout = fs::read(&stdout_path).unwrap_or_default();
+    let stderr = fs::read(&stderr_path).unwrap_or_default();
+    Some(CompileResult { exit_code, stderr, stdout, delta_hit })
 }
 
 #[cfg(not(unix))]
@@ -301,7 +320,8 @@ pub fn try_compile(
     _extra: &[String],
     _sdkroot: Option<&str>,
     _bootstrap: bool,
-) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    _delta_rlib: Option<&std::path::Path>,
+) -> Option<CompileResult> {
     None
 }
 

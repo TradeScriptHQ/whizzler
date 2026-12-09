@@ -576,6 +576,27 @@ impl<'a> Invocation<'a> {
     fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
+
+    /// The rlib this unit writes, if it writes one: a library (no other
+    /// crate type, not its test harness) that is linked.
+    fn rlib_path(&self) -> Option<PathBuf> {
+        let library = !self.is_test && !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
+        (library && self.emit.contains(&"link")).then(|| self.out_dir.join(format!("lib{}.rlib", self.output_stem())))
+    }
+
+    /// Is this unit compiled without optimizations (cargo's dev profile)?
+    /// rustc takes the last `-C opt-level`; `-O` is `opt-level=2`.
+    fn unoptimized(&self) -> bool {
+        let mut level = "0";
+        for &(flag, value) in &self.hashed {
+            match flag {
+                "-O" => level = "2",
+                "-C" | "--codegen" => level = value.strip_prefix("opt-level=").unwrap_or(level),
+                _ => {}
+            }
+        }
+        level == "0"
+    }
 }
 
 /// What the workspace root is called in keys and in rustc's outputs.
@@ -1020,6 +1041,8 @@ pub(super) fn tracks_env(name: &str) -> bool {
           "WHIZZLER_STORE_VERIFY", "WHIZZLER_ALLOW_UNTRUSTED_BACKEND",
           // Whether and how a whole build is replayed: what is compiled does not depend on it.
           "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE", "WHIZZLER_REPLAY_SYNC",
+          // Whether a warm incremental library is compiled as a delta of its previous build: incremental units are never stored.
+          "WHIZZLER_DELTA",
           // Where `whizzler timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
@@ -2244,32 +2267,10 @@ fn run_rustc<T>(
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
-    if let Some((exit_code, raw_stderr, stdout_all)) =
-        crate::daemon::try_compile(compiler, args, extra, sdkroot, bootstrap)
-    {
-        if !stdout_all.is_empty() {
-            let _ = io::stdout().write_all(&stdout_all);
-            let _ = io::stdout().flush();
-        }
-        let mut stderr_all = Vec::with_capacity(raw_stderr.len());
-        for slice in raw_stderr.split_inclusive(|&b| b == b'\n') {
-            let mut line = slice.to_vec();
-            if let Some(paths) = paths
-                && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
-                && let Ok(text) = std::str::from_utf8(&line)
-                && let Cow::Owned(text) = paths.unmap(text)
-            {
-                line = text.into_bytes();
-            }
-            let deferred = before_line(&line);
-            let mut err = io::stderr();
-            let _ = err.write_all(&line);
-            let _ = err.flush();
-            after_line(deferred);
-            stderr_all.extend_from_slice(&line);
-        }
-        let exit = Exit { code: Some(exit_code), signal: None };
-        return Ok((exit, stderr_all, stdout_all));
+    if let Some(r) = crate::daemon::try_compile(compiler, args, extra, sdkroot, bootstrap, None) {
+        let stderr_all = forward_output(&r.stdout, &r.stderr, paths, before_line, after_line);
+        let exit = Exit { code: Some(r.exit_code), signal: None };
+        return Ok((exit, stderr_all, r.stdout));
     }
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -2313,6 +2314,39 @@ fn run_rustc<T>(
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     let exit = Exit { code: status.code(), signal };
     Ok((exit, stderr_all, out_thread.join().unwrap_or_default()))
+}
+
+/// Forwards the output of a compilation `whizzlerd` ran as [`run_rustc`]
+/// forwards rustc's, and returns the stderr cargo saw.
+fn forward_output<T>(
+    stdout: &[u8],
+    raw_stderr: &[u8],
+    paths: Option<&Paths>,
+    mut before_line: impl FnMut(&[u8]) -> T,
+    mut after_line: impl FnMut(T),
+) -> Vec<u8> {
+    if !stdout.is_empty() {
+        let _ = io::stdout().write_all(stdout);
+        let _ = io::stdout().flush();
+    }
+    let mut stderr_all = Vec::with_capacity(raw_stderr.len());
+    for slice in raw_stderr.split_inclusive(|&b| b == b'\n') {
+        let mut line = slice.to_vec();
+        if let Some(paths) = paths
+            && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
+            && let Ok(text) = std::str::from_utf8(&line)
+            && let Cow::Owned(text) = paths.unmap(text)
+        {
+            line = text.into_bytes();
+        }
+        let deferred = before_line(&line);
+        let mut err = io::stderr();
+        let _ = err.write_all(&line);
+        let _ = err.flush();
+        after_line(deferred);
+        stderr_all.extend_from_slice(&line);
+    }
+    stderr_all
 }
 
 /// Where it is recorded that the whizzler backend cannot compile this unit.
@@ -3515,6 +3549,158 @@ fn frontend_threads_arg(threads: &str, args: &[String]) -> Option<String> {
     (threads > 1).then(|| format!("-Zthreads={threads}"))
 }
 
+/// The rlib of a warm incremental library to compile as a delta of its previous build (`whizzlerd` with
+/// `delta_rlib`): one whizzler compiles for Apple silicon without optimizations, unless `WHIZZLER_DELTA=0`.
+/// The caller compiles it directly (an incremental unit, not clippy's).
+fn delta_rlib(inv: &Invocation, uses_whizzler: bool, clippy: bool, delta_env: Option<&OsStr>) -> Option<PathBuf> {
+    let eligible = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && delta_env != Some(OsStr::new("0"))
+        && uses_whizzler
+        && !clippy
+        && inv.uncacheable == Some("incremental")
+        && !inv.is_check()
+        && inv.unoptimized();
+    inv.rlib_path().filter(|_| eligible)
+}
+
+fn delta_dir_for(rlib: &Path) -> PathBuf {
+    let base = rlib
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "debug" || n == "release"))
+        .or_else(|| rlib.parent())
+        .unwrap_or_else(|| Path::new("."));
+    base.join(".whizzler-delta")
+}
+
+/// The delta of the previous build for an rlib (`ext`: `o`, `roots`), stored in
+/// `<profile>/.whizzler-delta/` so Cargo's pre-compile `out/` cleanup never wipes it.
+fn delta_sidecar(rlib: &Path, ext: &str) -> PathBuf {
+    let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+    delta_dir_for(rlib).join(format!("{name}.whizzler-delta.{ext}"))
+}
+
+/// CoW baseline backup for an rlib (`ext`: `rlib`, `rmeta`, `d`) in `<profile>/.whizzler-delta/`.
+fn delta_base_path(rlib: &Path, ext: &str) -> PathBuf {
+    let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+    delta_dir_for(rlib).join(format!("{name}.whizzler-base-{ext}"))
+}
+
+fn cow_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            let _ = fs::remove_file(dst);
+            // SAFETY: both paths are NUL-terminated C strings.
+            if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let _ = fs::remove_file(dst);
+    fs::copy(src, dst).map(|_| ())
+}
+
+fn save_delta_baselines(inv: &Invocation, rlib: &Path) {
+    let _ = fs::create_dir_all(delta_dir_for(rlib));
+    for (emit, path) in delta_outputs(inv, rlib) {
+        if path.is_file() {
+            let ext = match emit {
+                "dep-info" => "d",
+                "metadata" => "rmeta",
+                _ => "rlib",
+            };
+            let _ = cow_clone_file(&path, &delta_base_path(rlib, ext));
+        }
+    }
+}
+
+fn restore_delta_baselines(inv: &Invocation, rlib: &Path) -> bool {
+    for (emit, path) in delta_outputs(inv, rlib) {
+        let ext = match emit {
+            "dep-info" => "d",
+            "metadata" => "rmeta",
+            _ => "rlib",
+        };
+        let base = delta_base_path(rlib, ext);
+        if !base.is_file() || cow_clone_file(&base, &path).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A full build of the library supersedes the delta of the previous one.
+fn remove_delta_sidecars(rlib: &Path) {
+    for ext in ["o", "roots"] {
+        let _ = fs::remove_file(delta_sidecar(rlib, ext));
+    }
+}
+
+/// What rustc writes for the unit, with its name in `--emit`, in the order
+/// rustc announces them.
+fn delta_outputs(inv: &Invocation, rlib: &Path) -> Vec<(&'static str, PathBuf)> {
+    let stem = inv.output_stem();
+    [("dep-info", inv.out_dir.join(format!("{stem}.d"))), ("metadata", inv.out_dir.join(format!("lib{stem}.rmeta"))), ("link", rlib.to_path_buf())]
+        .into_iter()
+        .filter(|(emit, _)| inv.emit.contains(emit))
+        .collect()
+}
+
+/// Did cargo ask for rustc's artifact notifications (`--json=...,artifacts`)?
+fn wants_artifacts(args: &[String]) -> bool {
+    args.iter()
+        .enumerate()
+        .filter_map(|(i, a)| match a.strip_prefix("--json=") {
+            Some(value) => Some(value),
+            None if a == "--json" => args.get(i + 1).map(String::as_str),
+            None => None,
+        })
+        .any(|value| value.split(',').any(|kind| kind == "artifacts"))
+}
+
+/// The notification rustc prints on stderr once it has written `path`:
+/// cargo starts the units waiting for it.
+fn artifact_line(path: &Path, emit: &str) -> String {
+    format!("{{\"$message_type\":\"artifact\",\"artifact\":{},\"emit\":\"{emit}\"}}\n", serde_json::Value::from(path.to_string_lossy()))
+}
+
+/// Compiles a warm incremental library through `whizzlerd` as a delta of its previous build ([`delta_rlib`]).
+/// `Some((exit, stderr, hit))` when the worker compiled it: `hit` when it only wrote the delta beside `rlib`,
+/// and rustc's outputs are then refreshed and announced as rustc would. `None`: compile it in full.
+fn try_delta(inv: &Invocation, compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool, rlib: &Path) -> Option<(Exit, Vec<u8>, bool)> {
+    let _lease = crate::scheduler::Lease::acquire();
+    let r = crate::daemon::try_compile(compiler, args, extra, sdkroot, bootstrap, Some(rlib))?;
+    let mut stderr = r.stderr;
+    if r.delta_hit {
+        // Cargo unlinks `out/lib<stem>.{rlib,rmeta,d}` before invoking rustc;
+        // CoW-restore the baseline outputs from `.whizzler-base.*` (0 extra disk blocks on APFS).
+        let outputs = delta_outputs(inv, rlib);
+        if r.exit_code != 0 || !restore_delta_baselines(inv, rlib) || !outputs.iter().all(|(_, path)| path.is_file()) {
+            return None;
+        }
+        // Cargo then sees the unit as built, and links what depends on it.
+        let now = SystemTime::now();
+        for (_, path) in outputs.iter().filter(|(emit, _)| matches!(*emit, "dep-info" | "link")) {
+            let _ = fs::File::options().write(true).open(path).and_then(|f| f.set_modified(now));
+        }
+        if wants_artifacts(args) {
+            for (emit, path) in &outputs {
+                stderr.extend_from_slice(artifact_line(path, emit).as_bytes());
+            }
+        }
+    }
+    let stderr = forward_output(&r.stdout, &stderr, None, |_| {}, |_| {});
+    Some((Exit { code: Some(r.exit_code), signal: None }, stderr, r.delta_hit))
+}
+
 /// Compiles the unit, or takes it from the store. `marker`: whizzler compiles
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
@@ -3639,10 +3825,22 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if direct {
         let started = SystemTime::now();
         let clock = Instant::now();
-        let run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
+        let delta = delta_rlib(inv, uses_whizzler, clippy, std::env::var_os("WHIZZLER_DELTA").as_deref());
+        let attempt = delta.as_deref().and_then(|rlib| try_delta(inv, compiler, rargs, &extra, sdkroot, bootstrap, rlib));
+        let hit = attempt.as_ref().is_some_and(|(_, _, hit)| *hit);
+        let run = match attempt {
+            Some((exit, stderr, _)) => Ok((exit, stderr, Vec::new())),
+            None => run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {}),
+        };
+        if !hit && let Some(rlib) = inv.rlib_path() {
+            remove_delta_sidecars(&rlib);
+            if run.as_ref().is_ok_and(|(e, ..)| e.code == Some(0)) && delta.is_some() {
+                save_delta_baselines(inv, &rlib);
+            }
+        }
         return match run {
             Ok((Exit { code: Some(0), .. }, ..)) => {
-                session_log(ctx, "miss", inv, 0, clock.elapsed().as_millis() as u64, "incremental");
+                session_log(ctx, "miss", inv, 0, clock.elapsed().as_millis() as u64, if hit { "incremental delta" } else { "incremental" });
                 0
             }
             Ok((exit, stderr, _)) => {
@@ -3651,6 +3849,10 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             }
             Err(_) => exec_plain(compiler, rargs, &extra, sdkroot, bootstrap),
         };
+    }
+    // Whatever writes the rlib from here writes all of it.
+    if let Some(rlib) = inv.rlib_path() {
+        remove_delta_sidecars(&rlib);
     }
     if ctx.no_store {
         // Nothing of whizzler's is in this rustc: its failures are its own.
@@ -5061,6 +5263,90 @@ mod tests {
         assert!(!tracks_env(crate::timings::ENV));
         // What rustc no longer sees cannot have been in the key.
         assert!(FRONT_END_ONLY_ENV.iter().all(|name| !tracks_env(name)));
+    }
+
+    #[test]
+    fn whizzler_delta_is_in_no_key() {
+        // `WHIZZLER_DELTA=0` keeps every unit's key and the build's configuration.
+        assert!(!tracks_env("WHIZZLER_DELTA"));
+        assert!(tracks_env("WHIZZLER_LTO"));
+    }
+
+    #[test]
+    fn only_a_warm_dev_library_is_compiled_as_a_delta() {
+        let out = std::env::temp_dir().join("whizzler-delta").join("deps");
+        let lib = format!("--crate-name foo --crate-type lib src/lib.rs --emit=dep-info,metadata,link -C metadata=abc -C extra-filename=-abc --out-dir {} -C incremental=/t/incremental", out.display());
+        let delta = |cmd: &str, env: Option<&str>| delta_rlib(&parse_invocation(cmd).unwrap(), true, false, env.map(OsStr::new));
+        let on = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(delta(&lib, None), on.then(|| out.join("libfoo-abc.rlib")));
+        assert_eq!(delta(&lib, Some("1")).is_some(), on);
+        assert!(delta(&lib, Some("0")).is_none());
+        assert!(delta(&format!("{lib} -C opt-level=3"), None).is_none());
+        assert!(delta(&format!("{lib} -O"), None).is_none());
+        assert_eq!(delta(&format!("{lib} -C opt-level=3 -C opt-level=0"), None).is_some(), on);
+        for other in ["proc-macro", "lib --crate-type cdylib", "lib --crate-type staticlib"] {
+            assert!(delta(&lib.replace("--crate-type lib", &format!("--crate-type {other}")), None).is_none(), "{other}");
+        }
+        assert!(delta(&format!("{lib} --test"), None).is_none());
+        assert!(delta(&lib.replace(" -C incremental=/t/incremental", ""), None).is_none());
+        assert!(delta(&lib.replace("dep-info,metadata,link", "dep-info,metadata"), None).is_none());
+        let inv = parse_invocation(&lib).unwrap();
+        assert!(delta_rlib(&inv, false, false, None).is_none() && delta_rlib(&inv, true, true, None).is_none());
+    }
+
+    #[test]
+    fn a_delta_announces_the_artifacts_rustc_would() {
+        assert_eq!(
+            artifact_line(Path::new("/t/debug/deps/libfoo-abc.rlib"), "link"),
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/debug/deps/libfoo-abc.rlib\",\"emit\":\"link\"}\n"
+        );
+        assert!(artifact_line(Path::new("/t/a\"b/foo.d"), "dep-info").contains("\"artifact\":\"/t/a\\\"b/foo.d\""));
+        let out = std::env::temp_dir().join("whizzler-delta").join("deps");
+        let cmd = format!(
+            "--crate-name foo --crate-type lib src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat \
+             --emit=dep-info,metadata,link -C metadata=abc -C extra-filename=-abc --out-dir {} -C incremental=/t/incremental",
+            out.display()
+        );
+        let inv = parse_invocation(&cmd).unwrap();
+        let rlib = inv.rlib_path().unwrap();
+        let json = |name: &str| serde_json::Value::from(out.join(name).to_string_lossy()).to_string();
+        let announced: String = delta_outputs(&inv, &rlib).iter().map(|(emit, path)| artifact_line(path, emit)).collect();
+        assert_eq!(
+            announced,
+            format!(
+                "{{\"$message_type\":\"artifact\",\"artifact\":{},\"emit\":\"dep-info\"}}\n\
+                 {{\"$message_type\":\"artifact\",\"artifact\":{},\"emit\":\"metadata\"}}\n\
+                 {{\"$message_type\":\"artifact\",\"artifact\":{},\"emit\":\"link\"}}\n",
+                json("foo-abc.d"), json("libfoo-abc.rmeta"), json("libfoo-abc.rlib")
+            )
+        );
+        // Only what `--emit` names.
+        let no_meta_cmd = cmd.replace("dep-info,metadata,link", "dep-info,link");
+        let no_meta = parse_invocation(&no_meta_cmd).unwrap();
+        assert_eq!(delta_outputs(&no_meta, &rlib).iter().map(|(emit, _)| *emit).collect::<Vec<_>>(), ["dep-info", "link"]);
+        assert!(wants_artifacts(&args(&cmd)));
+        assert!(wants_artifacts(&args("--json artifacts")));
+        assert!(!wants_artifacts(&args(&cmd.replace(",artifacts", ""))));
+        assert!(!wants_artifacts(&args("--json=artifacts-x --error-format=json")));
+    }
+
+    #[test]
+    fn a_full_build_removes_the_delta_of_the_previous_one() {
+        let dir = std::env::temp_dir().join(format!("whizzler-delta-sidecars-{}", std::process::id()));
+        let out = dir.join("debug").join("deps");
+        fs::create_dir_all(&out).unwrap();
+        let rlib = out.join("libfoo-abc.rlib");
+        assert_eq!(delta_sidecar(&rlib, "o"), dir.join("debug").join(".whizzler-delta").join("libfoo-abc.rlib.whizzler-delta.o"));
+        fs::write(&rlib, b"rlib").unwrap();
+        fs::create_dir_all(delta_dir_for(&rlib)).unwrap();
+        for ext in ["o", "roots"] {
+            fs::write(delta_sidecar(&rlib, ext), b"delta").unwrap();
+        }
+        remove_delta_sidecars(&rlib);
+        assert!(rlib.is_file());
+        assert!(!delta_sidecar(&rlib, "o").exists());
+        assert!(!delta_sidecar(&rlib, "roots").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

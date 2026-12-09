@@ -357,7 +357,7 @@ fn size_policy(tcx: TyCtxt<'_>) -> crate::backend::InlinePolicy {
     }
 }
 
-fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
+pub(crate) fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
         opt_level: opt_level(tcx),

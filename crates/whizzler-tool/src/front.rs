@@ -2053,12 +2053,33 @@ fn config_id(cmd: &Command) -> String {
 
 
 /// A fresh private directory for one build's session, and the log in it.
-/// The log's siblings (`wrapper::link_tools_file`, `wrapper::memo_dir`)
-/// are named after it, so they land in the same directory.
+/// The log's siblings (`wrapper::link_tools_file`, `wrapper::memo_dir`,
+/// `delta_fallback_file`) are named after it, so they land in the same
+/// directory.
 fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
     let dir = crate::private_tmp::PrivateDir::new("session").ok()?;
     let log = dir.path().join("session.log");
     Some((dir, log))
+}
+
+/// The session log's sibling `patch_link.rs` leaves when a delta patch
+/// could not be applied: it deleted the `.rlib`s the delta stood in for and
+/// failed the link, and cargo is run once more with `WHIZZLER_DELTA=0`.
+pub(crate) fn delta_fallback_file(session: &Path) -> PathBuf {
+    session.with_extension("delta-fallback")
+}
+
+/// Whether the build failed on a delta patch that fell back (see
+/// `delta_fallback_file`); takes the marker.
+fn take_delta_fallback(session: Option<&Path>, status: &std::io::Result<std::process::ExitStatus>) -> bool {
+    if status.as_ref().is_ok_and(|s| s.success()) {
+        return false;
+    }
+    let Some(marker) = session.map(delta_fallback_file).filter(|m| m.is_file()) else {
+        return false;
+    };
+    let _ = fs::remove_file(marker);
+    true
 }
 
 /// Runs the cargo command `parsed` with the backend, the store and the
@@ -2438,6 +2459,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         if let Some(path) = session {
             let _ = fs::remove_file(path);
             let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
+            let _ = fs::remove_file(delta_fallback_file(path));
         }
         link_tools.remove();
         drop(scheduled);
@@ -2448,7 +2470,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut warned: Vec<String> = Vec::new();
     let mut log = read_log();
     let mut eager = false;
+    let mut delta_retried = false;
     for _ in 0..100 {
+        // A delta patch that could not be applied failed the link after
+        // deleting the stale `.rlib`s: once, cargo compiles them whole.
+        if !delta_retried && take_delta_fallback(session, &status) {
+            delta_retried = true;
+            eprintln!("whizzler: delta patch fell back; running full compile");
+            cmd.env("WHIZZLER_DELTA", "0");
+            status = spawn(&mut cmd);
+            log = read_log();
+            continue;
+        }
         let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
         // A unit LLVM links needs the native code of its dependencies
         // (the wrapper's `Invocation::deferred_side`): once, the build
@@ -2572,6 +2605,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if let Some(path) = session {
         let _ = fs::remove_file(path);
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
+        let _ = fs::remove_file(delta_fallback_file(path));
     }
     link_tools.remove();
     drop(scheduled);

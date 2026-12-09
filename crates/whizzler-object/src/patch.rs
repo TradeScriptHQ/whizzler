@@ -805,9 +805,12 @@ fn resolve_target_addr(
             .copied()
             .ok_or_else(|| format!("unresolved local text symbol `{name}`"))?,
         ObjRelocTarget::Symbol(name) => match r_type {
-            macho::ARM64_RELOC_GOT_LOAD_PAGE21 | macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => *exe
+            macho::ARM64_RELOC_GOT_LOAD_PAGE21 | macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => exe
                 .got_addrs
                 .get(name)
+                .or_else(|| new_func_addrs.get(name))
+                .or_else(|| exe.sym_addrs.get(name))
+                .copied()
                 .ok_or_else(|| format!("unresolved GOT symbol `{name}`"))?,
             macho::ARM64_RELOC_BRANCH26 | macho::ARM64_RELOC_UNSIGNED => new_func_addrs
                 .get(name)
@@ -829,6 +832,36 @@ fn resolve_target_addr(
     Ok(signed as u64)
 }
 
+struct BranchIslandPool<'a> {
+    binary: &'a mut [u8],
+    seg_fileoff: usize,
+    seg_vmaddr: u64,
+    cursor: usize,
+    end: usize,
+    islands: FxHashMap<u64, u64>,
+}
+
+impl<'a> BranchIslandPool<'a> {
+    fn get_or_alloc(&mut self, target: u64) -> Result<u64, String> {
+        if let Some(&addr) = self.islands.get(&target) {
+            return Ok(addr);
+        }
+        if self.cursor + 16 > self.end {
+            return Err("branch island pool exhausted".into());
+        }
+        let rel = self.cursor;
+        self.cursor += 16;
+        let off = self.seg_fileoff + rel;
+        // `LDR X16, .+8; BR X16; .quad target`
+        wr_u32(self.binary, off, 0x5800_0050);
+        wr_u32(self.binary, off + 4, 0xD61F_0200);
+        wr_u64(self.binary, off + 8, target);
+        let vmaddr = self.seg_vmaddr + rel as u64;
+        self.islands.insert(target, vmaddr);
+        Ok(vmaddr)
+    }
+}
+
 fn apply_arm64_relocs(
     code: &mut [u8],
     func_vmaddr: u64,
@@ -837,6 +870,7 @@ fn apply_arm64_relocs(
     rodata_base_addrs: &FxHashMap<usize, u64>,
     const_data_base_addrs: &FxHashMap<usize, u64>,
     new_func_addrs: &FxHashMap<String, u64>,
+    mut branch_islands: Option<&mut BranchIslandPool<'_>>,
 ) -> Result<(), String> {
     for r in relocs {
         if r.offset + 4 > code.len() {
@@ -856,13 +890,21 @@ fn apply_arm64_relocs(
 
         let patched = match r.r_type {
             macho::ARM64_RELOC_BRANCH26 => {
-                let delta = (target as i128) - (pc as i128);
+                let mut eff_target = target;
+                let mut delta = (eff_target as i128) - (pc as i128);
                 if (delta & 3) != 0 {
                     return Err(format!("unaligned BRANCH26 delta {delta}"));
                 }
-                let imm26 = delta >> 2;
+                let mut imm26 = delta >> 2;
                 if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                    return Err(format!("BRANCH26 target out of ±128 MiB range ({delta})"));
+                    if let Some(pool) = branch_islands.as_deref_mut() {
+                        eff_target = pool.get_or_alloc(target)?;
+                        delta = (eff_target as i128) - (pc as i128);
+                        imm26 = delta >> 2;
+                    }
+                    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+                        return Err(format!("BRANCH26 target out of ±128 MiB range ({delta})"));
+                    }
                 }
                 (insn & 0xFC00_0000) | ((imm26 as u32) & 0x03FF_FFFF)
             }
@@ -880,27 +922,40 @@ fn apply_arm64_relocs(
             }
             macho::ARM64_RELOC_PAGEOFF12 | macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => {
                 let page_off = (target & 0xFFF) as u32;
-                let shift: u32 = if (insn & 0x1F80_0000) == 0x1100_0000 {
-                    // ADD/SUB immediate
-                    0
-                } else if (insn & 0x3B00_0000) == 0x3900_0000 {
-                    // LDR/STR unsigned offset
-                    let size = (insn >> 30) & 3;
-                    let is_fp = (insn & 0x0400_0000) != 0;
-                    let opc_hi = (insn & 0x0080_0000) != 0;
-                    if is_fp && size == 0 && opc_hi {
-                        4 // 128-bit Q-register
-                    } else {
-                        size
+                // Standard ld64 GOT relaxation: when a GOT_LOAD target is defined directly inside
+                // the executable (not in __got), relax `LDR Xd, [Xn, #off]` to `ADD Xd, Xn, #off`.
+                let relaxed_got = r.r_type == macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12
+                    && matches!(&r.target, ObjRelocTarget::Symbol(name) if !exe.got_addrs.contains_key(name));
+                if relaxed_got {
+                    if (insn & 0xFFC0_0000) != 0xF940_0000 {
+                        return Err(format!(
+                            "cannot relax non-LDR64 GOT_LOAD_PAGEOFF12 instruction {insn:#010x}"
+                        ));
                     }
+                    0x9100_0000 | (page_off << 10) | (insn & 0x0000_03FF)
                 } else {
-                    return Err(format!("unsupported PAGEOFF12 instruction encoding {insn:#010x}"));
-                };
-                if (page_off & ((1 << shift) - 1)) != 0 {
-                    return Err(format!("unaligned PAGEOFF12 offset {page_off:#x} for shift {shift}"));
+                    let shift: u32 = if (insn & 0x1F80_0000) == 0x1100_0000 {
+                        // ADD/SUB immediate
+                        0
+                    } else if (insn & 0x3B00_0000) == 0x3900_0000 {
+                        // LDR/STR unsigned offset
+                        let size = (insn >> 30) & 3;
+                        let is_fp = (insn & 0x0400_0000) != 0;
+                        let opc_hi = (insn & 0x0080_0000) != 0;
+                        if is_fp && size == 0 && opc_hi {
+                            4 // 128-bit Q-register
+                        } else {
+                            size
+                        }
+                    } else {
+                        return Err(format!("unsupported PAGEOFF12 instruction encoding {insn:#010x}"));
+                    };
+                    if (page_off & ((1 << shift) - 1)) != 0 {
+                        return Err(format!("unaligned PAGEOFF12 offset {page_off:#x} for shift {shift}"));
+                    }
+                    let imm12 = (page_off >> shift) & 0xFFF;
+                    (insn & 0xFFC0_03FF) | (imm12 << 10)
                 }
-                let imm12 = (page_off >> shift) & 0xFFF;
-                (insn & 0xFFC0_03FF) | (imm12 << 10)
             }
             other => {
                 return Err(format!("unsupported ARM64 relocation type {other} (len={}, pcrel={})", r.r_length, r.r_pcrel));
@@ -1442,6 +1497,17 @@ fn apply_const_data_rebases(
 /// and the file is written + re-signed only after every function and relocation
 /// succeeds.
 pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Result<PatchOutcome, ObjectError> {
+    patch_macho_arm64_with_roots(binary_path, changed_objects, &[])
+}
+
+/// [`patch_macho_arm64`], failing closed when a function in `required_roots`
+/// (the functions a delta object replaces, with or without the Mach-O `_`
+/// prefix) has no slot in the executable's `__TEXT,__text`.
+pub fn patch_macho_arm64_with_roots(
+    binary_path: &Path,
+    changed_objects: &[&Path],
+    required_roots: &[&str],
+) -> Result<PatchOutcome, ObjectError> {
     if changed_objects.is_empty() {
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
     }
@@ -1453,6 +1519,19 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
         Ok(info) => info,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
+    for &root in required_roots {
+        if root.is_empty() {
+            continue;
+        }
+        let found = exe.text_slots.contains_key(root)
+            || exe.text_slots.contains_key(&format!("_{root}"))
+            || root.strip_prefix('_').is_some_and(|s| exe.text_slots.contains_key(s));
+        if !found {
+            return Ok(PatchOutcome::Fallback(format!(
+                "required delta root `{root}` not in executable __TEXT,__text"
+            )));
+        }
+    }
 
     // Parse all changed .o files first (fail-closed)
     let mut parsed_objs = Vec::with_capacity(changed_objects.len());
@@ -1524,6 +1603,7 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
                     &empty_rodata,
                     &empty_rodata,
                     &empty_new_funcs,
+                    None,
                 ) {
                     return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
                 }
@@ -1603,6 +1683,21 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
             func_offsets.push(code_cursor);
             code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
         }
+        // Reserve 16-byte ARM64 branch islands for BRANCH26 targets > ±128 MiB away
+        // (common in large >128 MiB debug binaries like Whizzle Desktop).
+        let max_branch_islands: usize = placed
+            .iter()
+            .map(|t| {
+                parsed_objs[t.obj_idx].funcs[t.func_idx]
+                    .relocs
+                    .iter()
+                    .filter(|r| r.r_type == macho::ARM64_RELOC_BRANCH26)
+                    .count()
+            })
+            .sum();
+        let island_start = align_up(code_cursor as u64, 8) as usize;
+        let island_end = island_start + max_branch_islands * 16;
+        code_cursor = island_end;
 
         let segs = match ensure_patch_segments(&mut binary, &exe, code_cursor, data_cursor) {
             Ok(v) => v,
@@ -1690,6 +1785,14 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
         }
 
         // Copy & relocate each placed function, and patch entry trampolines for replaced ones
+        let mut island_pool = BranchIslandPool {
+            binary: &mut binary,
+            seg_fileoff: segs.code_fileoff,
+            seg_vmaddr: segs.code_vmaddr,
+            cursor: island_start,
+            end: island_end,
+            islands: FxHashMap::default(),
+        };
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
@@ -1703,17 +1806,18 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
                 &rodata_addrs[t.obj_idx],
                 &const_data_addrs[t.obj_idx],
                 &new_func_addrs,
+                Some(&mut island_pool),
             ) {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
-            binary[segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + relocated.len()]
+            island_pool.binary[segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + relocated.len()]
                 .copy_from_slice(&relocated);
             if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
                 let tramp = match encode_trampoline(old_vmaddr, new_vmaddr, old_slot_size) {
                     Ok(b) => b,
                     Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
                 };
-                binary[old_fileoff..old_fileoff + tramp.len()].copy_from_slice(&tramp);
+                island_pool.binary[old_fileoff..old_fileoff + tramp.len()].copy_from_slice(&tramp);
                 trampolined_count += 1;
             }
         }
@@ -1933,6 +2037,54 @@ mod tests {
 
         let outcome = patch_macho_arm64(&bin, &[helper_o.as_path()]).unwrap();
         assert!(matches!(outcome, PatchOutcome::Fallback(_)), "got {outcome:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_roots_pass_when_present_and_fail_closed_when_missing() {
+        let dir = temp_dir("roots");
+        let main_c = dir.join("main.c");
+        let helper_c = dir.join("helper.c");
+        let main_o = dir.join("main.o");
+        let helper_o = dir.join("helper.o");
+        let bin = dir.join("app");
+
+        std::fs::write(
+            &main_c,
+            "#include <stdio.h>\nint compute(int x);\nint main(void) { printf(\"%d\\n\", compute(20)); return 0; }\n",
+        )
+        .unwrap();
+        std::fs::write(&helper_c, "int compute(int x) { return x + 1; }\n").unwrap();
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&main_c).arg("-o").arg(&main_o));
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+        run_ok(
+            Command::new("cc")
+                .arg("-Wl,-headerpad,0x200")
+                .arg(&main_o)
+                .arg(&helper_o)
+                .arg("-o")
+                .arg(&bin),
+        );
+        std::fs::write(&helper_c, "int compute(int x) { return x + 22; }\n").unwrap();
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+
+        // A root the executable never linked fails closed and leaves the binary untouched.
+        let before = std::fs::read(&bin).unwrap();
+        let outcome = patch_macho_arm64_with_roots(&bin, &[helper_o.as_path()], &["compute", "missing_root"]).unwrap();
+        match outcome {
+            PatchOutcome::Fallback(reason) => assert!(reason.contains("`missing_root`"), "{reason}"),
+            PatchOutcome::Patched(_) => panic!("expected Fallback for a missing required root"),
+        }
+        assert_eq!(std::fs::read(&bin).unwrap(), before);
+        assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "21");
+
+        // Roots with and without the Mach-O `_` prefix pass; empty ones are skipped.
+        let outcome = patch_macho_arm64_with_roots(&bin, &[helper_o.as_path()], &["compute", "_compute", ""]).unwrap();
+        match outcome {
+            PatchOutcome::Patched(r) => assert_eq!(r.functions_patched_in_place, 1),
+            PatchOutcome::Fallback(reason) => panic!("expected Patched, got Fallback: {reason}"),
+        }
+        assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "42");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
