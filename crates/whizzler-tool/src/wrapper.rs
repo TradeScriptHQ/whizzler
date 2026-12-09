@@ -2212,6 +2212,33 @@ fn run_rustc<T>(
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
+    if let Some((exit_code, raw_stderr, stdout_all)) =
+        crate::daemon::try_compile(compiler, args, extra, sdkroot, bootstrap)
+    {
+        if !stdout_all.is_empty() {
+            let _ = io::stdout().write_all(&stdout_all);
+            let _ = io::stdout().flush();
+        }
+        let mut stderr_all = Vec::with_capacity(raw_stderr.len());
+        for slice in raw_stderr.split_inclusive(|&b| b == b'\n') {
+            let mut line = slice.to_vec();
+            if let Some(paths) = paths
+                && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
+                && let Ok(text) = std::str::from_utf8(&line)
+                && let Cow::Owned(text) = paths.unmap(text)
+            {
+                line = text.into_bytes();
+            }
+            let deferred = before_line(&line);
+            let mut err = io::stderr();
+            let _ = err.write_all(&line);
+            let _ = err.flush();
+            after_line(deferred);
+            stderr_all.extend_from_slice(&line);
+        }
+        let exit = Exit { code: Some(exit_code), signal: None };
+        return Ok((exit, stderr_all, stdout_all));
+    }
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {

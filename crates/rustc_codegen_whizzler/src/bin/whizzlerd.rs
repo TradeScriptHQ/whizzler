@@ -65,6 +65,8 @@ struct CompileRequest {
     patch_dir: Option<String>,
     strip_incremental: bool,
     prewarm: bool,
+    stdout_path: Option<String>,
+    stderr_path: Option<String>,
 }
 
 impl CompileRequest {
@@ -103,11 +105,21 @@ impl CompileRequest {
         let strip_incremental = v
             .get("strip_incremental")
             .and_then(|x| x.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(patch_dir.is_some());
         let prewarm = v
             .get("prewarm")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let stdout_path = v
+            .get("stdout_path")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let stderr_path = v
+            .get("stderr_path")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Ok(Self {
             cwd,
             args,
@@ -115,6 +127,8 @@ impl CompileRequest {
             patch_dir,
             strip_incremental,
             prewarm,
+            stdout_path,
+            stderr_path,
         })
     }
 }
@@ -176,6 +190,65 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
+struct StdioRedirect {
+    saved_stdout: Option<libc::c_int>,
+    saved_stderr: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+impl StdioRedirect {
+    fn install(stdout_path: Option<&str>, stderr_path: Option<&str>) -> Self {
+        use std::os::unix::io::IntoRawFd;
+        let redirect_fd = |target_fd: libc::c_int, path: &str| -> Option<libc::c_int> {
+            let file = std::fs::File::create(path).ok()?;
+            let new_fd = file.into_raw_fd();
+            let saved = unsafe { libc::dup(target_fd) };
+            if saved < 0 {
+                unsafe { libc::close(new_fd) };
+                return None;
+            }
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            if unsafe { libc::dup2(new_fd, target_fd) } < 0 {
+                unsafe {
+                    libc::close(new_fd);
+                    libc::close(saved);
+                }
+                return None;
+            }
+            unsafe { libc::close(new_fd) };
+            Some(saved)
+        };
+        let saved_stdout = stdout_path.and_then(|p| redirect_fd(libc::STDOUT_FILENO, p));
+        let saved_stderr = stderr_path.and_then(|p| redirect_fd(libc::STDERR_FILENO, p));
+        Self {
+            saved_stdout,
+            saved_stderr,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdioRedirect {
+    fn drop(&mut self) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        if let Some(fd) = self.saved_stdout.take() {
+            unsafe {
+                libc::dup2(fd, libc::STDOUT_FILENO);
+                libc::close(fd);
+            }
+        }
+        if let Some(fd) = self.saved_stderr.take() {
+            unsafe {
+                libc::dup2(fd, libc::STDERR_FILENO);
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
     let t0 = Instant::now();
 
@@ -201,6 +274,9 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
     rustc_codegen_whizzler::reset_daemon_state();
     let rustc_args = prepare_rustc_args(&req);
 
+    #[cfg(unix)]
+    let _stdio = StdioRedirect::install(req.stdout_path.as_deref(), req.stderr_path.as_deref());
+
     let patch_dir = req.patch_dir.clone();
     let prewarm = req.prewarm;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -214,6 +290,9 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
         });
         (res, callbacks.direct_err)
     }));
+
+    #[cfg(unix)]
+    drop(_stdio);
 
     // Restore environment variables in reverse order.
     for (k, prev) in saved.into_iter().rev() {
@@ -246,10 +325,38 @@ fn spawn_parent_watchdog(parent_pid: i32, sock_path: PathBuf) {
 }
 
 #[cfg(unix)]
+fn spawn_idle_watchdog(
+    idle_secs: u64,
+    sock_path: PathBuf,
+    last_activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let _ = std::thread::Builder::new()
+        .name("whizzlerd-idle".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if busy.load(Ordering::Relaxed) {
+                continue;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let last = last_activity.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= idle_secs {
+                let _ = std::fs::remove_file(&sock_path);
+                std::process::exit(0);
+            }
+        });
+}
+
+#[cfg(unix)]
 fn main() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let args: Vec<String> = std::env::args().collect();
     let mut sock_path: Option<PathBuf> = std::env::var_os("WHIZZLERD_SOCK").map(PathBuf::from);
     let mut parent_pid: Option<i32> = None;
+    let mut idle_secs: Option<u64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -262,8 +369,12 @@ fn main() {
                 i += 1;
                 parent_pid = args.get(i).and_then(|s| s.parse::<i32>().ok());
             }
+            "--idle-secs" => {
+                i += 1;
+                idle_secs = args.get(i).and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0);
+            }
             "-h" | "--help" => {
-                eprintln!("usage: whizzlerd --sock PATH [--parent-pid PID]");
+                eprintln!("usage: whizzlerd --sock PATH [--parent-pid PID] [--idle-secs N]");
                 std::process::exit(0);
             }
             other => {
@@ -279,6 +390,9 @@ fn main() {
         std::process::exit(2);
     };
 
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::remove_file(&sock_path);
     let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
         Ok(l) => l,
@@ -291,10 +405,20 @@ fn main() {
     if let Some(ppid) = parent_pid {
         spawn_parent_watchdog(ppid, sock_path.clone());
     }
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let last_activity = std::sync::Arc::new(AtomicU64::new(now_secs()));
+    let busy = std::sync::Arc::new(AtomicBool::new(false));
+    if let Some(secs) = idle_secs {
+        spawn_idle_watchdog(secs, sock_path.clone(), last_activity.clone(), busy.clone());
+    }
 
     rustc_codegen_whizzler::enable_ram_body_cache();
 
-    // Signal readiness to parent (`whizzler watch`) with zero polling delay.
+    // Signal readiness to parent (`whizzler watch` / `daemon` pool) with zero polling delay.
     println!("READY");
     let _ = std::io::stdout().flush();
 
@@ -306,6 +430,7 @@ fn main() {
             match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
+                    last_activity.store(now_secs(), Ordering::Relaxed);
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -321,6 +446,7 @@ fn main() {
                         let _ = std::fs::remove_file(&sock_path);
                         std::process::exit(0);
                     }
+                    busy.store(true, Ordering::Relaxed);
                     let reply = match CompileRequest::from_json(trimmed) {
                         Ok(req) => {
                             let (ok, exit_code, compile_ms) = handle_compile(req);
@@ -333,6 +459,8 @@ fn main() {
                             format!("{{\"ok\":false,\"exit_code\":2,\"error\":{msg}}}\n")
                         }
                     };
+                    busy.store(false, Ordering::Relaxed);
+                    last_activity.store(now_secs(), Ordering::Relaxed);
                     if reader.get_mut().write_all(reply.as_bytes()).is_err()
                         || reader.get_mut().flush().is_err()
                     {

@@ -7,6 +7,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod generic_cache;
+
 pub use whizzler_codegen as codegen;
 pub use whizzler_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use whizzler_ir as ir;
@@ -683,6 +685,9 @@ fn compile_functions_tracked(
     let cache = isa.cache_features().and_then(|features| {
         ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
     });
+    let gcache = generic_cache::global();
+    let gcache_hits = AtomicUsize::new(0);
+    let gcache_misses = AtomicUsize::new(0);
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
@@ -690,7 +695,23 @@ fn compile_functions_tracked(
             && let Some(compiled) = c.restore(id, key) {
             return Ok((compiled, false));
         }
+        let canon = gcache.and_then(|_| generic_cache::GenericCache::canonicalize_default(isa, decls, f));
+        if let (Some(gc), Some(canon)) = (gcache, canon.as_ref())
+            && let Some(compiled) = gc.lookup(canon)
+        {
+            gcache_hits.fetch_add(1, Ordering::Relaxed);
+            if let (Some(c), Some(key)) = (&cache, key) {
+                c.record(id, key, &compiled);
+            }
+            return Ok((compiled, true));
+        }
+        if canon.is_some() {
+            gcache_misses.fetch_add(1, Ordering::Relaxed);
+        }
         let compiled = isa.compile_function(decls, f, ctx)?;
+        if let (Some(gc), Some(canon)) = (gcache, canon.as_ref()) {
+            gc.store(canon, &compiled);
+        }
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }
@@ -737,5 +758,12 @@ fn compile_functions_tracked(
         dirty.push(is_dirty);
     }
     if let Some(c) = cache { c.publish(); }
+    let hits = gcache_hits.load(Ordering::Relaxed);
+    let misses = gcache_misses.load(Ordering::Relaxed);
+    if (hits > 0 || misses > 0)
+        && std::env::var_os("WHIZZLER_GENERIC_CACHE_STATS").is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        eprintln!("[whizzler] generic-cache: {hits} hits, {misses} misses ({:.1}%)", 100.0 * hits as f64 / (hits + misses) as f64);
+    }
     Ok((funcs, dirty, stats))
 }
