@@ -488,7 +488,8 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         }
     }
     let asked = enabled() || cli_requested(tcx.sess) || (library && bitcode_requested(tcx.sess));
-    if !asked || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+    let dev_lazy = crate::env_flag("WHIZZLER_DEV_LAZY");
+    if !asked || (!dev_lazy && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No) || tcx.sess.opts.incremental.is_some() {
         return Role::None;
     }
     if auto() && !auto_target(&tcx.sess.target) {
@@ -1557,7 +1558,7 @@ fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<Strin
         if let Some(key) = key { keys.field(key.as_bytes()); }
         inputs.push((path, bytes));
     }
-    let eager = !crate::env_flag("WHIZZLER_LTO_PRUNE") && size <= eager_max;
+    let eager = !crate::env_flag("WHIZZLER_LTO_PRUNE") && !crate::env_flag("WHIZZLER_DEV_LAZY") && size <= eager_max;
     let files = par_map(inputs, |_, (p, bytes)| scan_bytes_inner(p, bytes, eager, true))
         .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a whizzler LTO module panicked".into())))
         .collect::<Result<_, _>>()?;
@@ -1707,7 +1708,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 /// what it changes or prints is not in the key.
 pub(crate) fn cache_root() -> Option<PathBuf> {
     const KNOWN: &[&str] = &[
-        "WHIZZLER_LTO", "WHIZZLER_DYLIB_LTO", "WHIZZLER_LAZY_LIBS", "WHIZZLER_TIME", "WHIZZLER_STORE", "WHIZZLER_STORE_NO_CLONE", "WHIZZLER_STORE_VERIFY", "WHIZZLER_HOME", "WHIZZLER_BACKEND",
+        "WHIZZLER_LTO", "WHIZZLER_DYLIB_LTO", "WHIZZLER_LAZY_LIBS", "WHIZZLER_DEV_LAZY", "WHIZZLER_TIME", "WHIZZLER_STORE", "WHIZZLER_STORE_NO_CLONE", "WHIZZLER_STORE_VERIFY", "WHIZZLER_HOME", "WHIZZLER_BACKEND",
         "WHIZZLER_ALLOW_UNTRUSTED_BACKEND", "WHIZZLER_CARGO", "WHIZZLER_RUSTC",
         "WHIZZLER_THREADS", "WHIZZLER_VERBOSE", "WHIZZLER_KEY_TRACE", "WHIZZLER_NO_PROBE_CACHE", "WHIZZLER_BUILD_STD", "WHIZZLER_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
@@ -1717,20 +1718,27 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         // How many threads run, not what they compile.
         "WHIZZLER_POWER", "WHIZZLER_JOBS", "WHIZZLER_SCHEDULER", "WHIZZLER_CODEGEN_THREADS",
         // Where `whizzler timings` collects events.
-        "WHIZZLER_TIMINGS_LOG",
+        "WHIZZLER_TIMINGS_LOG", "WHIZZLER_OPT_TIME",
         // Where `whizzler watch` collects changed-function patch objects.
-        "WHIZZLER_HOTPATCH_DIR", "WHIZZLER_WATCH_RECORD",
+        "WHIZZLER_HOTPATCH_DIR", "WHIZZLER_HOTPATCH_SOCK", "WHIZZLER_WATCH_RECORD",
+        "WHIZZLER_PREWARM_DEBOUNCE_MS",
+        // Cross-crate generic codegen cache, daemon pool, and link patcher.
+        "WHIZZLER_GENERIC_CACHE", "WHIZZLER_GENERIC_CACHE_STATS",
+        "WHIZZLER_DAEMON", "WHIZZLER_NO_DAEMON", "WHIZZLER_DAEMON_WORKERS",
+        "WHIZZLER_PATCH_LINK", "WHIZZLER_PATCH_LINK_LOG",
+        "WHIZZLER_BUILD_SCRIPT_CACHE", "WHIZZLER_BUILD_SCRIPT_CACHE_LOG",
+        "WHIZZLER_STORE_PACK", "WHIZZLER_UPSTREAM_STORE",
+        "WHIZZLER_RELOCATE_WORKSPACE", "WHIZZLER_KEEP_INCREMENTAL",
     ];
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let dir = std::env::var_os("__WHIZZLER_LTO_CACHE").filter(|d| !d.is_empty())?;
-        std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?;
-        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("WHIZZLER_") && !KNOWN.contains(&k))) {
-            return None;
-        }
-        Some(PathBuf::from(dir))
-    })
-    .clone()
+    // Re-read per CGU instead of caching in a process-global OnceLock:
+    // resident `whizzlerd` workers serve multiple builds whose env vars
+    // (such as `__WHIZZLER_LTO_CACHE` or diagnostic flags) can differ.
+    let dir = std::env::var_os("__WHIZZLER_LTO_CACHE").filter(|d| !d.is_empty())?;
+    std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?;
+    if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("WHIZZLER_") && !KNOWN.contains(&k))) {
+        return None;
+    }
+    Some(PathBuf::from(dir))
 }
 
 /// A 128-bit hash (two SipHash passes with different prefixes), in hex.

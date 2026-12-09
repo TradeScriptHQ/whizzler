@@ -94,6 +94,9 @@ pub struct CargoArgs {
     /// `--host-macros`: compile proc-macros and host libraries with whizzler
     /// too (also `WHIZZLER_HOST_MACROS=1`).
     pub host_macros: bool,
+    /// `--lazy`: demand-driven whole-program codegen for dev builds (skip
+    /// library native codegen and tree-shake unreachable functions at link).
+    pub dev_lazy: bool,
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
@@ -151,6 +154,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
             "--host-macros" => out.host_macros = true,
+            "--lazy" => out.dev_lazy = true,
             "--power" => {
                 // (A missing value is refused like a wrong one.)
                 out.power = Some(args.get(i).cloned().unwrap_or_default());
@@ -2194,13 +2198,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // warning when a dependency has no IR); one that sets
             // `lto = false` or "off" does not. `WHIZZLER_LTO` set by the user
             // decides either way (`WHIZZLER_LTO=0`: off).
+            let dev_lazy = parsed.dev_lazy || std::env::var("WHIZZLER_DEV_LAZY").is_ok_and(|v| !v.is_empty() && v != "0");
+            if dev_lazy {
+                cmd.env("WHIZZLER_DEV_LAZY", "1");
+            }
             if std::env::var_os("WHIZZLER_LTO").is_none() {
                 match lto {
                     Some("false" | "off") => {}
                     Some(_) => {
                         cmd.env("WHIZZLER_LTO", "1");
                     }
-                    None if profile.release => {
+                    None if profile.release || dev_lazy => {
                         cmd.env("WHIZZLER_LTO", "auto");
                     }
                     None => {}
