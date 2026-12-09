@@ -22,8 +22,12 @@ pub fn enable_ram_cache() {
     RAM_CACHE_ENABLED.store(true, Ordering::Relaxed);
 }
 
-fn ram_cache_enabled() -> bool {
+pub fn is_ram_cache_enabled() -> bool {
     RAM_CACHE_ENABLED.load(Ordering::Relaxed)
+}
+
+fn ram_cache_enabled() -> bool {
+    is_ram_cache_enabled()
 }
 
 fn ram_snapshots() -> &'static Mutex<FxHashMap<PathBuf, Arc<FxHashMap<FuncId, Entry>>>> {

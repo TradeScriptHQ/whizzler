@@ -22,7 +22,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use bincode::Options;
@@ -32,6 +32,7 @@ use whizzler_ir as ir;
 
 const DOMAIN: &[u8] = b"whizzler-generic-cache-v1";
 const MIN_LIVE_INSTS: usize = 24;
+const RAM_MIN_LIVE_INSTS: usize = 8;
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
 
 pub(crate) type Digest = [u8; 32];
@@ -39,6 +40,7 @@ pub(crate) type Digest = [u8; 32];
 /// Canonicalized key and symbol/file rebinding tables for one function.
 pub(crate) struct CanonicalFn {
     pub key: Digest,
+    live_insts: usize,
     func_map: Vec<ir::FuncId>,
     data_map: Vec<ir::DataId>,
     file_map: Vec<u32>,
@@ -50,6 +52,7 @@ pub(crate) struct CanonicalFn {
 pub(crate) struct GenericCache {
     root: Option<PathBuf>,
     ram: RwLock<FxHashMap<Digest, Arc<CompiledFunction>>>,
+    buckets_ready: [AtomicBool; 256],
 }
 
 static GLOBAL: OnceLock<Option<GenericCache>> = OnceLock::new();
@@ -64,6 +67,7 @@ pub(crate) fn global() -> Option<&'static GenericCache> {
             Some(GenericCache {
                 root,
                 ram: RwLock::new(FxHashMap::default()),
+                buckets_ready: std::array::from_fn(|_| AtomicBool::new(false)),
             })
         })
         .as_ref()
@@ -98,6 +102,7 @@ impl GenericCache {
         Self {
             root,
             ram: RwLock::new(FxHashMap::default()),
+            buckets_ready: std::array::from_fn(|_| AtomicBool::new(false)),
         }
     }
 
@@ -108,7 +113,8 @@ impl GenericCache {
         min_insts: usize,
     ) -> Option<CanonicalFn> {
         let features = isa.cache_features()?;
-        if f.num_live_insts() < min_insts {
+        let live_insts = f.num_live_insts();
+        if live_insts < min_insts {
             return None;
         }
         // Reject Wasm functions with module-level indirect table/signature couplings
@@ -243,6 +249,7 @@ impl GenericCache {
 
         Some(CanonicalFn {
             key: *hasher.finalize().as_bytes(),
+            live_insts,
             func_map,
             data_map,
             file_map,
@@ -257,7 +264,12 @@ impl GenericCache {
         decls: &ir::ModuleDecls,
         f: &ir::Function,
     ) -> Option<CanonicalFn> {
-        Self::canonicalize(isa, decls, f, MIN_LIVE_INSTS)
+        let min_insts = if ir::body_cache::is_ram_cache_enabled() {
+            RAM_MIN_LIVE_INSTS
+        } else {
+            MIN_LIVE_INSTS
+        };
+        Self::canonicalize(isa, decls, f, min_insts)
     }
 
     pub(crate) fn lookup(&self, canon: &CanonicalFn) -> Option<CompiledFunction> {
@@ -265,6 +277,9 @@ impl GenericCache {
             && let Some(cached) = guard.get(&canon.key)
         {
             return rebind_compiled(cached, canon);
+        }
+        if canon.live_insts < MIN_LIVE_INSTS {
+            return None;
         }
         let root = self.root.as_deref()?;
         let path = blob_path(root, &canon.key);
@@ -297,6 +312,9 @@ impl GenericCache {
         if let Ok(mut guard) = self.ram.write() {
             guard.insert(canon.key, Arc::clone(&arc));
         }
+        if canon.live_insts < MIN_LIVE_INSTS {
+            return;
+        }
         let Some(root) = self.root.as_deref() else {
             return;
         };
@@ -311,10 +329,14 @@ impl GenericCache {
         else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
+        let bucket = canon.key[0] as usize;
+        if !self.buckets_ready[bucket].load(Ordering::Relaxed) {
+            if let Some(parent) = path.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            self.buckets_ready[bucket].store(true, Ordering::Relaxed);
         }
         static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
         let tmp = path.with_extension(format!(
@@ -445,7 +467,7 @@ mod tests {
             inst
         };
         let mut acc = x;
-        for step in 0..8 {
+        for step in 0..10 {
             let k_inst = emit(&mut f, ir::InstData::Iconst { ty: Type::I64, imm: (step + 1) as i64 }, &[Type::I64]);
             f.set_loc(k_inst, ir::pack_loc(file_id, 10 + step as u32, 1));
             let k = f.first_result(k_inst);
@@ -528,5 +550,43 @@ mod tests {
         assert_ne!(k_base, k_link);
         assert_ne!(k_base, k_noret);
         assert_ne!(k_base, k_intr);
+    }
+
+    #[test]
+    fn small_functions_cache_in_ram_only_without_disk_writes() {
+        let isa = crate::lookup_isa("aarch64-apple-darwin").unwrap();
+        let tmp = std::env::temp_dir().join(format!("whizzler-gcache-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut m = Module::new();
+        let sig = Signature::new(&[Type::I64], &[Type::I64]);
+        let fid = m.decls.declare_func("tiny_fn", sig.clone(), Linkage::Export);
+        let mut f = ir::Function::new("tiny_fn", sig);
+        let entry = f.create_block();
+        f.layout.push(entry);
+        let x = f.append_block_param(entry, Type::I64);
+        let k_inst = f.make_inst(ir::InstData::Iconst { ty: Type::I64, imm: 7 }, &[Type::I64]);
+        f.append_inst(entry, k_inst);
+        let k = f.first_result(k_inst);
+        let add = f.make_inst(ir::InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }, &[Type::I64]);
+        f.append_inst(entry, add);
+        let res = f.first_result(add);
+        let ret_args = f.make_list(&[res]);
+        let ret = f.make_inst(ir::InstData::Return { args: ret_args }, &[]);
+        f.append_inst(entry, ret);
+        m.define_func(fid, f);
+
+        let f_ref = m.body(fid).unwrap();
+        assert!(f_ref.num_live_insts() < MIN_LIVE_INSTS);
+        let canon = GenericCache::canonicalize(&*isa, &m.decls, f_ref, 1).unwrap();
+        let mut ctx = whizzler_codegen::CodegenContext::new();
+        let fresh = isa.compile_function(&m.decls, f_ref, &mut ctx).unwrap();
+
+        let cache = GenericCache::with_dir(Some(tmp.clone()));
+        cache.store(&canon, &fresh);
+        assert!(cache.lookup(&canon).is_some(), "small fn must hit in-RAM cache");
+        assert!(!blob_path(&tmp, &canon.key).exists(), "small fn must not write a disk blob");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

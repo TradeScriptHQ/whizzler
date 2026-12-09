@@ -597,6 +597,23 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> WhizzlerModule {
     m
 }
 
+
+/// Strip a 16-hex-char crate disambiguator/SVH segment from a CGU name
+/// (e.g. `whizzle_desktop.7e852a542bbab59e-cgu.00` -> `whizzle_desktop-cgu.00`)
+/// so per-function `body_cache` snapshots remain findable across edits that
+/// change the crate hash. Soundness is preserved because every restored
+/// function is verified against its full cryptographic `blake3` key.
+fn body_cache_cgu_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((prefix, rest)) = name.split_once('.')
+        && let Some((hash, suffix)) = rest.split_once('-')
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return std::borrow::Cow::Owned(format!("{prefix}-{suffix}"));
+    }
+    std::borrow::Cow::Borrowed(name)
+}
+
 fn level_number(l: crate::backend::OptLevel) -> u8 {
     match l {
         crate::backend::OptLevel::O0 => 0,
@@ -1305,11 +1322,12 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
+        let cache_cgu = body_cache_cgu_name(&name);
         let body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
             let mut key = crate::lto::Key::new();
             key.field(std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?.as_encoded_bytes());
             key.field(module.opts.triple.as_bytes());
-            key.field(name.as_bytes());
+            key.field(cache_cgu.as_bytes());
             Some(object.with_file_name(format!("{}.bodies", key.hex())))
         }).or_else(|| {
             let root = crate::lto::cache_root()?;
@@ -1322,7 +1340,7 @@ fn emit_module(
                 level_number(module.opts.opt_level),
                 u8::from(module.module.decls.unwind),
             ]);
-            key.field(name.as_bytes());
+            key.field(cache_cgu.as_bytes());
             let dir = root.join("bodies");
             let _ = std::fs::create_dir_all(&dir);
             Some(dir.join(format!("{}.bodies", key.hex())))
