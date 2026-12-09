@@ -79,6 +79,12 @@ pub fn reset_daemon_state() {
     lto::reset_state();
 }
 
+/// Enable the in-RAM per-function body cache for resident `whizzlerd` compiles so
+/// unchanged functions skip optimization, codegen, and disk snapshot I/O completely.
+pub fn enable_ram_body_cache() {
+    whizzler_ir::body_cache::enable_ram_cache();
+}
+
 /// Fast-path hot-patch compilation called from `whizzlerd`'s `Callbacks::after_analysis`.
 /// Returns `Ok(true)` if hot-patch bundles were emitted directly (caller may return
 /// `Compilation::Stop`), or `Ok(false)` to fall back to normal full codegen.

@@ -49,15 +49,20 @@ impl RecordedRustc {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: whizzler watch [--bin NAME] [--release] [--crate-dir DIR] [-- <app args>]\n\n\
+        "usage: whizzler watch [--bin NAME] [--release] [--crate-dir DIR] [--prewarm-dir DIR] [-- <app args>]\n\n\
          Builds the binary, runs it with WHIZZLER_HOTPATCH_SOCK, and live-patches\n\
-         changed `whizzler_hotpatch::hotpatch_fn!` functions into the running process on save."
+         changed `whizzler_hotpatch::hotpatch_fn!` functions into the running process on save.\n\
+         Pass --prewarm-dir (auto-detected for Tauri `src-tauri` crates) to speculatively keep\n\
+         `whizzlerd` warm in RAM while editing frontend files."
     );
     2
 }
 
-fn snapshot_rs_files(root: &Path) -> BTreeMap<PathBuf, (SystemTime, u64)> {
+fn snapshot_files_with_exts(root: &Path, exts: &[&str]) -> BTreeMap<PathBuf, (SystemTime, u64)> {
     let mut out = BTreeMap::new();
+    if !root.is_dir() {
+        return out;
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -65,11 +70,17 @@ fn snapshot_rs_files(root: &Path) -> BTreeMap<PathBuf, (SystemTime, u64)> {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
-                if path.file_name().is_some_and(|n| n == "target" || n == ".git") {
+                if path.file_name().is_some_and(|n| {
+                    n == "target" || n == ".git" || n == "node_modules" || n == "dist"
+                }) {
                     continue;
                 }
                 stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.contains(&e))
+            {
                 if let Ok(mtime) = meta.modified() {
                     out.insert(path, (mtime, meta.len()));
                 }
@@ -77,6 +88,27 @@ fn snapshot_rs_files(root: &Path) -> BTreeMap<PathBuf, (SystemTime, u64)> {
         }
     }
     out
+}
+
+fn snapshot_rs_files(root: &Path) -> BTreeMap<PathBuf, (SystemTime, u64)> {
+    snapshot_files_with_exts(root, &["rs"])
+}
+
+const FRONTEND_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "css"];
+
+fn detect_prewarm_dir(crate_dir: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_dir().then_some(p);
+    }
+    // Tauri layout: `apps/desktop/src-tauri` -> sibling `apps/desktop/src`.
+    let canon = std::fs::canonicalize(crate_dir).unwrap_or_else(|_| crate_dir.to_path_buf());
+    if canon.file_name().is_some_and(|n| n == "src-tauri") {
+        let sibling = canon.parent()?.join("src");
+        if sibling.is_dir() {
+            return Some(sibling);
+        }
+    }
+    None
 }
 
 fn find_binary(crate_dir: &Path, bin_name: Option<&str>, release: bool) -> Option<PathBuf> {
@@ -232,6 +264,20 @@ impl DaemonClient {
         patch_dir: Option<&Path>,
         obj_out: &Path,
     ) -> Result<Result<f64, i32>, String> {
+        self.send_request(rec, patch_dir, obj_out, false)
+    }
+
+    fn prewarm(&mut self, rec: &RecordedRustc, obj_out: &Path) -> Result<Result<f64, i32>, String> {
+        self.send_request(rec, None, obj_out, true)
+    }
+
+    fn send_request(
+        &mut self,
+        rec: &RecordedRustc,
+        patch_dir: Option<&Path>,
+        obj_out: &Path,
+        prewarm: bool,
+    ) -> Result<Result<f64, i32>, String> {
         let _ = std::fs::create_dir_all(obj_out);
         let args = prepare_replay_args(rec, obj_out);
         let req = serde_json::json!({
@@ -240,6 +286,7 @@ impl DaemonClient {
             "env": rec.env,
             "patch_dir": patch_dir.map(|p| p.to_string_lossy().into_owned()),
             "strip_incremental": true,
+            "prewarm": prewarm,
         });
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         line.push('\n');
@@ -292,13 +339,13 @@ struct DirWatcher {
 
 #[cfg(target_os = "macos")]
 impl DirWatcher {
-    fn new(root: &Path, cargo_toml: &Path) -> Option<Self> {
+    fn new(root: &Path, cargo_toml: &Path, prewarm_dir: Option<&Path>) -> Option<Self> {
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return None;
         }
         let mut w = Self { kq, fds: Vec::new() };
-        w.sync(root, cargo_toml);
+        w.sync(root, cargo_toml, prewarm_dir);
         Some(w)
     }
 
@@ -346,27 +393,46 @@ impl DirWatcher {
         }
     }
 
-    fn sync(&mut self, root: &Path, cargo_toml: &Path) {
+    fn sync(&mut self, root: &Path, cargo_toml: &Path, prewarm_dir: Option<&Path>) {
         self.clear_fds();
         if cargo_toml.is_file() {
             self.watch_path(cargo_toml);
         }
+        self.watch_tree(root, &["rs"], 512);
+        if let Some(fe) = prewarm_dir {
+            // Watch frontend directories (and up to 256 files) to wake on UI saves
+            // for speculative whizzlerd pre-warming without exhausting fd limits.
+            self.watch_tree(fe, FRONTEND_EXTS, 256);
+        }
+    }
+
+    fn watch_tree(&mut self, root: &Path, exts: &[&str], max_fds: usize) {
+        let start = self.fds.len();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            if !dir.is_dir() {
+            if self.fds.len() - start >= max_fds || !dir.is_dir() {
                 continue;
             }
             self.watch_path(&dir);
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
+                if self.fds.len() - start >= max_fds {
+                    break;
+                }
                 let path = entry.path();
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.is_dir() {
-                    if path.file_name().is_some_and(|n| n == "target" || n == ".git") {
+                    if path.file_name().is_some_and(|n| {
+                        n == "target" || n == ".git" || n == "node_modules" || n == "dist"
+                    }) {
                         continue;
                     }
                     stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
+                } else if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.contains(&e))
+                {
                     self.watch_path(&path);
                 }
             }
@@ -466,6 +532,7 @@ pub fn cmd(_args: &[String]) -> i32 {
 pub fn cmd(args: &[String]) -> i32 {
     let mut bin_name: Option<String> = None;
     let mut crate_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut prewarm_arg: Option<PathBuf> = None;
     let mut release = false;
     let mut app_args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -482,6 +549,11 @@ pub fn cmd(args: &[String]) -> i32 {
                 i += 1;
                 let Some(v) = args.get(i) else { return usage(); };
                 crate_dir = PathBuf::from(v);
+            }
+            "--prewarm-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else { return usage(); };
+                prewarm_arg = Some(PathBuf::from(v));
             }
             "--" => {
                 app_args.extend_from_slice(&args[i + 1..]);
@@ -554,13 +626,16 @@ pub fn cmd(args: &[String]) -> i32 {
             let daemon_sock = std::env::temp_dir().join(format!("whizzlerd-{pid}.sock"));
             match DaemonClient::start(&whizzlerd, daemon_sock, pid) {
                 Ok(mut d) => {
-                    // Warm up librustc_driver + std pages before the user's first edit.
+                    // Warm up librustc_driver, .rmeta cache, and seed the in-RAM per-function
+                    // body_cache before the user's first edit so unchanged functions skip
+                    // optimization and codegen immediately.
                     if let Some(ref rec) = recorded {
                         let warm_dir = std::env::temp_dir().join(format!("whizzler-warm-{pid}"));
-                        let _ = d.compile(rec, None, &warm_dir);
+                        let warm_obj = warm_dir.join("obj");
+                        let _ = d.compile(rec, Some(&warm_dir), &warm_obj);
                         let _ = std::fs::remove_dir_all(&warm_dir);
                     }
-                    eprintln!("whizzler watch: resident whizzlerd daemon active (warm in-process rustc)");
+                    eprintln!("whizzler watch: resident whizzlerd daemon active (warm in-process rustc + RAM body_cache)");
                     Some(d)
                 }
                 Err(e) => {
@@ -604,12 +679,29 @@ pub fn cmd(args: &[String]) -> i32 {
 
     let src_dir = crate_dir.join("src");
     let cargo_toml = crate_dir.join("Cargo.toml");
+    let prewarm_dir = detect_prewarm_dir(&crate_dir, prewarm_arg);
+    if let Some(ref fe) = prewarm_dir
+        && daemon.is_some()
+    {
+        eprintln!("whizzler watch: speculative frontend pre-warming active on {}", fe.display());
+    }
+    let prewarm_debounce = Duration::from_millis(
+        std::env::var("WHIZZLER_PREWARM_DEBOUNCE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000),
+    );
+    let mut last_daemon_touch = Instant::now();
     let mut prev = snapshot_rs_files(&src_dir);
+    let mut prev_fe = prewarm_dir
+        .as_deref()
+        .map(|d| snapshot_files_with_exts(d, FRONTEND_EXTS))
+        .unwrap_or_default();
     let mut prev_toml = file_stamp(&cargo_toml);
     let mut patch_gen = 0usize;
 
     #[cfg(target_os = "macos")]
-    let mut watcher = DirWatcher::new(&src_dir, &cargo_toml);
+    let mut watcher = DirWatcher::new(&src_dir, &cargo_toml, prewarm_dir.as_deref());
 
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -643,7 +735,7 @@ pub fn cmd(args: &[String]) -> i32 {
             }
             #[cfg(target_os = "macos")]
             if let Some(ref mut w) = watcher {
-                w.sync(&src_dir, &cargo_toml);
+                w.sync(&src_dir, &cargo_toml, prewarm_dir.as_deref());
             }
             prev = snapshot_rs_files(&src_dir);
             continue;
@@ -651,12 +743,38 @@ pub fn cmd(args: &[String]) -> i32 {
 
         let now = snapshot_rs_files(&src_dir);
         if now == prev {
+            // No Rust edits: check if a frontend file changed to speculatively pre-warm whizzlerd.
+            if let Some(ref fe) = prewarm_dir {
+                let now_fe = snapshot_files_with_exts(fe, FRONTEND_EXTS);
+                if now_fe != prev_fe {
+                    prev_fe = now_fe;
+                    if last_daemon_touch.elapsed() >= prewarm_debounce
+                        && let (Some(d), Some(rec)) = (daemon.as_mut(), recorded.as_ref())
+                    {
+                        let warm_dir = std::env::temp_dir().join(format!("whizzler-prewarm-{pid}"));
+                        match d.prewarm(rec, &warm_dir) {
+                            Ok(Ok(ms)) => {
+                                eprintln!("whizzler watch: pre-warmed whizzlerd on frontend edit ({ms:.1} ms)");
+                                last_daemon_touch = Instant::now();
+                            }
+                            Ok(Err(_)) => {
+                                last_daemon_touch = Instant::now();
+                            }
+                            Err(_) => {
+                                daemon = None;
+                            }
+                        }
+                        let _ = std::fs::remove_dir_all(&warm_dir);
+                    }
+                }
+            }
             continue;
         }
         prev = now;
+        last_daemon_touch = Instant::now();
         #[cfg(target_os = "macos")]
         if let Some(ref mut w) = watcher {
-            w.sync(&src_dir, &cargo_toml);
+            w.sync(&src_dir, &cargo_toml, prewarm_dir.as_deref());
         }
 
         patch_gen += 1;

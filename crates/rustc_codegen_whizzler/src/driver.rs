@@ -191,8 +191,17 @@ pub(crate) fn compile_hotpatch_direct(tcx: TyCtxt<'_>, patch_dir: &str) -> Resul
 
     mcx.finalize_constants();
     let opts = compile_options(tcx);
-    crate::backend::compile_hotpatch_module(mcx.module, &opts, patch_dir)
-        .map_err(|e| e.to_string())?;
+    let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+    let cache_path = std::env::temp_dir().join(format!(
+        "whizzler-hp-cache-{}-{}-{:?}",
+        crate_name,
+        opts.triple.replace('/', "_"),
+        opts.opt_level
+    ));
+    whizzler_ir::body_cache::with_body_cache(Some(cache_path), || {
+        crate::backend::compile_hotpatch_module(mcx.module, &opts, patch_dir)
+    })
+    .map_err(|e| e.to_string())?;
     Ok(true)
 }
 

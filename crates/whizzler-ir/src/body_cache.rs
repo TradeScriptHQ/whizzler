@@ -4,13 +4,33 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use crate::{FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 use bincode::Options;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+static RAM_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable in-RAM per-function body caching (used by the resident `whizzlerd` daemon).
+/// Eliminates disk I/O, LZ4 compression, and bincode snapshot round-trips across
+/// repeated compilations, and tracks even small hot-patchable functions so unchanged
+/// functions skip both optimization and codegen completely.
+pub fn enable_ram_cache() {
+    RAM_CACHE_ENABLED.store(true, Ordering::Relaxed);
+}
+
+fn ram_cache_enabled() -> bool {
+    RAM_CACHE_ENABLED.load(Ordering::Relaxed)
+}
+
+fn ram_snapshots() -> &'static Mutex<FxHashMap<PathBuf, Arc<FxHashMap<FuncId, Entry>>>> {
+    static SNAPSHOTS: OnceLock<Mutex<FxHashMap<PathBuf, Arc<FxHashMap<FuncId, Entry>>>>> =
+        OnceLock::new();
+    SNAPSHOTS.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
 
 struct Scope {
     path: PathBuf,
@@ -21,10 +41,19 @@ struct Scope {
 impl Scope {
     fn new(path: PathBuf) -> Self {
         let mut prefetched = FxHashMap::default();
+        let ram = ram_cache_enabled();
         // Prefetch existing phase snapshots in the background while earlier
         // phases run so edit builds do not stall on disk I/O + LZ4 + bincode.
         for ext in ["early", "bodies", "codegen"] {
             let p = path.with_extension(ext);
+            if ram
+                && ram_snapshots()
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.contains_key(&p))
+            {
+                continue;
+            }
             if p.is_file()
                 && let Ok(handle) = std::thread::Builder::new()
                     .name(format!("whizzler-cache-read-{ext}"))
@@ -71,7 +100,7 @@ pub fn with_body_cache<R>(path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
 }
 
 type Digest = [u8; 32];
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Entry {
     key: Digest,
     #[serde(with = "serde_bytes")]
@@ -118,7 +147,7 @@ pub struct FunctionCache {
     common: blake3::Hasher,
     /// Lazily computed per-`DataId` hashes (only referenced data decls are hashed).
     data: Vec<OnceLock<Digest>>,
-    previous: FxHashMap<FuncId, Entry>,
+    previous: Arc<FxHashMap<FuncId, Entry>>,
     changed: Mutex<Changes>,
 }
 
@@ -309,7 +338,14 @@ impl FunctionCache {
             }
         }
         let mut prefetched = Prefetch(prefetched);
-        let min_funcs = if module.decls.whole_program { 512 } else { 32 };
+        let ram = ram_cache_enabled();
+        let min_funcs = if ram {
+            1
+        } else if module.decls.whole_program {
+            512
+        } else {
+            32
+        };
         if module.defined_funcs().count() < min_funcs {
             return None;
         }
@@ -343,9 +379,16 @@ impl FunctionCache {
         }
         common.update(blake3::hash(&common_buf).as_bytes());
         let data = (0..d.datas.len()).map(|_| OnceLock::new()).collect();
-        let previous = match prefetched.0.take() {
-            Some(h) => h.join().ok().flatten().unwrap_or_default(),
-            None => read_snapshot(&path).unwrap_or_default(),
+        let previous: Arc<FxHashMap<FuncId, Entry>> = if ram
+            && let Some(cached) = ram_snapshots().lock().ok().and_then(|g| g.get(&path).cloned())
+        {
+            cached
+        } else {
+            let map = match prefetched.0.take() {
+                Some(h) => h.join().ok().flatten().unwrap_or_default(),
+                None => read_snapshot(&path).unwrap_or_default(),
+            };
+            Arc::new(map)
         };
         Some(Self {
             path,
@@ -358,7 +401,8 @@ impl FunctionCache {
     }
 
     pub fn key(&self, f: &Function, decls: &ModuleDecls) -> Option<Digest> {
-        if f.insts.len() < 32 {
+        let min_insts = if ram_cache_enabled() { 1 } else { 32 };
+        if f.insts.len() < min_insts {
             return None;
         }
         let key = |scratch: &mut KeyScratch| {
@@ -428,12 +472,25 @@ impl FunctionCache {
 
     pub fn publish(self) {
         let changes = self.changed.into_inner().unwrap();
+        if ram_cache_enabled() {
+            if changes.entries.is_empty() {
+                return;
+            }
+            let mut merged = (*self.previous).clone();
+            for (id, entry) in changes.entries {
+                merged.insert(id, entry);
+            }
+            if let Ok(mut g) = ram_snapshots().lock() {
+                g.insert(self.path, Arc::new(merged));
+            }
+            return;
+        }
         // A handful of misses costs less to redo than replacing a large snapshot.
         if changes.entries.len() <= self.previous.len() / 100 && changes.cutoff.is_none() {
             return;
         }
         let path = self.path;
-        let previous = self.previous;
+        let previous = Arc::try_unwrap(self.previous).unwrap_or_else(|a| (*a).clone());
         let extension = self.extension;
         let fallback = SCOPE.with_borrow_mut(|scope| {
             let Some(scope) = scope.as_mut() else {

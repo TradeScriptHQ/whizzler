@@ -23,6 +23,7 @@ use std::time::Instant;
 
 struct DaemonCallbacks {
     patch_dir: Option<String>,
+    prewarm: bool,
     direct_err: Option<String>,
 }
 
@@ -38,6 +39,11 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
         _compiler: &rustc_interface::interface::Compiler,
         tcx: rustc_middle::ty::TyCtxt<'tcx>,
     ) -> rustc_driver::Compilation {
+        if self.prewarm {
+            // Speculative background pre-warm: keep librustc_driver, .rmeta cache,
+            // and OS pages hot in RAM without running codegen or writing patch files.
+            return rustc_driver::Compilation::Stop;
+        }
         if let Some(ref patch_dir) = self.patch_dir {
             match rustc_codegen_whizzler::compile_hotpatch_direct(tcx, patch_dir) {
                 Ok(true) => return rustc_driver::Compilation::Stop,
@@ -58,6 +64,7 @@ struct CompileRequest {
     env: Vec<(String, String)>,
     patch_dir: Option<String>,
     strip_incremental: bool,
+    prewarm: bool,
 }
 
 impl CompileRequest {
@@ -97,12 +104,17 @@ impl CompileRequest {
             .get("strip_incremental")
             .and_then(|x| x.as_bool())
             .unwrap_or(true);
+        let prewarm = v
+            .get("prewarm")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         Ok(Self {
             cwd,
             args,
             env,
             patch_dir,
             strip_incremental,
+            prewarm,
         })
     }
 }
@@ -190,9 +202,11 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64) {
     let rustc_args = prepare_rustc_args(&req);
 
     let patch_dir = req.patch_dir.clone();
+    let prewarm = req.prewarm;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut callbacks = DaemonCallbacks {
             patch_dir,
+            prewarm,
             direct_err: None,
         };
         let res = rustc_driver::catch_fatal_errors(|| {
@@ -277,6 +291,8 @@ fn main() {
     if let Some(ppid) = parent_pid {
         spawn_parent_watchdog(ppid, sock_path.clone());
     }
+
+    rustc_codegen_whizzler::enable_ram_body_cache();
 
     // Signal readiness to parent (`whizzler watch`) with zero polling delay.
     println!("READY");
