@@ -55,7 +55,7 @@ fn shapes_build(name: &str) -> bool {
     ];
     const PREFIX: &[&str] = &["CARGO_", "RUSTC_", "RUST_", "PKG_CONFIG", "CC_", "CXX_", "AR_", "CFLAGS_", "CXXFLAGS_", "TARGET_", "HOST_", "WHIZZLER_"];
     const NOT: &[&str] = &[
-        "WHIZZLER_TIMINGS_LOG", "WHIZZLER_VERBOSE", "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE", "WHIZZLER_KEY_TRACE", "WHIZZLER_UPSTREAM_STORE",
+        "WHIZZLER_TIMINGS_LOG", "WHIZZLER_VERBOSE", "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE", "WHIZZLER_REPLAY_SYNC", "WHIZZLER_KEY_TRACE", "WHIZZLER_UPSTREAM_STORE",
         "CARGO_TERM_COLOR", "CARGO_TERM_PROGRESS_WHEN", "CARGO_TERM_PROGRESS_WIDTH",
         "CARGO_TERM_VERBOSE", "CARGO_TERM_QUIET", "RUST_LOG", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE",
     ];
@@ -421,15 +421,87 @@ impl Replay {
         if names.is_empty() {
             return trace("not recorded: cargo named no artifact in the profile directory");
         }
-        match self.keep(&names) {
+        match self.keep(&names, None) {
             Ok(()) => trace(&format!("recorded {} artifact(s) in {:.1} ms", names.len(), t.elapsed().as_secs_f64() * 1e3)),
             Err(e) => trace(&format!("not recorded: {e}")),
         }
     }
 
-    fn keep(&self, names: &[String]) -> Result<(), String> {
+    /// Spawn a detached background worker (`whizzler __record-replay <job>`) so `whizzler build` returns immediately
+    /// without waiting for cargo metadata re-listing, dep-info scanning, or artifact hashing.
+    #[cfg(unix)]
+    pub fn spawn_after_build(&self, cmd: &Command) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        if let Some(h) = &self.head {
+            let _ = fs::write(self.profile_dir.join(".whizzler-replay-head"), h);
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            trace("async record skipped: cannot locate current_exe");
+            return false;
+        };
+        let tmp_dir = self.store_root.join("v1").join("tmp");
+        if crate::store::create_private_dir_all(&tmp_dir).is_err() {
+            return false;
+        }
+        let job = ReplayJob::from_replay(self, cmd);
+        let job_path = tmp_dir.join(format!("replay-job-{}-{}.json", std::process::id(), nonce()));
+        let Ok(mut f) = crate::store::create_private_file(&job_path) else {
+            return false;
+        };
+        if f.write_all(job.to_json().as_bytes()).is_err() {
+            let _ = fs::remove_file(&job_path);
+            return false;
+        }
+        drop(f);
+
+        let mut worker = Command::new(&exe);
+        worker
+            .arg("__record-replay")
+            .arg(&job_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if std::env::var_os("WHIZZLER_REPLAY_TRACE").is_none() {
+            worker.stderr(Stdio::null());
+        }
+        // SAFETY: `setsid()` is async-signal-safe; detaches the recorder into its own session.
+        unsafe {
+            worker.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        match worker.spawn() {
+            Ok(_child) => {
+                trace(&format!("spawned async recorder ({})", job_path.display()));
+                true
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&job_path);
+                trace(&format!("async record spawn failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn is_still_clean(&self) -> bool {
+        let Some(expected_head) = self.head.as_deref() else {
+            return false;
+        };
+        if head_commit(&self.git_root).as_deref() != Some(expected_head) {
+            return false;
+        }
+        let target_rel = real_path(&self.target_dir)
+            .and_then(|t| t.strip_prefix(&self.git_root).ok().map(|r| r.as_os_str().as_bytes().to_vec()));
+        status_clean(&self.git_root, target_rel.as_deref()) == Some(true)
+    }
+
+    fn keep(&self, names: &[String], async_guard: Option<&AsyncGuard>) -> Result<(), String> {
         let root = self.git_root.to_string_lossy().into_owned();
-        let (inputs, env) = self.unseen_inputs(names)?;
+        if let Some(g) = async_guard {
+            g.verify_artifacts(&self.profile_dir, names)?;
+        }
+        let (inputs, env) = self.unseen_inputs(names, async_guard.map(|g| g.build_finished_nanos))?;
         let mut artifacts = Vec::new();
         let mut bound = false;
         for name in names {
@@ -444,6 +516,12 @@ impl Replay {
             .and_then(|c| git(&self.git_root, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{tree}}")]))
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())
             .filter(|t| is_oid(t));
+        if let Some(g) = async_guard {
+            if !self.is_still_clean() {
+                return Err("work tree or HEAD changed during async recording".to_string());
+            }
+            g.verify_artifacts(&self.profile_dir, names)?;
+        }
         let rec = Record { tree, artifacts, inputs, env };
         let path = self.record_path(if bound { &self.bound_key } else { &self.key });
         let write = || -> io::Result<()> {
@@ -458,57 +536,88 @@ impl Replay {
     }
 
     /// Keep one artifact as a read-only blob named by its content, in one pass over it: hash, copy, and look for the
-    /// checkout's own path (an artifact that holds it is bound to the checkout).
+    /// checkout's own path (an artifact that holds it is bound to the checkout). On macOS, tries an instant APFS
+    /// `clonefile(CLONE_NOFOLLOW)` snapshot first (unless `WHIZZLER_STORE_NO_CLONE=1`) and refreshes its mtime so
+    /// concurrent rebuilds cannot tear the bytes and `store gc` never sees a stale timestamp.
     fn ingest(&self, path: &Path, name: &str, root: &[u8]) -> io::Result<(Output, bool)> {
         use std::os::unix::fs::PermissionsExt;
+        struct TempGuard(Option<PathBuf>);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
         let md = fs::metadata(path)?;
         let exec = md.permissions().mode() & 0o111 != 0;
         let dir = self.store_root.join("v1").join("tmp");
         crate::store::create_private_dir_all(&dir)?;
         let tmp = dir.join(format!(".replay-{}-{}", std::process::id(), nonce()));
-        let mut dst = crate::store::create_private_file(&tmp)?;
-        let copied = (|| -> io::Result<(String, bool)> {
-            let mut src = fs::File::open(path)?;
+        let mut guard = TempGuard(Some(tmp.clone()));
+
+        let mut cloned = false;
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var("WHIZZLER_STORE_NO_CLONE").ok().as_deref() != Some("1")
+                && try_clonefile(path, &tmp)
+            {
+                // Refresh mtime so a cloned blob never enters v1/blobs/ older than gc's blob_grace.
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&tmp) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+                cloned = true;
+            }
+        }
+
+        let scan_file = |src_path: &Path, mut dst_opt: Option<&mut fs::File>| -> io::Result<(String, bool, u64)> {
+            let mut src = fs::File::open(src_path)?;
             let mut h = Sha256::new();
             let mut buf = vec![0u8; 1 << 20];
             let mut edge: Vec<u8> = Vec::new();
             let mut has_root = false;
+            let mut total = 0u64;
             loop {
                 let n = src.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
                 let chunk = &buf[..n];
+                total += n as u64;
                 h.update(chunk);
-                dst.write_all(chunk)?;
+                if let Some(dst) = dst_opt.as_deref_mut() {
+                    dst.write_all(chunk)?;
+                }
                 if !has_root && !root.is_empty() {
-                    // across the previous chunk's end, then within this one
                     edge.extend_from_slice(&chunk[..chunk.len().min(root.len() - 1)]);
                     has_root = memchr::memmem::find(&edge, root).is_some() || memchr::memmem::find(chunk, root).is_some();
                     edge.clear();
                     edge.extend_from_slice(&chunk[chunk.len().saturating_sub(root.len() - 1)..]);
                 }
             }
-            Ok((h.hex(), has_root))
-        })();
-        drop(dst);
-        let (sha, has_root) = copied.inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
-        let blob = self.blob_path(&sha);
-        if blob.exists() {
-            let _ = fs::remove_file(&tmp);
+            Ok((h.hex(), has_root, total))
+        };
+
+        let (sha, has_root, size) = if cloned {
+            scan_file(&tmp, None)?
         } else {
+            let mut dst = crate::store::create_private_file(&tmp)?;
+            scan_file(path, Some(&mut dst))?
+        };
+        let blob = self.blob_path(&sha);
+        if !blob.exists() {
             crate::store::create_private_dir_all(blob.parent().unwrap())?;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o555 } else { 0o444 }))?;
             fs::rename(&tmp, &blob)?;
+            guard.0 = None;
         }
-        Ok((Output { rel: name.to_string(), sha, size: md.len(), exec }, has_root))
+        Ok((Output { rel: name.to_string(), sha, size, exec }, has_root))
     }
 
     /// What the key cannot see, in every target layout cargo has used: the files the artifacts were built from that
     /// git does not hold, and the environment variables the build read.
-    fn unseen_inputs(&self, names: &[String]) -> Result<(Vec<(String, String)>, Vec<(String, Option<String>)>), String> {
+    fn unseen_inputs(&self, names: &[String], max_mtime_nanos: Option<u128>) -> Result<(Vec<(String, String)>, Vec<(String, Option<String>)>), String> {
         let tracked: std::collections::HashSet<Vec<u8>> = git(&self.git_root, &["ls-files", "-z"])
             .ok_or("git ls-files failed")?
             .split(|&b| b == 0)
@@ -594,6 +703,14 @@ impl Replay {
                 Ok(rel) => format!("ws:{}", rel.display()),
                 Err(_) => p.to_string_lossy().into_owned(),
             };
+            if let Some(cutoff) = max_mtime_nanos
+                && let Ok(meta) = fs::metadata(&p)
+                && let Ok(mt) = meta.modified()
+                && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+                && dur.as_nanos() >= cutoff
+            {
+                return Err(format!("unseen input {} changed after build finished", p.display()));
+            }
             let value = input_value(&p, &self.target_dir).ok_or_else(|| format!("cannot read {}", p.display()))?;
             inputs.push((name, value));
         }
@@ -830,9 +947,461 @@ fn unesc(s: &str) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
+fn try_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+    }
+    let (Ok(c_src), Ok(c_dst)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    let _ = fs::remove_file(dst);
+    // SAFETY: both paths are NUL-terminated C strings.
+    unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArtifactSnap {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_nanos: u128,
+    ctime_nanos: i128,
+}
+
+fn stat_artifact(path: &Path) -> Option<ArtifactSnap> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let ctime_nanos = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+    Some(ArtifactSnap {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_nanos,
+        ctime_nanos,
+    })
+}
+
+fn snapshot_profile_dir(profile_dir: &Path) -> BTreeMap<String, ArtifactSnap> {
+    let mut map = BTreeMap::new();
+    for entry in fs::read_dir(profile_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(snap) = stat_artifact(&entry.path()) {
+            map.insert(name, snap);
+        }
+    }
+    map
+}
+
+struct AsyncGuard {
+    build_finished_nanos: u128,
+    profile_snapshot: BTreeMap<String, ArtifactSnap>,
+}
+
+impl AsyncGuard {
+    fn verify_artifacts(&self, profile_dir: &Path, names: &[String]) -> Result<(), String> {
+        for name in names {
+            let expected = self
+                .profile_snapshot
+                .get(name)
+                .ok_or_else(|| format!("artifact {name} was not present when build finished"))?;
+            let current = stat_artifact(&profile_dir.join(name))
+                .ok_or_else(|| format!("artifact {name} disappeared during async recording"))?;
+            if current.dev != expected.dev
+                || current.size != expected.size
+                || current.mtime_nanos != expected.mtime_nanos
+            {
+                return Err(format!(
+                    "artifact {name} was modified after build finished (expected size={} mtime={}, got size={} mtime={})",
+                    expected.size, expected.mtime_nanos, current.size, current.mtime_nanos
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReplayJob {
+    key: String,
+    bound_key: String,
+    store_root: PathBuf,
+    git_root: PathBuf,
+    ws_root: PathBuf,
+    target_dir: PathBuf,
+    profile_dir: PathBuf,
+    profile: String,
+    head: Option<String>,
+    build_finished_nanos: u128,
+    profile_snapshot: BTreeMap<String, ArtifactSnap>,
+    cargo_program: String,
+    cargo_args: Vec<String>,
+    cargo_env: Vec<(String, Option<String>)>,
+    cargo_cwd: Option<PathBuf>,
+}
+
+impl ReplayJob {
+    #[cfg(unix)]
+    fn from_replay(r: &Replay, cmd: &Command) -> Self {
+        let mut cargo_env: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                let k = k.to_str()?.to_string();
+                if k == "__WHIZZLER_SESSION" {
+                    return None;
+                }
+                let v = match v {
+                    Some(val) => Some(val.to_str()?.to_string()),
+                    None => None,
+                };
+                Some((k, v))
+            })
+            .collect();
+        // Explicitly unset `__WHIZZLER_SESSION` so the detached worker never recreates a deleted session dir.
+        cargo_env.push(("__WHIZZLER_SESSION".to_string(), None));
+        let build_finished_nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let profile_snapshot = snapshot_profile_dir(&r.profile_dir);
+        Self {
+            key: r.key.clone(),
+            bound_key: r.bound_key.clone(),
+            store_root: r.store_root.clone(),
+            git_root: r.git_root.clone(),
+            ws_root: r.ws_root.clone(),
+            target_dir: r.target_dir.clone(),
+            profile_dir: r.profile_dir.clone(),
+            profile: r.profile.clone(),
+            head: r.head.clone(),
+            build_finished_nanos,
+            profile_snapshot,
+            cargo_program: cmd.get_program().to_string_lossy().into_owned(),
+            cargo_args: cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect(),
+            cargo_env,
+            cargo_cwd: cmd.get_current_dir().map(Path::to_path_buf),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let env_json: Vec<serde_json::Value> = self
+            .cargo_env
+            .iter()
+            .map(|(k, v)| serde_json::json!([k, v]))
+            .collect();
+        let snap_json: serde_json::Map<String, serde_json::Value> = self
+            .profile_snapshot
+            .iter()
+            .map(|(k, s)| {
+                (
+                    k.clone(),
+                    serde_json::json!({
+                        "dev": s.dev,
+                        "ino": s.ino,
+                        "size": s.size,
+                        "mtime_nanos": s.mtime_nanos.to_string(),
+                        "ctime_nanos": s.ctime_nanos.to_string(),
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "version": 2,
+            "key": self.key,
+            "bound_key": self.bound_key,
+            "store_root": self.store_root.to_string_lossy(),
+            "git_root": self.git_root.to_string_lossy(),
+            "ws_root": self.ws_root.to_string_lossy(),
+            "target_dir": self.target_dir.to_string_lossy(),
+            "profile_dir": self.profile_dir.to_string_lossy(),
+            "profile": self.profile,
+            "head": self.head,
+            "build_finished_nanos": self.build_finished_nanos.to_string(),
+            "profile_snapshot": snap_json,
+            "cargo_program": self.cargo_program,
+            "cargo_args": self.cargo_args,
+            "cargo_env": env_json,
+            "cargo_cwd": self.cargo_cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        })
+        .to_string()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if v.get("version")?.as_u64()? != 2 {
+            return None;
+        }
+        let s = |k: &str| v.get(k)?.as_str().map(str::to_string);
+        let p = |k: &str| s(k).map(PathBuf::from);
+        let build_finished_nanos = s("build_finished_nanos")?.parse::<u128>().ok()?;
+        let mut profile_snapshot = BTreeMap::new();
+        for (name, val) in v.get("profile_snapshot")?.as_object()? {
+            profile_snapshot.insert(
+                name.clone(),
+                ArtifactSnap {
+                    dev: val.get("dev")?.as_u64()?,
+                    ino: val.get("ino")?.as_u64()?,
+                    size: val.get("size")?.as_u64()?,
+                    mtime_nanos: val.get("mtime_nanos")?.as_str()?.parse::<u128>().ok()?,
+                    ctime_nanos: val.get("ctime_nanos")?.as_str()?.parse::<i128>().ok()?,
+                },
+            );
+        }
+        let cargo_args = v
+            .get("cargo_args")?
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?;
+        let cargo_env = v
+            .get("cargo_env")?
+            .as_array()?
+            .iter()
+            .map(|pair| {
+                let arr = pair.as_array()?;
+                let k = arr.first()?.as_str()?.to_string();
+                let val = match arr.get(1)? {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    _ => return None,
+                };
+                Some((k, val))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let head = match v.get("head") {
+            Some(serde_json::Value::String(h)) => Some(h.clone()),
+            _ => None,
+        };
+        let cargo_cwd = match v.get("cargo_cwd") {
+            Some(serde_json::Value::String(d)) => Some(PathBuf::from(d)),
+            _ => None,
+        };
+        Some(Self {
+            key: s("key")?,
+            bound_key: s("bound_key")?,
+            store_root: p("store_root")?,
+            git_root: p("git_root")?,
+            ws_root: p("ws_root")?,
+            target_dir: p("target_dir")?,
+            profile_dir: p("profile_dir")?,
+            profile: s("profile")?,
+            head,
+            build_finished_nanos,
+            profile_snapshot,
+            cargo_program: s("cargo_program")?,
+            cargo_args,
+            cargo_env,
+            cargo_cwd,
+        })
+    }
+
+    fn into_parts(self) -> (Replay, Command, AsyncGuard) {
+        let mut q = Command::new(&self.cargo_program);
+        q.args(&self.cargo_args).arg("--message-format=json-render-diagnostics");
+        for (k, v) in &self.cargo_env {
+            match v {
+                Some(val) => {
+                    q.env(k, val);
+                }
+                None => {
+                    q.env_remove(k);
+                }
+            }
+        }
+        if let Some(d) = &self.cargo_cwd {
+            q.current_dir(d);
+        }
+        let guard = AsyncGuard {
+            build_finished_nanos: self.build_finished_nanos,
+            profile_snapshot: self.profile_snapshot,
+        };
+        let replay = Replay {
+            key: self.key,
+            bound_key: self.bound_key,
+            store_root: self.store_root,
+            git_root: self.git_root,
+            ws_root: self.ws_root,
+            target_dir: self.target_dir,
+            profile_dir: self.profile_dir,
+            profile: self.profile,
+            quiet: true,
+            plan_ms: 0.0,
+            clean_note: String::new(),
+            head: self.head,
+            found: None,
+        };
+        (replay, q, guard)
+    }
+}
+
+/// Entry point for the detached `whizzler __record-replay <job-file>` background worker.
+pub fn run_worker(job_path: &Path) -> i32 {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(job_path.to_path_buf());
+
+    let Ok(bytes) = fs::read(job_path) else {
+        trace("async worker: cannot read job file");
+        return 1;
+    };
+    let Some(job) = ReplayJob::from_bytes(&bytes) else {
+        trace("async worker: malformed job file");
+        return 1;
+    };
+
+    // Per-target_dir non-blocking lock in `v1/locks/` (outside `v1/tmp/` so `store gc` never unlinks it).
+    #[cfg(unix)]
+    let _lock = {
+        use std::os::unix::io::AsRawFd;
+        let lock_dir = job.store_root.join("v1").join("locks");
+        let _ = crate::store::create_private_dir_all(&lock_dir);
+        let mut th = Sha256::new();
+        th.field(job.target_dir.to_string_lossy().as_bytes());
+        let lock_path = lock_dir.join(format!("replay-{}.lock", &th.hex()[..24]));
+        match fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+            Ok(file) => {
+                // SAFETY: `file` is a valid open file descriptor.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    trace("async worker: another recorder holds this target's lock, exiting");
+                    return 0;
+                }
+                Some(file)
+            }
+            Err(_) => None,
+        }
+    };
+
+    let (replay, mut q, guard) = job.into_parts();
+    let t = Instant::now();
+    if !replay.is_still_clean() {
+        trace("async worker: aborted before list (HEAD or work tree changed)");
+        return 0;
+    }
+    let Some(json) = q
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    else {
+        trace("async worker: cargo did not list artifacts");
+        return 0;
+    };
+    let names = artifact_names(&json, &replay.profile_dir);
+    if names.is_empty() {
+        trace("async worker: cargo named no artifact in the profile directory");
+        return 0;
+    }
+    match replay.keep(&names, Some(&guard)) {
+        Ok(()) => trace(&format!(
+            "async worker: recorded {} artifact(s) in {:.1} ms",
+            names.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        )),
+        Err(e) => trace(&format!("async worker: not recorded: {e}")),
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_job_round_trip() {
+        let mut snap = BTreeMap::new();
+        snap.insert(
+            "demo".into(),
+            ArtifactSnap { dev: 1, ino: 2, size: 3, mtime_nanos: 4, ctime_nanos: 5 },
+        );
+        let job = ReplayJob {
+            key: "aa".repeat(32),
+            bound_key: "bb".repeat(32),
+            store_root: PathBuf::from("/tmp/store"),
+            git_root: PathBuf::from("/tmp/repo"),
+            ws_root: PathBuf::from("/tmp/repo"),
+            target_dir: PathBuf::from("/tmp/repo/target"),
+            profile_dir: PathBuf::from("/tmp/repo/target/debug"),
+            profile: "dev".into(),
+            head: Some("cc".repeat(20)),
+            build_finished_nanos: 123456789,
+            profile_snapshot: snap,
+            cargo_program: "cargo".into(),
+            cargo_args: vec!["build".into(), "-p".into(), "demo".into()],
+            cargo_env: vec![("RUSTC_WRAPPER".into(), Some("/bin/whizzler".into())), ("__WHIZZLER_SESSION".into(), None)],
+            cargo_cwd: Some(PathBuf::from("/tmp/repo")),
+        };
+        let parsed = ReplayJob::from_bytes(job.to_json().as_bytes()).expect("round-trip");
+        assert_eq!(parsed, job);
+    }
+
+    #[test]
+    fn async_guard_rejects_mutated_artifact() {
+        let dir = crate::store::test_dir("replay-mutated-artifact");
+        let bin = dir.join("app");
+        fs::write(&bin, b"v1").unwrap();
+        let guard = AsyncGuard {
+            build_finished_nanos: 0,
+            profile_snapshot: snapshot_profile_dir(&dir),
+        };
+        assert!(guard.verify_artifacts(&dir, &["app".into()]).is_ok());
+        // Overwrite with different content (simulates Build 2 or post-build strip/codesign).
+        fs::write(&bin, b"v2-mutated").unwrap();
+        assert!(guard.verify_artifacts(&dir, &["app".into()]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_replay_aborts_fail_closed_when_tree_becomes_dirty() {
+        let dir = crate::store::test_dir("replay-dirty-abort");
+        let repo = dir.join("repo");
+        let store = dir.join("store");
+        let profile = repo.join("target/debug");
+        fs::create_dir_all(&profile).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "t@t"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "t"]).current_dir(&repo).status().unwrap().success());
+        fs::write(repo.join("a.txt"), "v1").unwrap();
+        assert!(Command::new("git").args(["add", "a.txt"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&repo).status().unwrap().success());
+        let head = head_commit(&repo).expect("head commit");
+
+        let replay = Replay {
+            key: "11".repeat(32),
+            bound_key: "22".repeat(32),
+            store_root: store.clone(),
+            git_root: repo.clone(),
+            ws_root: repo.clone(),
+            target_dir: repo.join("target"),
+            profile_dir: profile.clone(),
+            profile: "dev".into(),
+            quiet: true,
+            plan_ms: 0.0,
+            clean_note: String::new(),
+            head: Some(head),
+            found: None,
+        };
+        assert!(replay.is_still_clean());
+
+        // Mutate a tracked file: fail-closed check must now reject recording.
+        fs::write(repo.join("a.txt"), "v2-dirty").unwrap();
+        assert!(!replay.is_still_clean());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_record_reads_back_as_written() {

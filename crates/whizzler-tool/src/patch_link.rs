@@ -28,25 +28,54 @@ use whizzler_object::patch::{PatchOutcome, patch_macho_arm64};
 
 use crate::sha256::Sha256;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RlibManifest {
+    size: u64,
+    mtime_nanos: u128,
+    ctime_nanos: i128,
+    ino: u64,
+    dev: u64,
+    members: BTreeMap<String, String>, // *.o member name -> sha256 hex
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct LinkManifest {
     static_fingerprint: String,
-    objects: BTreeMap<String, String>, // file_name -> sha256 hex
+    objects: BTreeMap<String, String>,     // direct .o full path -> sha256 hex
+    rlibs: BTreeMap<String, RlibManifest>, // target/ .rlib path -> RlibManifest
 }
 
 impl LinkManifest {
     fn to_json(&self) -> String {
+        let rlibs: serde_json::Map<String, serde_json::Value> = self
+            .rlibs
+            .iter()
+            .map(|(path, r)| {
+                (
+                    path.clone(),
+                    serde_json::json!({
+                        "size": r.size,
+                        "mtime_nanos": r.mtime_nanos.to_string(),
+                        "ctime_nanos": r.ctime_nanos.to_string(),
+                        "ino": r.ino,
+                        "dev": r.dev,
+                        "members": r.members,
+                    }),
+                )
+            })
+            .collect();
         serde_json::json!({
-            "version": 1,
+            "version": 3,
             "static_fingerprint": self.static_fingerprint,
             "objects": self.objects,
+            "rlibs": rlibs,
         })
         .to_string()
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        if v.get("version")?.as_u64()? != 1 {
+        if v.get("version")?.as_u64()? != 3 {
             return None;
         }
         let static_fingerprint = v.get("static_fingerprint")?.as_str()?.to_string();
@@ -55,7 +84,238 @@ impl LinkManifest {
         for (k, val) in obj_map {
             objects.insert(k.clone(), val.as_str()?.to_string());
         }
-        Some(Self { static_fingerprint, objects })
+        let rlib_map = v.get("rlibs")?.as_object()?;
+        let mut rlibs = BTreeMap::new();
+        for (path, val) in rlib_map {
+            let size = val.get("size")?.as_u64()?;
+            let mtime_nanos = val.get("mtime_nanos")?.as_str()?.parse::<u128>().ok()?;
+            let ctime_nanos = val.get("ctime_nanos")?.as_str()?.parse::<i128>().ok()?;
+            let ino = val.get("ino")?.as_u64()?;
+            let dev = val.get("dev")?.as_u64()?;
+            let mem_map = val.get("members")?.as_object()?;
+            let mut members = BTreeMap::new();
+            for (mk, mv) in mem_map {
+                members.insert(mk.clone(), mv.as_str()?.to_string());
+            }
+            rlibs.insert(
+                path.clone(),
+                RlibManifest { size, mtime_nanos, ctime_nanos, ino, dev, members },
+            );
+        }
+        Some(Self { static_fingerprint, objects, rlibs })
+    }
+}
+
+/// Find the profile/target root (`debug`, `release`, or `target`) containing `output`.
+fn find_target_root(output: &Path) -> Option<PathBuf> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let abs = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    for anc in abs.ancestors() {
+        if anc.file_name().is_some_and(|n| n == "debug" || n == "release" || n == "target") {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn is_target_rlib(path: &Path, target_root: Option<&Path>) -> bool {
+    let Some(root) = target_root else { return false };
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon.starts_with(root)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    size: u64,
+    mtime_nanos: u128,
+    ctime_nanos: i128,
+    ino: u64,
+    dev: u64,
+}
+
+fn file_stat(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    let mtime_nanos = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let ctime_nanos = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+    Some(FileIdentity {
+        size: meta.len(),
+        mtime_nanos,
+        ctime_nanos,
+        ino: meta.ino(),
+        dev: meta.dev(),
+    })
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.hex()
+}
+
+/// Fail-closed Unix `ar` archive parser for `.rlib` files.
+/// Handles standard 16-byte names, BSD `#1/<len>` extended names (used by macOS `ar`/rustc),
+/// and GNU `/` / `//` long names. Skips symbol tables and `lib.rmeta`; returns `None` on
+/// malformed archives or unexpected non-`.o` binary members.
+fn parse_ar_objects(data: &[u8]) -> Option<Vec<(String, &[u8])>> {
+    const MAGIC: &[u8; 8] = b"!<arch>\n";
+    if data.len() < MAGIC.len() || &data[..8] != MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut gnu_names: Option<&[u8]> = None;
+    let mut objects = Vec::new();
+
+    while pos < data.len() {
+        if pos + 60 > data.len() {
+            return None;
+        }
+        let hdr = &data[pos..pos + 60];
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&hdr[0..16]).ok()?.trim_end_matches(' ');
+        let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
+        let size: usize = size_str.parse().ok()?;
+        let body_start = pos + 60;
+        let body_end = body_start.checked_add(size)?;
+        if body_end > data.len() {
+            return None;
+        }
+        let body = &data[body_start..body_end];
+        // Unix `ar` pads odd-sized members with a single `\n` byte.
+        pos = body_end.checked_add(size & 1)?;
+
+        let (name, payload): (String, &[u8]) = if let Some(rest) = raw_name.strip_prefix("#1/") {
+            let ext_len: usize = rest.parse().ok()?;
+            if ext_len > body.len() {
+                return None;
+            }
+            let name_bytes = &body[..ext_len];
+            let trimmed = match name_bytes.iter().position(|&b| b == 0) {
+                Some(z) => &name_bytes[..z],
+                None => name_bytes,
+            };
+            let s = std::str::from_utf8(trimmed).ok()?.to_string();
+            (s, &body[ext_len..])
+        } else if raw_name == "//" {
+            gnu_names = Some(body);
+            continue;
+        } else if raw_name == "/" {
+            continue;
+        } else if let Some(off_str) = raw_name.strip_prefix('/') {
+            let off: usize = off_str.parse().ok()?;
+            let table = gnu_names?;
+            if off >= table.len() {
+                return None;
+            }
+            let tail = &table[off..];
+            let end = tail.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(tail.len());
+            let s = std::str::from_utf8(&tail[..end]).ok()?.to_string();
+            (s, body)
+        } else {
+            let s = raw_name.trim_end_matches('/').to_string();
+            (s, body)
+        };
+
+        if name.is_empty() {
+            return None;
+        }
+        if name == "lib.rmeta"
+            || name == "lib.rmeta-link"
+            || name.starts_with("__.SYMDEF")
+            || name.ends_with(".rmeta")
+        {
+            continue;
+        }
+        if name.ends_with(".o") {
+            // Reject duplicate member names (fail closed so BTreeMap never collapses distinct objects).
+            if objects.iter().any(|(existing, _): &(String, &[u8])| existing == &name) {
+                return None;
+            }
+            objects.push((name, payload));
+        } else {
+            // Unexpected native/archive member inside .rlib: fail closed to ld64.
+            return None;
+        }
+    }
+    Some(objects)
+}
+
+/// Normalize a direct `.o` path into a stable key across incremental sessions:
+/// - `.../rustcXXXXXX/symbols.o` -> `"symbols.o"`
+/// - `<dir>/<crate>.<cgu>.<session>.rcgu.o` -> `<dir>/<crate>.<cgu>.rcgu.o`
+/// Keeps the parent directory and CGU hash so distinct crates/CGUs never collide,
+/// while ignoring rustc's ephemeral per-invocation session suffix.
+fn direct_obj_key(path: &Path) -> String {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if fname == "symbols.o" {
+        return "symbols.o".to_string();
+    }
+    if let Some(stem) = fname.strip_suffix(".rcgu.o") {
+        let parts: Vec<&str> = stem.split('.').collect();
+        // Incremental CGU format: `<crate>.<cgu_hash>.<session_hash>.rcgu.o` (3+ dot parts).
+        if parts.len() >= 3 {
+            let stable = format!("{}.rcgu.o", parts[..parts.len() - 1].join("."));
+            return match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(stable).to_string_lossy().into_owned(),
+                _ => stable,
+            };
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Normalize an `.rlib` member `.o` name the same way (stripping ephemeral session token).
+fn rlib_member_key(name: &str) -> String {
+    if let Some(stem) = name.strip_suffix(".rcgu.o") {
+        let parts: Vec<&str> = stem.split('.').collect();
+        if parts.len() >= 3 {
+            return format!("{}.rcgu.o", parts[..parts.len() - 1].join("."));
+        }
+    }
+    name.to_string()
+}
+
+fn index_rlib(path: &Path) -> Option<RlibManifest> {
+    let id = file_stat(path)?;
+    let bytes = fs::read(path).ok()?;
+    let objs = parse_ar_objects(&bytes)?;
+    let mut members = BTreeMap::new();
+    for (name, payload) in objs {
+        if members.insert(rlib_member_key(&name), sha256_bytes(payload)).is_some() {
+            return None;
+        }
+    }
+    Some(RlibManifest {
+        size: id.size,
+        mtime_nanos: id.mtime_nanos,
+        ctime_nanos: id.ctime_nanos,
+        ino: id.ino,
+        dev: id.dev,
+        members,
+    })
+}
+
+struct TempExtractDir(PathBuf);
+
+impl TempExtractDir {
+    fn new(output: &Path) -> Option<Self> {
+        let base = patch_cache_dir(output);
+        let _ = fs::create_dir_all(&base);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("extract-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+}
+
+impl Drop for TempExtractDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -80,12 +340,12 @@ fn cow_clone(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Expand `@response_file` arguments (used by `rustc` on macOS for linker args).
-fn expand_response_args(args: &[String]) -> Vec<String> {
+/// Fails closed (`None`) if a response file cannot be read.
+fn expand_response_args(args: &[String]) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
-        if let Some(path) = arg.strip_prefix('@')
-            && let Ok(text) = fs::read_to_string(path)
-        {
+        if let Some(path) = arg.strip_prefix('@') {
+            let text = fs::read_to_string(path).ok()?;
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -103,7 +363,7 @@ fn expand_response_args(args: &[String]) -> Vec<String> {
         }
         out.push(arg.clone());
     }
-    out
+    Some(out)
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
@@ -117,23 +377,44 @@ struct ParsedLinkArgs {
     output: PathBuf,
     is_executable: bool,
     objects: Vec<PathBuf>,
+    rlibs: Vec<PathBuf>,
     static_fingerprint: String,
 }
 
 fn parse_link_args(raw_args: &[String]) -> Option<ParsedLinkArgs> {
-    let expanded = expand_response_args(raw_args);
+    let expanded = expand_response_args(raw_args)?;
     let mut output: Option<PathBuf> = None;
+    // First pass: find `-o <output>` so we know the target root before classifying `.rlib`s.
+    let mut j = 0usize;
+    while j < expanded.len() {
+        let arg = &expanded[j];
+        if arg == "-o" {
+            if let Some(next) = expanded.get(j + 1) {
+                output = Some(PathBuf::from(next));
+                j += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-o")
+            && !rest.is_empty()
+        {
+            output = Some(PathBuf::from(rest));
+        }
+        j += 1;
+    }
+    let output = output?;
+    let target_root = find_target_root(&output);
+
     let mut is_executable = true;
     let mut objects = Vec::new();
+    let mut rlibs = Vec::new();
     let mut h = Sha256::new();
-    h.field("whizzler-patch-link-v1");
+    h.field("whizzler-patch-link-v3");
 
     let mut i = 0usize;
     while i < expanded.len() {
         let arg = &expanded[i];
         if arg == "-o" {
             if let Some(next) = expanded.get(i + 1) {
-                output = Some(PathBuf::from(next));
                 h.field("-o");
                 h.field(next);
                 i += 2;
@@ -142,7 +423,6 @@ fn parse_link_args(raw_args: &[String]) -> Option<ParsedLinkArgs> {
         } else if let Some(rest) = arg.strip_prefix("-o")
             && !rest.is_empty()
         {
-            output = Some(PathBuf::from(rest));
             h.field("-o");
             h.field(rest);
             i += 1;
@@ -160,48 +440,58 @@ fn parse_link_args(raw_args: &[String]) -> Option<ParsedLinkArgs> {
             i += 1;
             continue;
         }
-        // Direct `.o` object files (crate CGUs) are tracked individually for diffing
+        // Direct `.o` object files (crate CGUs) are tracked individually for diffing.
+        // Normalize `symbols.o` and ephemeral incremental session suffixes in `static_fingerprint`.
         if arg.ends_with(".o") && !arg.starts_with('-') {
+            h.field("direct-o");
+            h.field(&direct_obj_key(Path::new(arg)));
             objects.push(PathBuf::from(arg));
+        } else if arg.ends_with(".rlib")
+            && !arg.starts_with('-')
+            && is_target_rlib(Path::new(arg), target_root.as_deref())
+        {
+            h.field("target-rlib");
+            h.field(arg);
+            rlibs.push(PathBuf::from(arg));
         } else {
             h.field(arg);
-            // If this argument is an existing input library/archive, fingerprint its (size, mtime)
-            if !arg.starts_with('-')
+            // Fingerprint explicit external library/archive inputs by full stat identity (fail closed if unreadable).
+            let explicit_lib = if let Some(fl) = arg.strip_prefix("-Wl,-force_load,") {
+                Some(Path::new(fl))
+            } else if !arg.starts_with('-')
                 && (arg.ends_with(".rlib")
                     || arg.ends_with(".a")
                     || arg.ends_with(".dylib")
                     || arg.ends_with(".tbd"))
-                && let Ok(meta) = fs::metadata(arg)
             {
-                h.field(&meta.len().to_string());
-                if let Ok(mtime) = meta.modified()
-                    && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-                {
-                    h.field(&dur.as_nanos().to_string());
-                }
+                Some(Path::new(arg))
+            } else {
+                None
+            };
+            if let Some(lib_path) = explicit_lib {
+                let id = file_stat(lib_path)?;
+                h.field(&id.size.to_string());
+                h.field(&id.mtime_nanos.to_string());
+                h.field(&id.ctime_nanos.to_string());
+                h.field(&id.ino.to_string());
+                h.field(&id.dev.to_string());
             }
         }
         i += 1;
     }
 
     Some(ParsedLinkArgs {
-        output: output?,
+        output,
         is_executable,
         objects,
+        rlibs,
         static_fingerprint: h.hex(),
     })
 }
 
 fn patch_cache_dir(output: &Path) -> PathBuf {
-    let abs = fs::canonicalize(output.parent().unwrap_or_else(|| Path::new(".")))
-        .unwrap_or_else(|_| output.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
-    // Walk up past `build/<crate>/<hash>/out` or `deps` to the profile/target root
-    // so Cargo's per-unit `out/` cleanup never deletes our snapshot, while staying
-    // on the same APFS volume for instant zero-copy `clonefile`.
-    for anc in abs.ancestors() {
-        if anc.file_name().is_some_and(|n| n == "debug" || n == "release" || n == "target") {
-            return anc.join(".whizzler-patch");
-        }
+    if let Some(root) = find_target_root(output) {
+        return root.join(".whizzler-patch");
     }
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".whizzler/patch-cache"))
@@ -274,22 +564,108 @@ pub fn run(args: &[String]) -> i32 {
                     eprintln!("[whizzler-patch-link] full link (static inputs/flags changed)");
                 }
             } else {
-                // Hash current `.o` files and find which ones changed
-                let mut current_objects = BTreeMap::new();
+                // Diff current `.o` files against the clean unpatched base manifest.
+                // Exact key-set match only (no `.values().any()`); any removed/renamed object or
+                // changed `symbols.o` fails closed to `ld64`.
                 let mut changed_paths: Vec<PathBuf> = Vec::new();
-                let mut all_hashed = true;
-                for obj in &p.objects {
-                    let Some(hash) = sha256_file(obj) else {
-                        all_hashed = false;
-                        break;
-                    };
-                    let key = obj.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                    let is_unchanged = prev_manifest.objects.get(&key).is_some_and(|h| h == &hash)
-                        || prev_manifest.objects.values().any(|h| h == &hash);
-                    if !is_unchanged && key != "symbols.o" {
-                        changed_paths.push(obj.clone());
+                let mut all_hashed = p.objects.len() == prev_manifest.objects.len();
+                if all_hashed {
+                    for obj in &p.objects {
+                        let is_symbols = obj.file_name().and_then(|n| n.to_str()) == Some("symbols.o");
+                        let key = direct_obj_key(obj);
+                        let Some(prev_hash) = prev_manifest.objects.get(&key) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        let Some(hash) = sha256_file(obj) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        if hash != *prev_hash {
+                            if is_symbols {
+                                all_hashed = false;
+                                break;
+                            }
+                            changed_paths.push(obj.clone());
+                        }
                     }
-                    current_objects.insert(key, hash);
+                }
+
+                // Diff target/ `.rlib` archives against the clean base manifest:
+                // unchanged full stat identity skips parsing (0ms); changed `.rlib`s are unpacked
+                // to extract only modified `*.o` members. Exact member-name set match is required.
+                let mut extract_dir: Option<TempExtractDir> = None;
+                let mut extract_idx = 0usize;
+                if all_hashed && p.rlibs.len() != prev_manifest.rlibs.len() {
+                    all_hashed = false;
+                }
+                if all_hashed {
+                    for rlib in &p.rlibs {
+                        let key = rlib.to_string_lossy().into_owned();
+                        let Some(id) = file_stat(rlib) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        let Some(prev_rlib) = prev_manifest.rlibs.get(&key) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        if prev_rlib.size == id.size
+                            && prev_rlib.mtime_nanos == id.mtime_nanos
+                            && prev_rlib.ctime_nanos == id.ctime_nanos
+                            && prev_rlib.ino == id.ino
+                            && prev_rlib.dev == id.dev
+                        {
+                            continue;
+                        }
+                        let Ok(bytes) = fs::read(rlib) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        let Some(objs) = parse_ar_objects(&bytes) else {
+                            all_hashed = false;
+                            break;
+                        };
+                        if objs.len() != prev_rlib.members.len() {
+                            all_hashed = false;
+                            break;
+                        }
+                        for (name, payload) in objs {
+                            let mkey = rlib_member_key(&name);
+                            let Some(prev_hash) = prev_rlib.members.get(&mkey) else {
+                                // Member added/renamed/removed: fail closed to ld64.
+                                all_hashed = false;
+                                break;
+                            };
+                            let hash = sha256_bytes(payload);
+                            if hash != *prev_hash {
+                                if changed_paths.len() >= 32 {
+                                    all_hashed = false;
+                                    break;
+                                }
+                                let dir = match extract_dir.as_ref() {
+                                    Some(d) => d,
+                                    None => match TempExtractDir::new(&p.output) {
+                                        Some(d) => extract_dir.insert(d),
+                                        None => {
+                                            all_hashed = false;
+                                            break;
+                                        }
+                                    },
+                                };
+                                let out_obj = dir.0.join(format!("m{extract_idx}.o"));
+                                extract_idx += 1;
+                                if fs::write(&out_obj, payload).is_err() {
+                                    all_hashed = false;
+                                    break;
+                                }
+                                changed_paths.push(out_obj);
+                            }
+                        }
+                        if !all_hashed {
+                            break;
+                        }
+                    }
                 }
 
                 if log_enabled() && (changed_paths.is_empty() || !all_hashed || changed_paths.len() > 32) {
@@ -299,17 +675,14 @@ pub fn run(args: &[String]) -> i32 {
                     );
                 }
 
+                // Always patch onto a fresh clone of the unpatched base `prev_bin` and leave
+                // `prev_bin` + `mpath` untouched so multi-edit sessions across different CGUs
+                // never wipe earlier edits' `__WHIZZLER_P` trampolines.
                 if all_hashed && !changed_paths.is_empty() && changed_paths.len() <= 32 {
                     if cow_clone(&prev_bin, &p.output).is_ok() {
                         let refs: Vec<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
                         match patch_macho_arm64(&p.output, &refs) {
                             Ok(PatchOutcome::Patched(report)) => {
-                                let _ = cow_clone(&p.output, &prev_bin);
-                                let new_manifest = LinkManifest {
-                                    static_fingerprint: p.static_fingerprint.clone(),
-                                    objects: current_objects,
-                                };
-                                let _ = fs::write(&mpath, new_manifest.to_json());
                                 if log_enabled() {
                                     eprintln!(
                                         "[whizzler-patch-link] patched {} in {:.1}ms (unchanged={}, in_place={}, trampolined={}, seg={}B)",
@@ -352,34 +725,212 @@ pub fn run(args: &[String]) -> i32 {
     {
         let prev_bin = prev_binary_path(&p.output);
         let mpath = manifest_path(&p.output);
-        if cow_clone(&p.output, &prev_bin).is_ok() {
-            let mut objects = BTreeMap::new();
-            let mut ok = true;
-            for obj in &p.objects {
-                if let Some(hash) = sha256_file(obj) {
-                    let key = obj.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                    objects.insert(key, hash);
-                } else {
+        // Index all `.o` and `target/` `.rlib` inputs BEFORE touching `prev_bin` or `mpath`
+        // so a failed index can never leave `prev_bin` and `mpath` desynced.
+        let mut objects = BTreeMap::new();
+        let mut ok = true;
+        for obj in &p.objects {
+            let key = direct_obj_key(obj);
+            if let Some(hash) = sha256_file(obj) {
+                if objects.insert(key, hash).is_some() {
                     ok = false;
                     break;
                 }
+            } else {
+                ok = false;
+                break;
             }
-            if ok {
-                let manifest = LinkManifest {
-                    static_fingerprint: p.static_fingerprint,
-                    objects,
-                };
-                let _ = fs::write(&mpath, manifest.to_json());
+        }
+        let rlibs = if ok && !p.rlibs.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4)
+                .min(p.rlibs.len());
+            let chunk_size = p.rlibs.len().div_ceil(workers);
+            let results: Vec<Vec<(String, Option<RlibManifest>)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = p
+                    .rlibs
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|rlib| (rlib.to_string_lossy().into_owned(), index_rlib(rlib)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            let mut map = BTreeMap::new();
+            for batch in results {
+                for (key, entry) in batch {
+                    if let Some(m) = entry {
+                        if map.insert(key, m).is_some() {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            map
+        } else {
+            BTreeMap::new()
+        };
+
+        // Atomically replace `prev_bin` and `mpath` via temp files + rename; on any failure,
+        // unlink both so no stale snapshot/manifest pair can survive.
+        let mut saved = false;
+        if ok {
+            let pid = std::process::id();
+            let tmp_bin = prev_bin.with_extension(format!("prev.tmp-{pid}"));
+            let tmp_manifest = mpath.with_extension(format!("json.tmp-{pid}"));
+            let manifest = LinkManifest {
+                static_fingerprint: p.static_fingerprint,
+                objects,
+                rlibs,
+            };
+            if cow_clone(&p.output, &tmp_bin).is_ok()
+                && fs::write(&tmp_manifest, manifest.to_json()).is_ok()
+                && fs::rename(&tmp_bin, &prev_bin).is_ok()
+                && fs::rename(&tmp_manifest, &mpath).is_ok()
+            {
+                saved = true;
                 if log_enabled() {
                     eprintln!(
-                        "[whizzler-patch-link] full link {} in {:.1}ms (saved snapshot, {} .o files)",
+                        "[whizzler-patch-link] full link {} in {:.1}ms (saved snapshot, {} .o, {} .rlib)",
                         p.output.display(),
                         t0.elapsed().as_secs_f64() * 1000.0,
                         manifest.objects.len(),
+                        manifest.rlibs.len(),
                     );
                 }
+            } else {
+                let _ = fs::remove_file(&tmp_bin);
+                let _ = fs::remove_file(&tmp_manifest);
             }
+        }
+        if !saved {
+            let _ = fs::remove_file(&mpath);
+            let _ = fs::remove_file(&prev_bin);
         }
     }
     rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ar_member(name: &str, body: &[u8], bsd_extended: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (hdr_name, payload): (String, Vec<u8>) = if bsd_extended {
+            let mut p = name.as_bytes().to_vec();
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            let ext_len = p.len();
+            p.extend_from_slice(body);
+            (format!("#1/{ext_len}"), p)
+        } else {
+            (name.to_string(), body.to_vec())
+        };
+        let header = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            hdr_name, "0", "0", "0", "100644", payload.len()
+        );
+        assert_eq!(header.len(), 60);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&payload);
+        if payload.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+        out
+    }
+
+    #[test]
+    fn parse_ar_objects_handles_standard_bsd_and_skips_metadata() {
+        let mut buf = b"!<arch>\n".to_vec();
+        buf.extend_from_slice(&ar_member("__.SYMDEF SORTED", b"symtab", true));
+        buf.extend_from_slice(&ar_member("lib.rmeta", b"meta-bytes", false));
+        buf.extend_from_slice(&ar_member("foo.rcgu.o", b"odd", false)); // odd length tests padding
+        buf.extend_from_slice(&ar_member("very_long_crate_name.1234567890abcdef.rcgu.o", b"macho", true));
+
+        let parsed = parse_ar_objects(&buf).expect("valid ar");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("foo.rcgu.o".to_string(), b"odd".as_slice()));
+        assert_eq!(
+            parsed[1],
+            ("very_long_crate_name.1234567890abcdef.rcgu.o".to_string(), b"macho".as_slice())
+        );
+    }
+
+    #[test]
+    fn parse_ar_objects_fails_closed_on_unexpected_member() {
+        let mut buf = b"!<arch>\n".to_vec();
+        buf.extend_from_slice(&ar_member("foo.rcgu.o", b"obj", false));
+        buf.extend_from_slice(&ar_member("libnative.a", b"native", false));
+        assert!(parse_ar_objects(&buf).is_none());
+    }
+
+    #[test]
+    fn parse_ar_objects_fails_closed_on_duplicate_or_empty_member() {
+        let mut dup = b"!<arch>\n".to_vec();
+        dup.extend_from_slice(&ar_member("foo.rcgu.o", b"obj1", false));
+        dup.extend_from_slice(&ar_member("foo.rcgu.o", b"obj2", false));
+        assert!(parse_ar_objects(&dup).is_none());
+
+        let mut empty = b"!<arch>\n".to_vec();
+        empty.extend_from_slice(&ar_member("", b"obj", false));
+        assert!(parse_ar_objects(&empty).is_none());
+    }
+
+    #[test]
+    fn link_manifest_v3_round_trip() {
+        let mut objects = BTreeMap::new();
+        objects.insert("/tmp/target/debug/deps/bin.rcgu.o".to_string(), "aaa".to_string());
+        let mut members = BTreeMap::new();
+        members.insert("lib.0.rcgu.o".to_string(), "bbb".to_string());
+        let mut rlibs = BTreeMap::new();
+        rlibs.insert(
+            "/tmp/target/debug/deps/libfoo.rlib".to_string(),
+            RlibManifest {
+                size: 1234,
+                mtime_nanos: 9876543210,
+                ctime_nanos: 9876543211,
+                ino: 42,
+                dev: 7,
+                members,
+            },
+        );
+        let m = LinkManifest { static_fingerprint: "fp".to_string(), objects, rlibs };
+        let parsed = LinkManifest::from_bytes(m.to_json().as_bytes()).expect("round-trip");
+        assert_eq!(parsed, m);
+    }
+
+    #[test]
+    fn target_rlib_classification_excludes_sysroot() {
+        let dir = crate::store::test_dir("patch-link-rlib-class");
+        let debug_dir = dir.join("target/debug");
+        let deps_dir = debug_dir.join("deps");
+        let sysroot_dir = dir.join("rustup/lib");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&sysroot_dir).unwrap();
+        let out = debug_dir.join("app");
+        let target_rlib = deps_dir.join("libapp_lib.rlib");
+        let sysroot_rlib = sysroot_dir.join("libstd.rlib");
+        fs::write(&target_rlib, b"").unwrap();
+        fs::write(&sysroot_rlib, b"").unwrap();
+
+        let root = find_target_root(&out);
+        assert!(is_target_rlib(&target_rlib, root.as_deref()));
+        assert!(!is_target_rlib(&sysroot_rlib, root.as_deref()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

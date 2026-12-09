@@ -503,9 +503,14 @@ fn strip_local_labels(
     }
     let path = outputs.with_extension("whizzler-strip-list");
     let mut list = b"GCC_except_table*\n".to_vec();
-    for name in folded_aliases(crate_info, compiled_modules) {
-        list.extend_from_slice(&name);
-        list.push(b'\n');
+    // Skip scanning every .rlib symbol table on unoptimized dev builds: whizzler
+    // does not run identical code folding at OptLevel::No, and scanning hundreds
+    // of .rlib archives costs >1s on every dev edit just to strip std aliases.
+    if sess.opts.optimize != rustc_session::config::OptLevel::No {
+        for name in folded_aliases(crate_info, compiled_modules) {
+            list.extend_from_slice(&name);
+            list.push(b'\n');
+        }
     }
     // `-Wl,` splits at commas.
     if path.to_str().is_none_or(|p| p.contains(',')) || std::fs::write(&path, list).is_err() {

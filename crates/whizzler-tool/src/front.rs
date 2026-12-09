@@ -2548,11 +2548,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         eprintln!("{note}");
     }
-    // A successful build of a clean tree is kept for replay (see `replay.rs`), with the artifacts cargo names: the
-    // same command with `--message-format=json`, which finds everything fresh.
-    if status.as_ref().is_ok_and(|s| s.success())
-        && let Some(r) = &replay
-    {
+    // Clean up session files and drop the scheduler BEFORE spawning a detached async replay worker
+    // so the worker never inherits the scheduler `owner` FD or a stale `__WHIZZLER_SESSION`.
+    let sync_replay = std::env::var("WHIZZLER_REPLAY_SYNC").is_ok_and(|v| v == "1");
+    let build_ok = status.as_ref().is_ok_and(|s| s.success());
+    if build_ok && sync_replay && let Some(r) = &replay {
         r.after_build(|| {
             let mut q = Command::new(cmd.get_program());
             q.args(cmd.get_args()).arg("--message-format=json-render-diagnostics");
@@ -2575,6 +2575,33 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     link_tools.remove();
     drop(scheduled);
+    if build_ok && !sync_replay && let Some(r) = &replay {
+        #[cfg(unix)]
+        let spawned = r.spawn_after_build(&cmd);
+        #[cfg(not(unix))]
+        let spawned = false;
+        if !spawned {
+            r.after_build(|| {
+                let mut q = Command::new(cmd.get_program());
+                q.args(cmd.get_args()).arg("--message-format=json-render-diagnostics");
+                for (k, v) in cmd.get_envs() {
+                    if k == "__WHIZZLER_SESSION" {
+                        q.env_remove(k);
+                        continue;
+                    }
+                    match v {
+                        Some(v) => q.env(k, v),
+                        None => q.env_remove(k),
+                    };
+                }
+                if let Some(d) = cmd.get_current_dir() {
+                    q.current_dir(d);
+                }
+                let out = q.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+                out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+            });
+        }
+    }
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
     CargoRun { code: finish(status), stdout, rustc_version: tc.version }

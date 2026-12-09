@@ -1019,7 +1019,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
           "WHIZZLER_POWER", "WHIZZLER_JOBS", "WHIZZLER_SCHEDULER", "WHIZZLER_CODEGEN_THREADS", "WHIZZLER_RELOCATE_WORKSPACE",
           "WHIZZLER_STORE_VERIFY", "WHIZZLER_ALLOW_UNTRUSTED_BACKEND",
           // Whether and how a whole build is replayed: what is compiled does not depend on it.
-          "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE",
+          "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE", "WHIZZLER_REPLAY_SYNC",
           // Where `whizzler timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
@@ -2160,10 +2160,16 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
-    let answers = fs::read_to_string(link_tools_file(ctx.session.as_deref()?)).ok()?;
-    let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
-    let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
-    if let (Some(cc), false) = (cc, has_explicit_linker(inv.hashed.iter().copied())) {
+    let (cc, sdk) = ctx
+        .session
+        .as_deref()
+        .and_then(|s| fs::read_to_string(link_tools_file(s)).ok())
+        .map(|answers| {
+            let mut lines = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
+            (lines.next().flatten(), lines.next().flatten())
+        })
+        .unwrap_or((None, None));
+    if !has_explicit_linker(inv.hashed.iter().copied()) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let use_patch_linker = !host_only
             && !strips
@@ -2177,15 +2183,16 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         let use_patch_linker = false;
 
         if use_patch_linker {
+            let real_cc = cc.as_deref().unwrap_or("cc");
             if let Ok(whizzler_exe) = std::env::current_exe() {
                 // SAFETY: the wrapper has one thread.
-                unsafe { std::env::set_var("__WHIZZLER_LINKER", &cc) };
+                unsafe { std::env::set_var("__WHIZZLER_LINKER", real_cc) };
                 extra.push(format!("-Clinker={}", whizzler_exe.display()));
                 extra.push("-Clink-arg=-Wl,-headerpad,0x200".to_string());
-            } else {
+            } else if let Some(cc) = cc {
                 extra.push(format!("-Clinker={cc}"));
             }
-        } else {
+        } else if let Some(cc) = cc {
             // SAFETY: the wrapper has one thread.
             unsafe { std::env::remove_var("__WHIZZLER_LINKER") };
             extra.push(format!("-Clinker={cc}"));

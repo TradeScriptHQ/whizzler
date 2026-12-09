@@ -141,6 +141,12 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some("--whizzler-build-script") {
         return child_exit_code(build_script_cache::run(&argv[1..]));
     }
+    // Detached async replay recorder (`whizzler __record-replay <job-file>`).
+    if argv.first().map(String::as_str) == Some("__record-replay")
+        && let Some(job_path) = argv.get(1)
+    {
+        return child_exit_code(replay::run_worker(std::path::Path::new(job_path)));
+    }
     // When rustc invokes us as `-Clinker=<whizzler>` for in-place Mach-O patching (M4).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if std::env::var_os("__WHIZZLER_LINKER").is_some()
