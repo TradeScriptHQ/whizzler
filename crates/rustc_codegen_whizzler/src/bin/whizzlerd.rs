@@ -583,7 +583,11 @@ fn main() {
     let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("whizzlerd: failed to bind {}: {e}", sock_path.display());
+            let why = format!("failed to bind {}: {e}", sock_path.display());
+            eprintln!("whizzlerd: {why}");
+            // Where `READY` would be, for the `whizzler` waiting on it (whose
+            // pool workers' stderr goes nowhere).
+            println!("ERROR {why}");
             std::process::exit(1);
         }
     };

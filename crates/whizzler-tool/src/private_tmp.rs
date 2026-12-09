@@ -88,6 +88,49 @@ impl Drop for PrivateDir {
     }
 }
 
+/// The directory `parent/name`, made with mode `0700` unless it is there,
+/// that only the current user can use. Unlike a [`PrivateDir`] its path is
+/// predictable, so the user's other processes find it again (and it is
+/// never removed): `parent` must pass the same check as for a
+/// `PrivateDir`, and what is already at the path must pass
+/// [`check_user_dir`], or the call fails without touching it.
+#[cfg(unix)]
+pub(crate) fn user_dir_in(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    check_parent(parent)?;
+    let path = parent.join(name);
+    match create_private_dir(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    check_user_dir(&path)?;
+    Ok(path)
+}
+
+/// Is `path` a directory (not a symlink to one) owned by the current user
+/// with no group or other permission bits? Fails with
+/// [`io::ErrorKind::PermissionDenied`] if it is not.
+#[cfg(unix)]
+pub(crate) fn check_user_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.is_dir() && meta.uid() == euid && meta.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is not a directory private to the current user (mode {:o}, uid {}{})",
+            path.display(),
+            meta.mode() & 0o7777,
+            meta.uid(),
+            if meta.file_type().is_symlink() { ", a symlink" } else { "" }
+        ),
+    ))
+}
+
 /// Refuses a parent another user could rename entries out of: on Unix it
 /// must be a directory owned by the current user with no group or other
 /// write bit, or a sticky directory owned by root or the current user.
@@ -212,6 +255,37 @@ mod tests {
         // Removing the directory removes the symlink, not what it points to.
         drop(dir);
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_dirs_are_found_again_and_refused_unless_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = parent_dir("private-tmp-user-dir");
+        let dir = user_dir_in(&parent, "mine").unwrap();
+        assert_eq!(dir, parent.join("mine"));
+        assert_eq!(fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::write(dir.join("kept"), b"x").unwrap();
+        // The same directory, contents and all, the next time.
+        assert_eq!(user_dir_in(&parent, "mine").unwrap(), dir);
+        assert!(dir.join("kept").is_file());
+        // Others can read or write it: refused, and left as it is.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(user_dir_in(&parent, "mine").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        // A symlink to a private directory, or a file: refused.
+        let target = user_dir_in(&parent, "target").unwrap();
+        std::os::unix::fs::symlink(&target, parent.join("link")).unwrap();
+        assert_eq!(user_dir_in(&parent, "link").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        fs::write(parent.join("file"), b"x").unwrap();
+        assert_eq!(user_dir_in(&parent, "file").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // A parent others can rename entries out of: refused, nothing made.
+        let shared = parent.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(user_dir_in(&shared, "mine").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!shared.join("mine").exists());
         fs::remove_dir_all(&parent).unwrap();
     }
 
