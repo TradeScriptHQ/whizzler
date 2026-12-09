@@ -32,6 +32,8 @@ const PAGE_SIZE: u64 = 0x4000; // 16 KiB on Apple Silicon (arm64)
 const ARM64_NOP: u32 = 0xD503_201F;
 const PATCH_SEGNAME: [u8; 16] = *b"__WHIZZLER_P\0\0\0\0";
 const PATCH_SECTNAME: [u8; 16] = *b"__patch\0\0\0\0\0\0\0\0\0";
+const PATCH_DATA_SEGNAME: [u8; 16] = *b"__WHIZZLER_D\0\0\0\0";
+const PATCH_DATA_SECTNAME: [u8; 16] = *b"__const\0\0\0\0\0\0\0\0\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchReport {
@@ -70,6 +72,11 @@ fn rd_u64(buf: &[u8], off: usize) -> Result<u64, String> {
         .try_into()
         .unwrap();
     Ok(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+fn wr_u16(buf: &mut [u8], off: usize, val: u16) {
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
 #[inline]
@@ -136,6 +143,7 @@ struct ExeInfo {
     ncmds: u32,
     sizeofcmds: u32,
     first_section_fileoff: u64,
+    text_vmaddr: u64,
     segments: Vec<SegInfo>,
     linkedit_idx: usize,
     existing_patch_seg_idx: Option<usize>,
@@ -329,10 +337,17 @@ fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
         }
     }
 
+    let text_vmaddr = segments
+        .iter()
+        .find(|s| s.name == "__TEXT")
+        .map(|s| s.vmaddr)
+        .ok_or_else(|| "executable has no __TEXT segment".to_string())?;
+
     Ok(ExeInfo {
         ncmds,
         sizeofcmds,
         first_section_fileoff,
+        text_vmaddr,
         segments,
         linkedit_idx,
         existing_patch_seg_idx,
@@ -364,6 +379,8 @@ enum ObjRelocTarget {
     Symbol(String),
     /// Local symbol inside a read-only section of the same `.o` file: `(sect_idx_0based, offset_in_sect)`.
     LocalRodata { sect_idx: usize, offset: usize },
+    /// Local symbol inside a relocatable const data section (`__DATA,__const`) of the same `.o` file.
+    LocalConstData { sect_idx: usize, offset: usize },
     /// Local text symbol inside the same `.o` file.
     LocalText(String),
 }
@@ -373,8 +390,10 @@ struct ObjFunc {
     name: String,
     code: Vec<u8>,
     relocs: Vec<ObjReloc>,
-    /// True if any relocation targets local rodata in this `.o` file.
+    /// True if any relocation targets local rodata or local const data in this `.o` file.
     uses_local_rodata: bool,
+    /// True if any relocation targets local `__DATA,__const` in this `.o` file.
+    uses_local_const_data: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -383,9 +402,25 @@ struct ObjRodataSect {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+struct DataReloc {
+    /// 8-byte aligned offset within the `__DATA,__const` section.
+    offset: usize,
+    target: ObjRelocTarget,
+    addend: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ObjConstDataSect {
+    sect_idx: usize,
+    bytes: Vec<u8>,
+    relocs: Vec<DataReloc>,
+}
+
 struct ParsedObject {
     funcs: Vec<ObjFunc>,
     rodata_sects: Vec<ObjRodataSect>,
+    const_data_sects: Vec<ObjConstDataSect>,
 }
 
 fn is_rodata_section(segname: &str, sectname: &str) -> bool {
@@ -394,6 +429,10 @@ fn is_rodata_section(segname: &str, sectname: &str) -> bool {
             sectname,
             "__const" | "__cstring" | "__literal4" | "__literal8" | "__literal16"
         )
+}
+
+fn is_const_data_section(segname: &str, sectname: &str) -> bool {
+    (segname == "__DATA" || segname == "__DATA_CONST") && sectname == "__const"
 }
 
 fn is_ignorable_section(segname: &str, sectname: &str) -> bool {
@@ -476,9 +515,11 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         syms.push(ObjSym { name, n_type, n_sect, n_value });
     }
 
-    // Check sections: bail on mutable data or sections with relocations in data
+    // Check sections: allow __TEXT,__text, read-only __TEXT sections, and relocatable __DATA,__const;
+    // bail fail-closed on mutable __DATA/__bss or any unknown non-empty section.
     let mut text_sect_idx: Option<usize> = None;
     let mut rodata_sects = Vec::new();
+    let mut const_data_indices: Vec<usize> = Vec::new();
     for (idx, (seg, sect, _addr, size, offset, _reloff, nreloc)) in sections.iter().enumerate() {
         if seg == "__TEXT" && sect == "__text" {
             text_sect_idx = Some(idx);
@@ -491,6 +532,10 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
                 .ok_or_else(|| format!("rodata section {seg},{sect} out of bounds"))?
                 .to_vec();
             rodata_sects.push(ObjRodataSect { sect_idx: idx, bytes });
+        } else if is_const_data_section(seg, sect) {
+            if *size > 0 {
+                const_data_indices.push(idx);
+            }
         } else if is_ignorable_section(seg, sect) {
             // Debug/unwind metadata: ignored for dev patching.
         } else if *size > 0 {
@@ -499,7 +544,7 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
     }
 
     let Some(text_idx) = text_sect_idx else {
-        return Ok(ParsedObject { funcs: Vec::new(), rodata_sects });
+        return Ok(ParsedObject { funcs: Vec::new(), rodata_sects, const_data_sects: Vec::new() });
     };
     let (_, _, text_addr, text_size, text_off, text_reloff, text_nreloc) = sections[text_idx];
     let text_bytes = buf
@@ -522,6 +567,96 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         }
     }
     text_defs.sort_by_key(|(off, _)| *off);
+
+    // Parse relocatable __DATA,__const sections and their 64-bit ARM64_RELOC_UNSIGNED relocations
+    let mut const_data_sects = Vec::with_capacity(const_data_indices.len());
+    for cidx in const_data_indices {
+        let (ref cseg, ref csect, _caddr, csize, coff, creloff, cnreloc) = sections[cidx];
+        let cbytes = buf
+            .get(coff..coff + csize as usize)
+            .ok_or_else(|| format!("const data section {cseg},{csect} out of bounds"))?
+            .to_vec();
+        let mut drelocs = Vec::with_capacity(cnreloc);
+        for i in 0..cnreloc {
+            let roff = creloff + i * 8;
+            let r_address = rd_u32(buf, roff)? as usize;
+            let r_info = rd_u32(buf, roff + 4)?;
+            let r_symbolnum = (r_info & 0x00FF_FFFF) as usize;
+            let r_pcrel = ((r_info >> 24) & 1) != 0;
+            let r_length = ((r_info >> 25) & 3) as u8;
+            let r_extern = ((r_info >> 27) & 1) != 0;
+            let r_type = ((r_info >> 28) & 0xF) as u8;
+
+            if r_type != macho::ARM64_RELOC_UNSIGNED || r_length != 3 || r_pcrel {
+                return Err(format!(
+                    "unsupported relocation in {cseg},{csect}: type={r_type} len={r_length} pcrel={r_pcrel}"
+                ));
+            }
+            if (r_address & 7) != 0 || r_address + 8 > cbytes.len() {
+                return Err(format!(
+                    "unaligned or out-of-bounds 64-bit relocation at {r_address:#x} in {cseg},{csect}"
+                ));
+            }
+            let inline_val = rd_u64(&cbytes, r_address)?;
+            let (target, addend) = if r_extern {
+                let sym = syms
+                    .get(r_symbolnum)
+                    .ok_or_else(|| format!("data reloc symbol index {r_symbolnum} out of bounds"))?;
+                let tgt = if (sym.n_type & macho::N_TYPE) == macho::N_SECT && sym.n_sect > 0 {
+                    let sidx = (sym.n_sect - 1) as usize;
+                    let (ref seg, ref sect, saddr, _, _, _, _) = sections[sidx];
+                    if is_rodata_section(seg, sect) {
+                        ObjRelocTarget::LocalRodata {
+                            sect_idx: sidx,
+                            offset: (sym.n_value - saddr) as usize,
+                        }
+                    } else if is_const_data_section(seg, sect) {
+                        ObjRelocTarget::LocalConstData {
+                            sect_idx: sidx,
+                            offset: (sym.n_value - saddr) as usize,
+                        }
+                    } else if sidx == text_idx {
+                        ObjRelocTarget::LocalText(sym.name.clone())
+                    } else {
+                        ObjRelocTarget::Symbol(sym.name.clone())
+                    }
+                } else {
+                    ObjRelocTarget::Symbol(sym.name.clone())
+                };
+                (tgt, inline_val as i64)
+            } else {
+                if r_symbolnum == 0 || r_symbolnum > sections.len() {
+                    return Err(format!("non-extern data reloc section {r_symbolnum} out of bounds"));
+                }
+                let sidx = r_symbolnum - 1;
+                let (ref seg, ref sect, saddr, _, _, _, _) = sections[sidx];
+                if inline_val < saddr {
+                    return Err(format!(
+                        "non-extern data reloc value {inline_val:#x} below section {seg},{sect} addr {saddr:#x}"
+                    ));
+                }
+                let off_in_sect = (inline_val - saddr) as usize;
+                let tgt = if is_rodata_section(seg, sect) {
+                    ObjRelocTarget::LocalRodata { sect_idx: sidx, offset: off_in_sect }
+                } else if is_const_data_section(seg, sect) {
+                    ObjRelocTarget::LocalConstData { sect_idx: sidx, offset: off_in_sect }
+                } else if sidx == text_idx {
+                    let fname = text_defs
+                        .iter()
+                        .find(|(off, _)| *off == off_in_sect)
+                        .map(|(_, name)| name.clone())
+                        .ok_or_else(|| format!("non-extern data reloc into __text+{off_in_sect:#x} has no symbol"))?;
+                    ObjRelocTarget::LocalText(fname)
+                } else {
+                    return Err(format!("unsupported non-extern data reloc targeting {seg},{sect}"));
+                };
+                (tgt, 0i64)
+            };
+            drelocs.push(DataReloc { offset: r_address, target, addend });
+        }
+        drelocs.sort_by_key(|r| r.offset);
+        const_data_sects.push(ObjConstDataSect { sect_idx: cidx, bytes: cbytes, relocs: drelocs });
+    }
 
     // Parse raw Mach-O relocations on __TEXT,__text (handling ARM64_RELOC_ADDEND pairs)
     // Note: Mach-O stores relocations in reverse order of address, and ARM64_RELOC_ADDEND
@@ -567,6 +702,11 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
                         sect_idx: sidx,
                         offset: (sym.n_value - saddr) as usize,
                     }
+                } else if is_const_data_section(seg, sect) {
+                    ObjRelocTarget::LocalConstData {
+                        sect_idx: sidx,
+                        offset: (sym.n_value - saddr) as usize,
+                    }
                 } else if sidx == text_idx {
                     ObjRelocTarget::LocalText(sym.name.clone())
                 } else {
@@ -584,6 +724,8 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
             let (ref seg, ref sect, _, _, _, _, _) = sections[sidx];
             if is_rodata_section(seg, sect) {
                 ObjRelocTarget::LocalRodata { sect_idx: sidx, offset: 0 }
+            } else if is_const_data_section(seg, sect) {
+                ObjRelocTarget::LocalConstData { sect_idx: sidx, offset: 0 }
             } else {
                 return Err(format!("unsupported non-extern reloc targeting {seg},{sect}"));
             }
@@ -606,10 +748,14 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         let code = text_bytes[start..end].to_vec();
         let mut relocs = Vec::new();
         let mut uses_local_rodata = false;
+        let mut uses_local_const_data = false;
         for rr in &raw_relocs {
             if rr.r_addr >= start && rr.r_addr < end {
                 if matches!(rr.target, ObjRelocTarget::LocalRodata { .. }) {
                     uses_local_rodata = true;
+                }
+                if matches!(rr.target, ObjRelocTarget::LocalConstData { .. }) {
+                    uses_local_const_data = true;
                 }
                 relocs.push(ObjReloc {
                     offset: rr.r_addr - start,
@@ -621,10 +767,10 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
                 });
             }
         }
-        funcs.push(ObjFunc { name: name.clone(), code, relocs, uses_local_rodata });
+        funcs.push(ObjFunc { name: name.clone(), code, relocs, uses_local_rodata, uses_local_const_data });
     }
 
-    Ok(ParsedObject { funcs, rodata_sects })
+    Ok(ParsedObject { funcs, rodata_sects, const_data_sects })
 }
 
 // ---------------------------------------------------------------------------
@@ -632,16 +778,25 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
 // ---------------------------------------------------------------------------
 
 fn resolve_target_addr(
-    reloc: &ObjReloc,
+    target: &ObjRelocTarget,
+    r_type: u8,
+    addend: i64,
     exe: &ExeInfo,
     rodata_base_addrs: &FxHashMap<usize, u64>,
+    const_data_base_addrs: &FxHashMap<usize, u64>,
     new_func_addrs: &FxHashMap<String, u64>,
 ) -> Result<u64, String> {
-    let base = match &reloc.target {
+    let base = match target {
         ObjRelocTarget::LocalRodata { sect_idx, offset } => {
             let sect_base = rodata_base_addrs
                 .get(sect_idx)
                 .ok_or_else(|| format!("missing placed rodata section {sect_idx}"))?;
+            sect_base + (*offset as u64)
+        }
+        ObjRelocTarget::LocalConstData { sect_idx, offset } => {
+            let sect_base = const_data_base_addrs
+                .get(sect_idx)
+                .ok_or_else(|| format!("missing placed const data section {sect_idx}"))?;
             sect_base + (*offset as u64)
         }
         ObjRelocTarget::LocalText(name) => new_func_addrs
@@ -649,17 +804,17 @@ fn resolve_target_addr(
             .or_else(|| exe.sym_addrs.get(name))
             .copied()
             .ok_or_else(|| format!("unresolved local text symbol `{name}`"))?,
-        ObjRelocTarget::Symbol(name) => match reloc.r_type {
+        ObjRelocTarget::Symbol(name) => match r_type {
             macho::ARM64_RELOC_GOT_LOAD_PAGE21 | macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => *exe
                 .got_addrs
                 .get(name)
                 .ok_or_else(|| format!("unresolved GOT symbol `{name}`"))?,
-            macho::ARM64_RELOC_BRANCH26 => new_func_addrs
+            macho::ARM64_RELOC_BRANCH26 | macho::ARM64_RELOC_UNSIGNED => new_func_addrs
                 .get(name)
                 .or_else(|| exe.sym_addrs.get(name))
                 .or_else(|| exe.stub_addrs.get(name))
                 .copied()
-                .ok_or_else(|| format!("unresolved branch target `{name}`"))?,
+                .ok_or_else(|| format!("unresolved symbol `{name}`"))?,
             _ => new_func_addrs
                 .get(name)
                 .or_else(|| exe.sym_addrs.get(name))
@@ -667,7 +822,7 @@ fn resolve_target_addr(
                 .ok_or_else(|| format!("unresolved symbol `{name}`"))?,
         },
     };
-    let signed = (base as i128) + (reloc.addend as i128);
+    let signed = (base as i128) + (addend as i128);
     if signed < 0 {
         return Err(format!("negative relocated address {signed}"));
     }
@@ -680,13 +835,22 @@ fn apply_arm64_relocs(
     relocs: &[ObjReloc],
     exe: &ExeInfo,
     rodata_base_addrs: &FxHashMap<usize, u64>,
+    const_data_base_addrs: &FxHashMap<usize, u64>,
     new_func_addrs: &FxHashMap<String, u64>,
 ) -> Result<(), String> {
     for r in relocs {
         if r.offset + 4 > code.len() {
             return Err(format!("relocation at {:#x} outside code ({})", r.offset, code.len()));
         }
-        let target = resolve_target_addr(r, exe, rodata_base_addrs, new_func_addrs)?;
+        let target = resolve_target_addr(
+            &r.target,
+            r.r_type,
+            r.addend,
+            exe,
+            rodata_base_addrs,
+            const_data_base_addrs,
+            new_func_addrs,
+        )?;
         let pc = func_vmaddr + r.offset as u64;
         let insn = rd_u32(code, r.offset)?;
 
@@ -770,30 +934,86 @@ fn encode_trampoline(from_addr: u64, to_addr: u64, slot_size: usize) -> Result<V
 // Mach-O __WHIZZLER_P segment insertion (shifts __LINKEDIT cleanly)
 // ---------------------------------------------------------------------------
 
+struct PatchSegments {
+    code_vmaddr: u64,
+    code_fileoff: usize,
+    code_seg_size: u64,
+    data_seg: Option<(usize, u64, usize, u64)>, // (seg_idx, vmaddr, fileoff, seg_size)
+}
+
+fn encode_segment_cmd(
+    segname: &[u8; 16],
+    sectname: &[u8; 16],
+    vmaddr: u64,
+    fileoff: usize,
+    seg_size: u64,
+    prot: u32,
+    sect_flags: u32,
+) -> Vec<u8> {
+    let mut cmd_bytes = vec![0u8; 72 + 80];
+    wr_u32(&mut cmd_bytes, 0, macho::LC_SEGMENT_64);
+    wr_u32(&mut cmd_bytes, 4, (72 + 80) as u32);
+    cmd_bytes[8..24].copy_from_slice(segname);
+    wr_u64(&mut cmd_bytes, 24, vmaddr);
+    wr_u64(&mut cmd_bytes, 32, seg_size);
+    wr_u64(&mut cmd_bytes, 40, fileoff as u64);
+    wr_u64(&mut cmd_bytes, 48, seg_size);
+    wr_u32(&mut cmd_bytes, 56, prot); // maxprot
+    wr_u32(&mut cmd_bytes, 60, prot); // initprot
+    wr_u32(&mut cmd_bytes, 64, 1); // nsects
+    wr_u32(&mut cmd_bytes, 68, 0); // flags
+
+    // section_64 at offset 72
+    cmd_bytes[72..88].copy_from_slice(sectname);
+    cmd_bytes[88..104].copy_from_slice(segname);
+    wr_u64(&mut cmd_bytes, 104, vmaddr);
+    wr_u64(&mut cmd_bytes, 112, seg_size);
+    wr_u32(&mut cmd_bytes, 120, fileoff as u32);
+    wr_u32(&mut cmd_bytes, 124, 4); // align = 2^4 = 16 bytes
+    wr_u32(&mut cmd_bytes, 128, 0); // reloff
+    wr_u32(&mut cmd_bytes, 132, 0); // nreloc
+    wr_u32(&mut cmd_bytes, 136, sect_flags);
+    cmd_bytes
+}
+
 /// Shift all `__LINKEDIT`-pointing load command file offsets by `delta` bytes,
-/// insert (or expand) the `__WHIZZLER_P` segment right before `__LINKEDIT`,
-/// and return `(patch_vmaddr, patch_fileoff)`.
-fn ensure_patch_segment(
+/// insert (or expand) `__WHIZZLER_P` (`R-X`) and optionally `__WHIZZLER_D` (`RW-`)
+/// right before `__LINKEDIT`.
+fn ensure_patch_segments(
     buf: &mut Vec<u8>,
     exe: &ExeInfo,
-    needed_bytes: usize,
-) -> Result<(u64, usize, u64), String> {
-    let seg_size = align_up(needed_bytes as u64, PAGE_SIZE).max(PAGE_SIZE);
+    needed_code_bytes: usize,
+    needed_data_bytes: usize,
+) -> Result<PatchSegments, String> {
+    let code_seg_size = align_up(needed_code_bytes as u64, PAGE_SIZE).max(PAGE_SIZE);
+    let data_seg_size = if needed_data_bytes > 0 {
+        align_up(needed_data_bytes as u64, PAGE_SIZE).max(PAGE_SIZE)
+    } else {
+        0
+    };
     let linkedit = &exe.segments[exe.linkedit_idx];
 
     if let Some(pidx) = exe.existing_patch_seg_idx {
+        if needed_data_bytes > 0 {
+            return Err("cannot add __WHIZZLER_D to an already-patched binary; falling back to full link".into());
+        }
         let pseg = &exe.segments[pidx];
-        if (needed_bytes as u64) <= pseg.filesize {
+        if (needed_code_bytes as u64) <= pseg.filesize {
             // Reuse existing __WHIZZLER_P segment with zero shifting!
             let foff = pseg.fileoff as usize;
             buf[foff..foff + pseg.filesize as usize].fill(0);
-            return Ok((pseg.vmaddr, foff, pseg.filesize));
+            return Ok(PatchSegments {
+                code_vmaddr: pseg.vmaddr,
+                code_fileoff: foff,
+                code_seg_size: pseg.filesize,
+                data_seg: None,
+            });
         }
         return Err("existing __WHIZZLER_P segment is too small; falling back to full link".into());
     }
 
-    // Need room in header padding for LC_SEGMENT_64 (72) + section_64 (80) = 152 bytes.
-    let new_cmd_size = 72 + 80;
+    let added_segs: u32 = if data_seg_size > 0 { 2 } else { 1 };
+    let new_cmd_size = (72 + 80) * added_segs as usize;
     let header_end = 32 + exe.sizeofcmds as usize;
     if header_end + new_cmd_size > exe.first_section_fileoff as usize {
         return Err(format!(
@@ -802,11 +1022,14 @@ fn ensure_patch_segment(
         ));
     }
 
-    let patch_vmaddr = linkedit.vmaddr;
-    let patch_fileoff = linkedit.fileoff as usize;
+    let code_vmaddr = linkedit.vmaddr;
+    let code_fileoff = linkedit.fileoff as usize;
+    let delta = code_seg_size + data_seg_size;
 
-    // 1. Shift every load command that references file offsets >= linkedit.fileoff
-    let delta = seg_size;
+    // 1. Shift every load command that references file offsets >= linkedit.fileoff,
+    //    and remember `__LINKEDIT`'s load-command position so new segments are inserted before it
+    //    (keeping LC_SEGMENT_64 commands strictly ordered by vmaddr and fileoff for dyld).
+    let mut linkedit_cmd_pos: Option<usize> = None;
     let mut pos = 32usize;
     for _ in 0..exe.ncmds {
         let cmd = rd_u32(buf, pos)?;
@@ -815,6 +1038,7 @@ fn ensure_patch_segment(
             macho::LC_SEGMENT_64 => {
                 let name = cstr_from_fixed(&buf[pos + 8..pos + 24]);
                 if name == "__LINKEDIT" {
+                    linkedit_cmd_pos = Some(pos);
                     let vm = rd_u64(buf, pos + 24)?;
                     let fo = rd_u64(buf, pos + 40)?;
                     wr_u64(buf, pos + 24, vm + delta);
@@ -863,42 +1087,349 @@ fn ensure_patch_segment(
         pos += cmdsize;
     }
 
-    // 2. Append the new LC_SEGMENT_64 (__WHIZZLER_P) + section_64 (__patch) at header_end
-    let mut cmd_bytes = vec![0u8; new_cmd_size];
-    wr_u32(&mut cmd_bytes, 0, macho::LC_SEGMENT_64);
-    wr_u32(&mut cmd_bytes, 4, new_cmd_size as u32);
-    cmd_bytes[8..24].copy_from_slice(&PATCH_SEGNAME);
-    wr_u64(&mut cmd_bytes, 24, patch_vmaddr);
-    wr_u64(&mut cmd_bytes, 32, seg_size);
-    wr_u64(&mut cmd_bytes, 40, patch_fileoff as u64);
-    wr_u64(&mut cmd_bytes, 48, seg_size);
-    wr_u32(&mut cmd_bytes, 56, macho::VM_PROT_READ | macho::VM_PROT_EXECUTE); // maxprot
-    wr_u32(&mut cmd_bytes, 60, macho::VM_PROT_READ | macho::VM_PROT_EXECUTE); // initprot
-    wr_u32(&mut cmd_bytes, 64, 1); // nsects
-    wr_u32(&mut cmd_bytes, 68, 0); // flags
+    // 2. Insert LC_SEGMENT_64 commands (__WHIZZLER_P and optionally __WHIZZLER_D)
+    //    immediately before `__LINKEDIT` in the load command table.
+    let insert_cmd_pos = linkedit_cmd_pos.ok_or_else(|| "missing __LINKEDIT load command".to_string())?;
+    buf.copy_within(insert_cmd_pos..header_end, insert_cmd_pos + new_cmd_size);
 
-    // section_64 at offset 72
-    cmd_bytes[72..88].copy_from_slice(&PATCH_SECTNAME);
-    cmd_bytes[88..104].copy_from_slice(&PATCH_SEGNAME);
-    wr_u64(&mut cmd_bytes, 104, patch_vmaddr);
-    wr_u64(&mut cmd_bytes, 112, seg_size);
-    wr_u32(&mut cmd_bytes, 120, patch_fileoff as u32);
-    wr_u32(&mut cmd_bytes, 124, 4); // align = 2^4 = 16 bytes
-    wr_u32(&mut cmd_bytes, 128, 0); // reloff
-    wr_u32(&mut cmd_bytes, 132, 0); // nreloc
-    wr_u32(&mut cmd_bytes, 136, macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS); // flags
-    buf[header_end..header_end + new_cmd_size].copy_from_slice(&cmd_bytes);
+    let p_cmd = encode_segment_cmd(
+        &PATCH_SEGNAME,
+        &PATCH_SECTNAME,
+        code_vmaddr,
+        code_fileoff,
+        code_seg_size,
+        macho::VM_PROT_READ | macho::VM_PROT_EXECUTE,
+        macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
+    );
+    buf[insert_cmd_pos..insert_cmd_pos + 152].copy_from_slice(&p_cmd);
+
+    let data_seg = if data_seg_size > 0 {
+        let data_vmaddr = code_vmaddr + code_seg_size;
+        let data_fileoff = code_fileoff + code_seg_size as usize;
+        let d_cmd = encode_segment_cmd(
+            &PATCH_DATA_SEGNAME,
+            &PATCH_DATA_SECTNAME,
+            data_vmaddr,
+            data_fileoff,
+            data_seg_size,
+            macho::VM_PROT_READ | macho::VM_PROT_WRITE,
+            macho::S_REGULAR,
+        );
+        buf[insert_cmd_pos + 152..insert_cmd_pos + 304].copy_from_slice(&d_cmd);
+        Some((exe.linkedit_idx + 1, data_vmaddr, data_fileoff, data_seg_size))
+    } else {
+        None
+    };
 
     // 3. Update mach_header_64 ncmds and sizeofcmds
-    wr_u32(buf, 16, exe.ncmds + 1);
+    wr_u32(buf, 16, exe.ncmds + added_segs);
     wr_u32(buf, 20, exe.sizeofcmds + new_cmd_size as u32);
 
-    // 4. Insert `seg_size` zero bytes at `patch_fileoff` (shifting __LINKEDIT down)
-    let tail = buf.split_off(patch_fileoff);
-    buf.resize(patch_fileoff + seg_size as usize, 0);
+    // 4. Insert `delta` zero bytes at `code_fileoff` (shifting __LINKEDIT down)
+    let tail = buf.split_off(code_fileoff);
+    buf.resize(code_fileoff + delta as usize, 0);
     buf.extend_from_slice(&tail);
 
-    Ok((patch_vmaddr, patch_fileoff, seg_size))
+    Ok(PatchSegments { code_vmaddr, code_fileoff, code_seg_size, data_seg })
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Insert `blob` into `__LINKEDIT` immediately before `LC_CODE_SIGNATURE` (or at EOF),
+/// updating `LC_CODE_SIGNATURE.dataoff` and `__LINKEDIT.filesize/vmsize`, and return
+/// the file offset where `blob` was placed.
+fn insert_linkedit_blob(buf: &mut Vec<u8>, blob: &[u8]) -> Result<u32, String> {
+    let ncmds = rd_u32(buf, 16)?;
+    let mut linkedit_cmd_pos: Option<usize> = None;
+    let mut codesig_cmd_pos: Option<usize> = None;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(buf, pos)?;
+        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        if cmd == macho::LC_SEGMENT_64 && cstr_from_fixed(&buf[pos + 8..pos + 24]) == "__LINKEDIT" {
+            linkedit_cmd_pos = Some(pos);
+        } else if cmd == macho::LC_CODE_SIGNATURE {
+            codesig_cmd_pos = Some(pos);
+        }
+        pos += cmdsize;
+    }
+    let le_pos = linkedit_cmd_pos.ok_or_else(|| "missing __LINKEDIT during rebase insert".to_string())?;
+    let le_foff = rd_u64(buf, le_pos + 40)?;
+    let le_fsize = rd_u64(buf, le_pos + 48)?;
+
+    // Pad blob to 16 bytes so LC_CODE_SIGNATURE stays 16-byte aligned.
+    let padded_len = align_up(blob.len() as u64, 16) as usize;
+    let insert_off = if let Some(cs_pos) = codesig_cmd_pos {
+        let cs_off = rd_u32(buf, cs_pos + 8)? as usize;
+        if cs_off == 0 || (cs_off as u64) < le_foff || cs_off > buf.len() {
+            return Err("invalid LC_CODE_SIGNATURE offset".into());
+        }
+        wr_u32(buf, cs_pos + 8, (cs_off + padded_len) as u32);
+        cs_off
+    } else {
+        buf.len()
+    };
+
+    let tail = buf.split_off(insert_off);
+    buf.extend_from_slice(blob);
+    buf.resize(insert_off + padded_len, 0);
+    buf.extend_from_slice(&tail);
+
+    let new_fsize = le_fsize + padded_len as u64;
+    wr_u64(buf, le_pos + 48, new_fsize);
+    wr_u64(buf, le_pos + 32, align_up(new_fsize, PAGE_SIZE));
+    Ok(insert_off as u32)
+}
+
+/// Write relocated 64-bit pointers into `__WHIZZLER_D` and register them with dyld
+/// (supporting both `LC_DYLD_INFO_ONLY`/`LC_DYLD_INFO` and `LC_DYLD_CHAINED_FIXUPS`).
+fn apply_const_data_rebases(
+    buf: &mut Vec<u8>,
+    old_seg_count: usize,
+    d_seg_idx: usize,
+    d_vmaddr: u64,
+    d_fileoff: usize,
+    d_seg_size: u64,
+    text_vmaddr: u64,
+    rebases: &[(usize, u64)], // sorted (offset_in_whizzler_d, target_vmaddr)
+) -> Result<(), String> {
+    if rebases.is_empty() {
+        return Ok(());
+    }
+    let ncmds = rd_u32(buf, 16)?;
+    let mut dyld_info_pos: Option<usize> = None;
+    let mut chained_fixups_pos: Option<usize> = None;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(buf, pos)?;
+        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        match cmd {
+            macho::LC_DYLD_INFO | macho::LC_DYLD_INFO_ONLY => dyld_info_pos = Some(pos),
+            macho::LC_DYLD_CHAINED_FIXUPS => chained_fixups_pos = Some(pos),
+            _ => {}
+        }
+        pos += cmdsize;
+    }
+
+    if let Some(di_pos) = dyld_info_pos {
+        if d_seg_idx >= 16 {
+            return Err(format!("__WHIZZLER_D segment index {d_seg_idx} exceeds LC_DYLD_INFO limit (15)"));
+        }
+        // Write raw unslid 64-bit target vmaddrs directly into __WHIZZLER_D
+        for &(off, target_vmaddr) in rebases {
+            wr_u64(buf, d_fileoff + off, target_vmaddr);
+        }
+
+        // Read existing rebase opcode stream (already shifted), strip trailing REBASE_OPCODE_DONE (0x00)
+        let old_off = rd_u32(buf, di_pos + 8)? as usize;
+        let old_size = rd_u32(buf, di_pos + 12)? as usize;
+        let mut stream = if old_off != 0 && old_size != 0 {
+            let mut s = buf
+                .get(old_off..old_off + old_size)
+                .ok_or_else(|| "LC_DYLD_INFO rebase stream out of bounds".to_string())?
+                .to_vec();
+            while s.last() == Some(&0) {
+                s.pop();
+            }
+            s
+        } else {
+            Vec::new()
+        };
+
+        // Append REBASE_OPCODE_SET_TYPE_IMM(POINTER=1) + segment + sorted offsets
+        stream.push(0x11); // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER (1)
+        stream.push(0x20 | (d_seg_idx as u8)); // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+        push_uleb128(&mut stream, rebases[0].0 as u64);
+        let mut prev_end = rebases[0].0;
+        let mut i = 0usize;
+        while i < rebases.len() {
+            let off = rebases[i].0;
+            if i > 0 {
+                if off < prev_end {
+                    return Err("unsorted or overlapping const-data rebases".into());
+                }
+                let gap = off - prev_end;
+                if gap > 0 {
+                    stream.push(0x30); // REBASE_OPCODE_ADD_ADDR_ULEB
+                    push_uleb128(&mut stream, gap as u64);
+                }
+            }
+            // Coalesce contiguous 8-byte pointers
+            let mut run = 1usize;
+            while i + run < rebases.len() && rebases[i + run].0 == off + run * 8 {
+                run += 1;
+            }
+            if run <= 15 {
+                stream.push(0x50 | (run as u8)); // REBASE_OPCODE_DO_REBASE_IMM_TIMES
+            } else {
+                stream.push(0x60); // REBASE_OPCODE_DO_REBASE_ULEB_TIMES
+                push_uleb128(&mut stream, run as u64);
+            }
+            prev_end = off + run * 8;
+            i += run;
+        }
+        stream.push(0x00); // REBASE_OPCODE_DONE
+
+        let new_size = stream.len() as u32;
+        let new_off = insert_linkedit_blob(buf, &stream)?;
+        wr_u32(buf, di_pos + 8, new_off);
+        wr_u32(buf, di_pos + 12, new_size);
+        return Ok(());
+    }
+
+    if let Some(cf_pos) = chained_fixups_pos {
+        const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+        const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
+        let page_count = (d_seg_size / PAGE_SIZE) as usize;
+        if page_count > u16::MAX as usize {
+            return Err("__WHIZZLER_D exceeds chained fixups page_count limit".into());
+        }
+
+        // Group rebases by 16 KiB page and encode DYLD_CHAINED_PTR_64_OFFSET chains into __WHIZZLER_D
+        let mut page_starts = vec![DYLD_CHAINED_PTR_START_NONE; page_count];
+        let mut i = 0usize;
+        while i < rebases.len() {
+            let page = rebases[i].0 / (PAGE_SIZE as usize);
+            if page >= page_count {
+                return Err("rebase offset exceeds __WHIZZLER_D segment size".into());
+            }
+            page_starts[page] = (rebases[i].0 % (PAGE_SIZE as usize)) as u16;
+            let mut j = i;
+            while j < rebases.len() && (rebases[j].0 / (PAGE_SIZE as usize)) == page {
+                j += 1;
+            }
+            for k in i..j {
+                let (off, target_vmaddr) = rebases[k];
+                if target_vmaddr < text_vmaddr {
+                    return Err(format!("rebase target {target_vmaddr:#x} below __TEXT {text_vmaddr:#x}"));
+                }
+                let target_off = target_vmaddr - text_vmaddr;
+                if target_off >= (1u64 << 36) {
+                    return Err(format!("rebase target offset {target_off:#x} exceeds 36-bit chained ptr"));
+                }
+                let next_units = if k + 1 < j {
+                    let delta = rebases[k + 1].0 - off;
+                    if (delta & 3) != 0 || (delta / 4) > 0xFFF {
+                        return Err(format!("chained fixup delta {delta} out of range"));
+                    }
+                    (delta / 4) as u64
+                } else {
+                    0u64
+                };
+                let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
+                wr_u64(buf, d_fileoff + off, word);
+            }
+            i = j;
+        }
+
+        // Rebuild LC_DYLD_CHAINED_FIXUPS blob with new seg_count = old_seg_count + 2
+        let old_off = rd_u32(buf, cf_pos + 8)? as usize;
+        let old_size = rd_u32(buf, cf_pos + 12)? as usize;
+        let old = buf
+            .get(old_off..old_off + old_size)
+            .ok_or_else(|| "LC_DYLD_CHAINED_FIXUPS out of bounds".to_string())?
+            .to_vec();
+        if old.len() < 28 {
+            return Err("truncated dyld_chained_fixups_header".into());
+        }
+        let fixups_ver = rd_u32(&old, 0)?;
+        let starts_off = rd_u32(&old, 4)? as usize;
+        let imports_off = rd_u32(&old, 8)? as usize;
+        let symbols_off = rd_u32(&old, 12)? as usize;
+        let imports_count = rd_u32(&old, 16)?;
+        let imports_format = rd_u32(&old, 20)?;
+        let symbols_format = rd_u32(&old, 24)?;
+        if fixups_ver != 0 || starts_off >= old.len() || imports_off > old.len() || symbols_off > old.len() {
+            return Err("unsupported dyld_chained_fixups_header layout".into());
+        }
+        let old_scount = rd_u32(&old, starts_off)? as usize;
+        if old_scount > old_seg_count || d_seg_idx < old_scount - 1 {
+            return Err(format!("unexpected chained fixups seg_count {old_scount}"));
+        }
+        let new_scount = old_seg_count + 2; // +__WHIZZLER_P +__WHIZZLER_D
+        let mut out = Vec::with_capacity(old.len() + 64 + page_count * 2);
+        // Header (28 bytes, aligned to 32)
+        out.resize(32, 0);
+        let new_starts_off = 32usize;
+        // starts_in_image header: seg_count (4) + new_scount * 4, aligned to 4
+        let seg_table_len = 4 + new_scount * 4;
+        out.resize(new_starts_off + seg_table_len, 0);
+        wr_u32(&mut out, new_starts_off, new_scount as u32);
+
+        // Copy each existing segment's starts_in_segment
+        for sidx in 0..old_scount {
+            let rel = rd_u32(&old, starts_off + 4 + sidx * 4)? as usize;
+            if rel == 0 {
+                continue;
+            }
+            let src = starts_off + rel;
+            let sz = rd_u32(&old, src)? as usize;
+            if src + sz > old.len() {
+                return Err("truncated dyld_chained_starts_in_segment".into());
+            }
+            let dst_rel = out.len() - new_starts_off;
+            wr_u32(&mut out, new_starts_off + 4 + sidx * 4, dst_rel as u32);
+            out.extend_from_slice(&old[src..src + sz]);
+            while (out.len() & 3) != 0 {
+                out.push(0);
+            }
+        }
+
+        // Append dyld_chained_starts_in_segment for __WHIZZLER_D at d_seg_idx
+        let d_rel = out.len() - new_starts_off;
+        wr_u32(&mut out, new_starts_off + 4 + d_seg_idx * 4, d_rel as u32);
+        let seg_struct_size = align_up((22 + page_count * 2) as u64, 4) as usize;
+        let seg_pos = out.len();
+        out.resize(seg_pos + seg_struct_size, 0);
+        wr_u32(&mut out, seg_pos, seg_struct_size as u32);
+        wr_u16(&mut out, seg_pos + 4, PAGE_SIZE as u16);
+        wr_u16(&mut out, seg_pos + 6, DYLD_CHAINED_PTR_64_OFFSET);
+        wr_u64(&mut out, seg_pos + 8, d_vmaddr - text_vmaddr);
+        wr_u32(&mut out, seg_pos + 16, 0); // max_valid_pointer
+        wr_u16(&mut out, seg_pos + 20, page_count as u16);
+        for (p, &ps) in page_starts.iter().enumerate() {
+            wr_u16(&mut out, seg_pos + 22 + p * 2, ps);
+        }
+
+        // Copy imports + symbols verbatim after starts
+        while (out.len() & 7) != 0 {
+            out.push(0);
+        }
+        let new_imports_off = out.len();
+        let tail_start = imports_off.min(symbols_off);
+        let new_symbols_off = new_imports_off + (symbols_off - tail_start);
+        let adj_imports_off = new_imports_off + (imports_off - tail_start);
+        out.extend_from_slice(&old[tail_start..]);
+
+        // Fill header
+        wr_u32(&mut out, 0, fixups_ver);
+        wr_u32(&mut out, 4, new_starts_off as u32);
+        wr_u32(&mut out, 8, adj_imports_off as u32);
+        wr_u32(&mut out, 12, new_symbols_off as u32);
+        wr_u32(&mut out, 16, imports_count);
+        wr_u32(&mut out, 20, imports_format);
+        wr_u32(&mut out, 24, symbols_format);
+
+        let new_size = out.len() as u32;
+        let new_off = insert_linkedit_blob(buf, &out)?;
+        wr_u32(buf, cf_pos + 8, new_off);
+        wr_u32(buf, cf_pos + 12, new_size);
+        return Ok(());
+    }
+
+    Err("binary has neither LC_DYLD_INFO(_ONLY) nor LC_DYLD_CHAINED_FIXUPS for __DATA,__const rebases".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -979,13 +1510,18 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
                 continue;
             };
 
-            if !func.uses_local_rodata && !has_new_funcs && func.code.len() <= slot.slot_size {
+            if !func.uses_local_rodata
+                && !func.uses_local_const_data
+                && !has_new_funcs
+                && func.code.len() <= slot.slot_size
+            {
                 let mut relocated = func.code.clone();
                 if let Err(reason) = apply_arm64_relocs(
                     &mut relocated,
                     slot.vmaddr,
                     &func.relocs,
                     &exe,
+                    &empty_rodata,
                     &empty_rodata,
                     &empty_new_funcs,
                 ) {
@@ -1022,59 +1558,134 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
         }
     }
 
-    // Apply placed patches (trampolined + newly defined helper functions) via __WHIZZLER_P segment
+    // Apply placed patches (trampolined + newly defined helper functions) via __WHIZZLER_P (+ __WHIZZLER_D)
     let mut patch_segment_bytes = 0u64;
     let mut trampolined_count = 0usize;
     if !placed.is_empty() {
-        let mut cursor = 0usize;
+        let mut code_cursor = 0usize;
+        let mut data_cursor = 0usize;
         let mut rodata_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
-        let mut needed_objs: Vec<bool> = vec![false; parsed_objs.len()];
+        let mut const_data_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
+        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
+        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
         for t in &placed {
-            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_rodata {
-                needed_objs[t.obj_idx] = true;
+            let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
+            if func.uses_local_rodata {
+                needed_rodata[t.obj_idx] = true;
+            }
+            if func.uses_local_const_data {
+                needed_const_data[t.obj_idx] = true;
+                // __DATA,__const relocations often point into local __TEXT,__const/__cstring
+                needed_rodata[t.obj_idx] = true;
             }
         }
-        for (obj_idx, needed) in needed_objs.iter().enumerate() {
+        for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
-                    cursor = align_up(cursor as u64, 16) as usize;
-                    rodata_offsets[obj_idx].insert(rsect.sect_idx, cursor);
-                    cursor += rsect.bytes.len();
+                    code_cursor = align_up(code_cursor as u64, 16) as usize;
+                    rodata_offsets[obj_idx].insert(rsect.sect_idx, code_cursor);
+                    code_cursor += rsect.bytes.len();
+                }
+            }
+        }
+        for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+            if *needed {
+                for csect in &parsed_objs[obj_idx].const_data_sects {
+                    data_cursor = align_up(data_cursor as u64, 16) as usize;
+                    const_data_offsets[obj_idx].insert(csect.sect_idx, data_cursor);
+                    data_cursor += csect.bytes.len();
                 }
             }
         }
         let mut func_offsets = Vec::with_capacity(placed.len());
         for t in &placed {
-            cursor = align_up(cursor as u64, 4) as usize;
-            func_offsets.push(cursor);
-            cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
+            code_cursor = align_up(code_cursor as u64, 4) as usize;
+            func_offsets.push(code_cursor);
+            code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
         }
 
-        let (patch_vmaddr, patch_fileoff, seg_size) = match ensure_patch_segment(&mut binary, &exe, cursor) {
+        let segs = match ensure_patch_segments(&mut binary, &exe, code_cursor, data_cursor) {
             Ok(v) => v,
             Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
         };
-        patch_segment_bytes = seg_size;
+        patch_segment_bytes = segs.code_seg_size + segs.data_seg.map_or(0, |d| d.3);
 
         // Copy rodata into __WHIZZLER_P and compute their final vmaddrs
         let mut rodata_addrs: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); parsed_objs.len()];
-        for (obj_idx, needed) in needed_objs.iter().enumerate() {
+        for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
                     let rel_off = rodata_offsets[obj_idx][&rsect.sect_idx];
-                    binary[patch_fileoff + rel_off..patch_fileoff + rel_off + rsect.bytes.len()]
+                    binary[segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + rsect.bytes.len()]
                         .copy_from_slice(&rsect.bytes);
-                    rodata_addrs[obj_idx].insert(rsect.sect_idx, patch_vmaddr + rel_off as u64);
+                    rodata_addrs[obj_idx].insert(rsect.sect_idx, segs.code_vmaddr + rel_off as u64);
+                }
+            }
+        }
+
+        // Compute final vmaddrs for __DATA,__const sections in __WHIZZLER_D
+        let mut const_data_addrs: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); parsed_objs.len()];
+        if let Some((_, d_vmaddr, d_fileoff, _)) = segs.data_seg {
+            for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+                if *needed {
+                    for csect in &parsed_objs[obj_idx].const_data_sects {
+                        let rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
+                        binary[d_fileoff + rel_off..d_fileoff + rel_off + csect.bytes.len()]
+                            .copy_from_slice(&csect.bytes);
+                        const_data_addrs[obj_idx].insert(csect.sect_idx, d_vmaddr + rel_off as u64);
+                    }
                 }
             }
         }
 
         // Build address table for all newly placed functions so they can call each other
+        // and be referenced from __DATA,__const vtables
         let mut new_func_addrs: FxHashMap<String, u64> = FxHashMap::default();
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             if t.trampoline_from.is_none() {
-                new_func_addrs.insert(func.name.clone(), patch_vmaddr + func_offsets[idx] as u64);
+                new_func_addrs.insert(func.name.clone(), segs.code_vmaddr + func_offsets[idx] as u64);
+            }
+        }
+
+        // Resolve __DATA,__const 64-bit relocations and register dyld rebases for __WHIZZLER_D
+        if let Some((d_seg_idx, d_vmaddr, d_fileoff, d_seg_size)) = segs.data_seg {
+            let mut rebases: Vec<(usize, u64)> = Vec::new();
+            for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+                if !*needed {
+                    continue;
+                }
+                for csect in &parsed_objs[obj_idx].const_data_sects {
+                    let sect_rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
+                    for dr in &csect.relocs {
+                        let target_addr = match resolve_target_addr(
+                            &dr.target,
+                            macho::ARM64_RELOC_UNSIGNED,
+                            dr.addend,
+                            &exe,
+                            &rodata_addrs[obj_idx],
+                            &const_data_addrs[obj_idx],
+                            &new_func_addrs,
+                        ) {
+                            Ok(a) => a,
+                            Err(reason) => return Ok(PatchOutcome::Fallback(format!("__DATA,__const: {reason}"))),
+                        };
+                        rebases.push((sect_rel_off + dr.offset, target_addr));
+                    }
+                }
+            }
+            rebases.sort_by_key(|(off, _)| *off);
+            if let Err(reason) = apply_const_data_rebases(
+                &mut binary,
+                exe.segments.len(),
+                d_seg_idx,
+                d_vmaddr,
+                d_fileoff,
+                d_seg_size,
+                exe.text_vmaddr,
+                &rebases,
+            ) {
+                return Ok(PatchOutcome::Fallback(reason));
             }
         }
 
@@ -1082,7 +1693,7 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
-            let new_vmaddr = patch_vmaddr + rel_off as u64;
+            let new_vmaddr = segs.code_vmaddr + rel_off as u64;
             let mut relocated = func.code.clone();
             if let Err(reason) = apply_arm64_relocs(
                 &mut relocated,
@@ -1090,11 +1701,13 @@ pub fn patch_macho_arm64(binary_path: &Path, changed_objects: &[&Path]) -> Resul
                 &func.relocs,
                 &exe,
                 &rodata_addrs[t.obj_idx],
+                &const_data_addrs[t.obj_idx],
                 &new_func_addrs,
             ) {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
-            binary[patch_fileoff + rel_off..patch_fileoff + rel_off + relocated.len()].copy_from_slice(&relocated);
+            binary[segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + relocated.len()]
+                .copy_from_slice(&relocated);
             if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
                 let tramp = match encode_trampoline(old_vmaddr, new_vmaddr, old_slot_size) {
                     Ok(b) => b,
@@ -1321,5 +1934,63 @@ mod tests {
         let outcome = patch_macho_arm64(&bin, &[helper_o.as_path()]).unwrap();
         assert!(matches!(outcome, PatchOutcome::Fallback(_)), "got {outcome:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patches_const_data_pointer_tables_for_both_dyld_info_and_chained_fixups() {
+        for (tag, minos) in [("dyldinfo", "-mmacosx-version-min=11.0"), ("chained", "-mmacosx-version-min=14.0")] {
+            let dir = temp_dir(&format!("constdata-{tag}"));
+            let main_c = dir.join("main.c");
+            let helper_c = dir.join("helper.c");
+            let main_o = dir.join("main.o");
+            let helper_o = dir.join("helper.o");
+            let bin = dir.join("app");
+
+            std::fs::write(
+                &main_c,
+                "#include <stdio.h>\nconst char* lookup(int idx);\nint main(void) { printf(\"%s|%s\\n\", lookup(0), lookup(1)); return 0; }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &helper_c,
+                "static const char* const TABLE[2] = { \"orig-a\", \"orig-b\" };\nconst char* lookup(int idx) { return TABLE[idx & 1]; }\n",
+            )
+            .unwrap();
+
+            run_ok(Command::new("cc").args(["-O0", minos, "-c"]).arg(&main_c).arg("-o").arg(&main_o));
+            run_ok(Command::new("cc").args(["-O0", minos, "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+            run_ok(
+                Command::new("cc")
+                    .args([minos, "-Wl,-headerpad,0x200"])
+                    .arg(&main_o)
+                    .arg(&helper_o)
+                    .arg("-o")
+                    .arg(&bin),
+            );
+            assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "orig-a|orig-b");
+
+            // Edit the __DATA,__const pointer table + add a local helper function pointer!
+            std::fs::write(
+                &helper_c,
+                "static const char* v2_tag(void) { return \"fn-v2\"; }\n\
+                 static const char* (*const FN_PTR)(void) = v2_tag;\n\
+                 static const char* const TABLE[2] = { \"patched-alpha-longer\", \"patched-beta-longer\" };\n\
+                 const char* lookup(int idx) { return idx == 0 ? TABLE[0] : FN_PTR(); }\n",
+            )
+            .unwrap();
+            run_ok(Command::new("cc").args(["-O0", minos, "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+
+            let outcome = patch_macho_arm64(&bin, &[helper_o.as_path()]).unwrap();
+            match outcome {
+                PatchOutcome::Patched(r) => {
+                    assert_eq!(r.functions_trampolined, 1, "tag={tag}");
+                    assert!(r.patch_segment_bytes >= 2 * PAGE_SIZE, "tag={tag} seg={}", r.patch_segment_bytes);
+                    assert!(r.code_signature_updated, "tag={tag}");
+                }
+                PatchOutcome::Fallback(reason) => panic!("tag={tag}: expected Patched, got Fallback: {reason}"),
+            }
+            assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "patched-alpha-longer|fn-v2");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

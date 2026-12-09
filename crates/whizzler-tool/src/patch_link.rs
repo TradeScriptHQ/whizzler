@@ -257,34 +257,33 @@ fn parse_ar_objects(data: &[u8]) -> Option<Vec<(String, &[u8])>> {
 
 /// Normalize a direct `.o` path into a stable key across incremental sessions:
 /// - `.../rustcXXXXXX/symbols.o` -> `"symbols.o"`
-/// - `<dir>/<crate>.<cgu>.<session>.rcgu.o` -> `<dir>/<crate>.<cgu>.rcgu.o`
-/// Keeps the parent directory and CGU hash so distinct crates/CGUs never collide,
-/// while ignoring rustc's ephemeral per-invocation session suffix.
+/// - `<dir>/<crate>.<cgu_hash>.<session_hash>.rcgu.o` -> `<dir>/<crate>.<cgu_hash>.rcgu.o`
+/// Non-incremental CGU names (`<crate>.<hash>-cgu.<idx>.rcgu.o`) keep their `<idx>` intact.
 fn direct_obj_key(path: &Path) -> String {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if fname == "symbols.o" {
         return "symbols.o".to_string();
     }
-    if let Some(stem) = fname.strip_suffix(".rcgu.o") {
-        let parts: Vec<&str> = stem.split('.').collect();
-        // Incremental CGU format: `<crate>.<cgu_hash>.<session_hash>.rcgu.o` (3+ dot parts).
-        if parts.len() >= 3 {
-            let stable = format!("{}.rcgu.o", parts[..parts.len() - 1].join("."));
-            return match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.join(stable).to_string_lossy().into_owned(),
-                _ => stable,
-            };
-        }
+    let stable = rlib_member_key(fname);
+    if stable != fname {
+        return match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(stable).to_string_lossy().into_owned(),
+            _ => stable,
+        };
     }
     path.to_string_lossy().into_owned()
 }
 
-/// Normalize an `.rlib` member `.o` name the same way (stripping ephemeral session token).
+/// Normalize an `.rlib` member `.o` name across incremental sessions:
+/// - Incremental CGU: `<crate>.<cgu_hash>.<session_hash>.rcgu.o` (3 dot parts, middle does NOT end
+///   with `-cgu`) -> `<crate>.<cgu_hash>.rcgu.o`.
+/// - Non-incremental CGU: `<crate>.<crate>.<hash>-cgu.<idx>.rcgu.o` (or `<crate>.<hash>-cgu.<idx>.rcgu.o`)
+///   keeps `<idx>` intact so multi-CGU crates never collide.
 fn rlib_member_key(name: &str) -> String {
     if let Some(stem) = name.strip_suffix(".rcgu.o") {
         let parts: Vec<&str> = stem.split('.').collect();
-        if parts.len() >= 3 {
-            return format!("{}.rcgu.o", parts[..parts.len() - 1].join("."));
+        if parts.len() == 3 && !parts[1].ends_with("-cgu") {
+            return format!("{}.{}.rcgu.o", parts[0], parts[1]);
         }
     }
     name.to_string()
@@ -688,11 +687,27 @@ pub fn run(args: &[String]) -> i32 {
                     }
                 }
 
-                if log_enabled() && (changed_paths.is_empty() || !all_hashed || changed_paths.len() > 32) {
+                if log_enabled() && (!all_hashed || changed_paths.len() > 32) {
                     eprintln!(
                         "[whizzler-patch-link] full link (all_hashed={all_hashed}, changed_o={})",
                         changed_paths.len()
                     );
+                }
+
+                // Zero changed `.o` files across all direct objects and target `.rlib`s:
+                // every linker input is byte-for-byte identical to the base snapshot, so
+                // cloning `prev_bin` directly skips `ld64` in <1ms.
+                if all_hashed && changed_paths.is_empty() {
+                    if cow_clone(&prev_bin, &p.output).is_ok() {
+                        if log_enabled() {
+                            eprintln!(
+                                "[whizzler-patch-link] unchanged {} in {:.1}ms (cloned snapshot, 0 changed .o)",
+                                p.output.display(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                        return 0;
+                    }
                 }
 
                 // Always patch onto a fresh clone of the unpatched base `prev_bin` and leave
@@ -978,8 +993,39 @@ mod tests {
         fs::write(&sysroot_rlib, b"").unwrap();
 
         let root = find_target_root(&out);
-        assert!(is_target_rlib(&target_rlib, root.as_deref()));
-        assert!(!is_target_rlib(&sysroot_rlib, root.as_deref()));
+        assert!(is_target_root_ok(&target_rlib, &sysroot_rlib, root.as_deref()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn is_target_root_ok(target_rlib: &Path, sysroot_rlib: &Path, root: Option<&Path>) -> bool {
+        is_target_rlib(target_rlib, root) && !is_target_rlib(sysroot_rlib, root)
+    }
+
+    #[test]
+    fn cgu_key_preserves_non_incremental_indices_and_strips_incremental_session() {
+        assert_eq!(
+            rlib_member_key("anyhow-8c9f.anyhow.7f7ffe-cgu.0.rcgu.o"),
+            "anyhow-8c9f.anyhow.7f7ffe-cgu.0.rcgu.o"
+        );
+        assert_eq!(
+            rlib_member_key("anyhow-8c9f.anyhow.7f7ffe-cgu.1.rcgu.o"),
+            "anyhow-8c9f.anyhow.7f7ffe-cgu.1.rcgu.o"
+        );
+        assert_eq!(
+            rlib_member_key("d.b0557599-cgu.0.rcgu.o"),
+            "d.b0557599-cgu.0.rcgu.o"
+        );
+        assert_eq!(
+            rlib_member_key("whizzle_desktop_lib-9988.02guplj461w5qp9474dq6x5lr.1ey808y.rcgu.o"),
+            "whizzle_desktop_lib-9988.02guplj461w5qp9474dq6x5lr.rcgu.o"
+        );
+        assert_eq!(
+            direct_obj_key(Path::new("/tmp/out/app.02guplj461w5.1ey808y.rcgu.o")),
+            "/tmp/out/app.02guplj461w5.rcgu.o"
+        );
+        assert_eq!(
+            direct_obj_key(Path::new("/tmp/out/app.b0557599-cgu.0.rcgu.o")),
+            "/tmp/out/app.b0557599-cgu.0.rcgu.o"
+        );
     }
 }
