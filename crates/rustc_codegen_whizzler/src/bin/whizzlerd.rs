@@ -193,6 +193,72 @@ impl CompileRequest {
     }
 }
 
+fn pruned_incr_dir(rlib: &str) -> PathBuf {
+    // Place pruned incremental state on fast internal NVMe rather than a potentially
+    // slow external target volume (`serialize_dep_graph` drops from ~6.3s to <1s).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in rlib.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let root = std::env::var_os("WHIZZLER_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".whizzler")))
+        .unwrap_or_else(std::env::temp_dir);
+    root.join("pruned-incr").join(format!("{h:016x}"))
+}
+
+/// Finalize any `s-*-working` incremental session directories under `incr_root`
+/// after `Callbacks::after_analysis` returns `Compilation::Stop` (which skips
+/// `rustc_interface`'s `Linker::link` -> `finalize_session_directory`).
+fn finalize_pruned_incr_sessions(incr_root: &std::path::Path) {
+    let Ok(crate_dirs) = std::fs::read_dir(incr_root) else {
+        return;
+    };
+    for crate_entry in crate_dirs.flatten() {
+        let crate_dir = crate_entry.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(&crate_dir) else {
+            continue;
+        };
+        let mut working = Vec::new();
+        let mut old_finalized = Vec::new();
+        for sess in sessions.flatten() {
+            let p = sess.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with("-working") && p.is_dir() {
+                working.push(p);
+            } else if name.starts_with("s-") && !name.ends_with(".lock") && p.is_dir() {
+                old_finalized.push(p);
+            }
+        }
+        if working.is_empty() {
+            continue;
+        }
+        // `rustc_incremental` expects a 25-char lowercase base-36 SVH suffix.
+        let mut newly_finalized = false;
+        for w in working {
+            let Some(name) = w.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let prefix = &name[..name.len() - "working".len()];
+            let finalized = crate_dir.join(format!("{prefix}0000000000000000000000000"));
+            if std::fs::rename(&w, &finalized).is_ok() {
+                newly_finalized = true;
+            }
+        }
+        if newly_finalized {
+            for old in old_finalized {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+        }
+    }
+}
+
 fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
     let is_hotpatch = req.patch_dir.is_some();
     let is_pruned = req.prune_untouched && !req.changed_files.is_empty();
@@ -255,13 +321,7 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
     if is_pruned {
         out.push("--cap-lints=allow".to_string());
         if let Some(ref rlib) = req.delta_rlib {
-            let rlib_p = std::path::Path::new(rlib);
-            let base = rlib_p
-                .ancestors()
-                .find(|a| a.file_name().is_some_and(|n| n == "debug" || n == "release"))
-                .or_else(|| rlib_p.parent())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let pruned_incr = base.join(".whizzler-delta").join("pruned-incr");
+            let pruned_incr = pruned_incr_dir(rlib);
             let _ = std::fs::create_dir_all(&pruned_incr);
             out.push(format!("-Cincremental={}", pruned_incr.display()));
         }
@@ -396,7 +456,16 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     match result {
-        Ok((Ok(()), None, delta_hit)) => (true, 0, elapsed_ms, delta_hit),
+        Ok((Ok(()), None, delta_hit)) => {
+            if delta_hit
+                && req.prune_untouched
+                && !req.changed_files.is_empty()
+                && let Some(ref rlib) = req.delta_rlib
+            {
+                finalize_pruned_incr_sessions(&pruned_incr_dir(rlib));
+            }
+            (true, 0, elapsed_ms, delta_hit)
+        }
         Ok((_, Some(_), _)) | Ok((Err(_), _, _)) => (false, 1, elapsed_ms, false),
         Err(_) => (false, 101, elapsed_ms, false),
     }

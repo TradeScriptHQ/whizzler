@@ -2449,6 +2449,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             k != "__WHIZZLER_COLD_TARGET"
                 && k != "WHIZZLER_FAST_EDIT_TRACE"
                 && k != "WHIZZLER_DELTA_TRACE"
+                && k != "WHIZZLER_PRUNE"
         }),
         cmd.get_envs()
             .filter(|(k, _)| *k != OsStr::new("__WHIZZLER_COLD_TARGET")),

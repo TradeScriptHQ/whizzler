@@ -798,12 +798,20 @@ pub fn try_fast_edit(
             Ok(PatchOutcome::Fallback(reason)) => {
                 let _ = fs::remove_file(&tmp_out);
                 remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                let _ = fs::write(
+                    delta_dir.join("last-fast-edit.log"),
+                    format!("patcher_fallback: {reason}\ncompile_ms={compile_ms:.1}\nroots={roots:?}\n"),
+                );
                 trace(&format!("miss: patcher fallback ({reason})"));
                 return None;
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_out);
                 remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                let _ = fs::write(
+                    delta_dir.join("last-fast-edit.log"),
+                    format!("patcher_error: {e}\ncompile_ms={compile_ms:.1}\nroots={roots:?}\n"),
+                );
                 trace(&format!("miss: patcher error ({e})"));
                 return None;
             }
