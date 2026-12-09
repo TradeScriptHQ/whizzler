@@ -24,11 +24,15 @@ use std::path::Path;
 use std::process::Command;
 
 use object::macho;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ObjectError;
+use crate::codesign;
 
 const PAGE_SIZE: u64 = 0x4000; // 16 KiB on Apple Silicon (arm64)
+/// Pre-reserved `__WHIZZLER_P` size (1 MiB) for `prepare_patchable_base` so
+/// subsequent edits never shift `__LINKEDIT` or change file size.
+pub const PREPARED_PATCH_SEG_SIZE: usize = 1024 * 1024;
 const ARM64_NOP: u32 = 0xD503_201F;
 const PATCH_SEGNAME: [u8; 16] = *b"__WHIZZLER_P\0\0\0\0";
 const PATCH_SECTNAME: [u8; 16] = *b"__patch\0\0\0\0\0\0\0\0\0";
@@ -101,11 +105,16 @@ fn cstr_from_fixed(bytes: &[u8]) -> &str {
 }
 
 fn cstr_at(buf: &[u8], off: usize) -> &str {
+    std::str::from_utf8(cstr_bytes_at(buf, off)).unwrap_or("")
+}
+
+#[inline]
+fn cstr_bytes_at(buf: &[u8], off: usize) -> &[u8] {
     let Some(slice) = buf.get(off..) else {
-        return "";
+        return b"";
     };
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    std::str::from_utf8(&slice[..end]).unwrap_or("")
+    &slice[..end]
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +167,13 @@ struct ExeInfo {
 }
 
 fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
+    parse_executable_needed(buf, None)
+}
+
+/// Parse Mach-O executable headers and symbol tables. When `needed_syms` is `Some`,
+/// only symbols in `needed_syms` allocate `String`s (avoiding ~500k heap allocations
+/// on 430 MB binaries while still computing exact `text_slots` sizes via sorted `u64`s).
+fn parse_executable_needed(buf: &[u8], needed_syms: Option<&FxHashSet<&[u8]>>) -> Result<ExeInfo, String> {
     if buf.len() < 32 {
         return Err("binary too small for mach_header_64".into());
     }
@@ -256,52 +272,77 @@ fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
     let text_sect = &sections[text_sect_idx];
     let text_sect_num = (text_sect_idx + 1) as u8;
 
-    // Parse LC_SYMTAB
+    // Parse LC_SYMTAB (zero-copy when `needed_syms` is provided)
     let mut sym_addrs = FxHashMap::default();
-    let mut sym_names_by_idx: Vec<String> = Vec::with_capacity(nsyms);
-    let mut text_syms: Vec<(u64, String)> = Vec::new();
+    let mut all_text_addrs: Vec<u64> = Vec::new();
+    let mut kept_text_syms: Vec<(u64, String)> = Vec::new();
 
     if nsyms > 0 && symoff + nsyms * 16 <= buf.len() && stroff + strsize <= buf.len() {
         for i in 0..nsyms {
             let off = symoff + i * 16;
-            let n_strx = rd_u32(buf, off)? as usize;
             let n_type = buf[off + 4];
+            if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
+                continue;
+            }
             let n_sect = buf[off + 5];
             let n_value = rd_u64(buf, off + 8)?;
-            let name = if n_strx < strsize { cstr_at(buf, stroff + n_strx).to_string() } else { String::new() };
-            if (n_type & macho::N_STAB) == 0 && (n_type & macho::N_TYPE) == macho::N_SECT && !name.is_empty() {
+            let in_text = n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_sect.addr + text_sect.size;
+            if in_text {
+                all_text_addrs.push(n_value);
+            }
+            let n_strx = rd_u32(buf, off)? as usize;
+            if n_strx >= strsize {
+                continue;
+            }
+            let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
+            if name_bytes.is_empty() {
+                continue;
+            }
+            if let Some(filter) = needed_syms
+                && !filter.contains(name_bytes)
+            {
+                continue;
+            }
+            if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+                let name = name_str.to_string();
                 sym_addrs.insert(name.clone(), n_value);
-                if n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_sect.addr + text_sect.size {
-                    text_syms.push((n_value, name.clone()));
+                if in_text {
+                    kept_text_syms.push((n_value, name));
                 }
             }
-            sym_names_by_idx.push(name);
         }
     }
 
-    // Compute slot sizes in __TEXT,__text by sorting defined symbols by address
-    text_syms.sort_by_key(|(addr, _)| *addr);
+    // Compute exact slot sizes in __TEXT,__text via sorted unique u64 addresses
+    all_text_addrs.sort_unstable();
+    all_text_addrs.dedup();
     let text_end = text_sect.addr + text_sect.size;
     let mut text_slots = FxHashMap::default();
-    for i in 0..text_syms.len() {
-        let (addr, ref name) = text_syms[i];
-        // Find next strictly greater address (handles aliased symbols at the same address)
-        let mut next_addr = text_end;
-        for &(a, _) in &text_syms[i + 1..] {
-            if a > addr {
-                next_addr = a;
-                break;
-            }
-        }
+    for (addr, name) in kept_text_syms {
+        let next_addr = match all_text_addrs.binary_search(&addr) {
+            Ok(idx) if idx + 1 < all_text_addrs.len() => all_text_addrs[idx + 1],
+            _ => text_end,
+        };
         let slot_size = (next_addr - addr) as usize;
         let fileoff = text_sect.offset as usize + (addr - text_sect.addr) as usize;
-        text_slots.insert(name.clone(), TextSlot { vmaddr: addr, fileoff, slot_size });
+        text_slots.insert(name, TextSlot { vmaddr: addr, fileoff, slot_size });
     }
 
     // Parse indirect symbol table for __TEXT,__stubs and __got (S_NON_LAZY_SYMBOL_POINTERS)
     let mut stub_addrs = FxHashMap::default();
     let mut got_addrs = FxHashMap::default();
-    if nindirectsyms > 0 && indirectsymoff + nindirectsyms * 4 <= buf.len() {
+    if nindirectsyms > 0 && indirectsymoff + nindirectsyms * 4 <= buf.len() && symoff + nsyms * 16 <= buf.len() {
+        let sym_name_bytes = |sym_idx: usize| -> Option<&[u8]> {
+            if sym_idx >= nsyms {
+                return None;
+            }
+            let n_strx = rd_u32(buf, symoff + sym_idx * 16).ok()? as usize;
+            if n_strx >= strsize {
+                return None;
+            }
+            let b = cstr_bytes_at(buf, stroff + n_strx);
+            (!b.is_empty()).then_some(b)
+        };
         for sect in &sections {
             let stype = sect.flags & macho::SECTION_TYPE;
             if stype == macho::S_SYMBOL_STUBS && sect.reserved2 > 0 {
@@ -313,10 +354,11 @@ fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
                         break;
                     }
                     let sym_idx = rd_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
-                    if let Some(name) = sym_names_by_idx.get(sym_idx)
-                        && !name.is_empty()
+                    if let Some(nb) = sym_name_bytes(sym_idx)
+                        && needed_syms.is_none_or(|f| f.contains(nb))
+                        && let Ok(name) = std::str::from_utf8(nb)
                     {
-                        stub_addrs.insert(name.clone(), sect.addr + (i as u64) * stride);
+                        stub_addrs.insert(name.to_string(), sect.addr + (i as u64) * stride);
                     }
                 }
             } else if stype == macho::S_NON_LAZY_SYMBOL_POINTERS {
@@ -327,10 +369,11 @@ fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
                         break;
                     }
                     let sym_idx = rd_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
-                    if let Some(name) = sym_names_by_idx.get(sym_idx)
-                        && !name.is_empty()
+                    if let Some(nb) = sym_name_bytes(sym_idx)
+                        && needed_syms.is_none_or(|f| f.contains(nb))
+                        && let Ok(name) = std::str::from_utf8(nb)
                     {
-                        got_addrs.insert(name.clone(), sect.addr + (i as u64) * 8);
+                        got_addrs.insert(name.to_string(), sect.addr + (i as u64) * 8);
                     }
                 }
             }
@@ -832,6 +875,32 @@ fn resolve_target_addr(
     Ok(signed as u64)
 }
 
+/// Encode a 12-byte PC-relative ARM64 jump (`ADRP X16, page; ADD X16, X16, pageoff; BR X16`)
+/// reaching any target within ±4 GiB with zero dyld rebases (100% ASLR-safe).
+fn encode_pc_relative_jump_x16(from_addr: u64, to_addr: u64) -> Result<[u8; 12], String> {
+    if (to_addr & 3) != 0 {
+        return Err(format!("unaligned PC-relative jump target {to_addr:#x}"));
+    }
+    let target_page = (to_addr & !0xFFF) as i128;
+    let pc_page = (from_addr & !0xFFF) as i128;
+    let page_delta = (target_page - pc_page) >> 12;
+    if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
+        return Err(format!("PC-relative jump target out of ±4 GiB range ({page_delta} pages)"));
+    }
+    let imm = (page_delta as u32) & 0x001F_FFFF;
+    let immlo = (imm & 3) << 29;
+    let immhi = ((imm >> 2) & 0x7_FFFF) << 5;
+    let adrp_x16 = 0x9000_0010u32 | immlo | immhi; // ADRP X16, #page_delta
+    let page_off = (to_addr & 0xFFF) as u32;
+    let add_x16 = 0x9100_0210u32 | (page_off << 10); // ADD X16, X16, #page_off
+    let br_x16 = 0xD61F_0200u32; // BR X16
+    let mut out = [0u8; 12];
+    out[0..4].copy_from_slice(&adrp_x16.to_le_bytes());
+    out[4..8].copy_from_slice(&add_x16.to_le_bytes());
+    out[8..12].copy_from_slice(&br_x16.to_le_bytes());
+    Ok(out)
+}
+
 struct BranchIslandPool<'a> {
     binary: &'a mut [u8],
     seg_fileoff: usize,
@@ -842,21 +911,21 @@ struct BranchIslandPool<'a> {
 }
 
 impl<'a> BranchIslandPool<'a> {
+    const ISLAND_SIZE: usize = 12;
+
     fn get_or_alloc(&mut self, target: u64) -> Result<u64, String> {
         if let Some(&addr) = self.islands.get(&target) {
             return Ok(addr);
         }
-        if self.cursor + 16 > self.end {
+        if self.cursor + Self::ISLAND_SIZE > self.end {
             return Err("branch island pool exhausted".into());
         }
         let rel = self.cursor;
-        self.cursor += 16;
-        let off = self.seg_fileoff + rel;
-        // `LDR X16, .+8; BR X16; .quad target`
-        wr_u32(self.binary, off, 0x5800_0050);
-        wr_u32(self.binary, off + 4, 0xD61F_0200);
-        wr_u64(self.binary, off + 8, target);
         let vmaddr = self.seg_vmaddr + rel as u64;
+        let bytes = encode_pc_relative_jump_x16(vmaddr, target)?;
+        self.cursor += Self::ISLAND_SIZE;
+        let off = self.seg_fileoff + rel;
+        self.binary[off..off + Self::ISLAND_SIZE].copy_from_slice(&bytes);
         self.islands.insert(target, vmaddr);
         Ok(vmaddr)
     }
@@ -974,13 +1043,8 @@ fn encode_trampoline(from_addr: u64, to_addr: u64, slot_size: usize) -> Result<V
         let b_insn = 0x1400_0000 | imm26; // `B <imm26>`
         return Ok(b_insn.to_le_bytes().to_vec());
     }
-    if slot_size >= 16 {
-        // `LDR X16, #8; BR X16; .quad to_addr`
-        let mut out = Vec::with_capacity(16);
-        out.extend_from_slice(&0x5800_0050u32.to_le_bytes()); // LDR X16, .+8
-        out.extend_from_slice(&0xD61F_0200u32.to_le_bytes()); // BR X16
-        out.extend_from_slice(&to_addr.to_le_bytes());
-        return Ok(out);
+    if slot_size >= 12 {
+        return Ok(encode_pc_relative_jump_x16(from_addr, to_addr)?.to_vec());
     }
     Err(format!("function slot too small ({slot_size} bytes) for trampoline from {from_addr:#x} to {to_addr:#x}"))
 }
@@ -1488,6 +1552,517 @@ fn apply_const_data_rebases(
 }
 
 // ---------------------------------------------------------------------------
+// Zero-copy mmap + incremental LC_CODE_SIGNATURE fast path
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+struct MmapRo {
+    ptr: *const u8,
+    len: usize,
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl MmapRo {
+    fn open(path: &Path) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        const PROT_READ: i32 = 0x1;
+        const MAP_PRIVATE: i32 = 0x0002;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut core::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut core::ffi::c_void;
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len() as usize;
+        if len < 32 {
+            return Err("binary too small to mmap".into());
+        }
+        // SAFETY: fd is valid, len > 0, MAP_PRIVATE read-only mapping.
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr as isize == -1 {
+            return Err(format!("mmap {} failed: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            len,
+            _file: file,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: mapping is valid for `self.len` bytes until Drop.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapRo {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+        }
+        // SAFETY: `self.ptr` and `self.len` came directly from `mmap`.
+        unsafe {
+            munmap(self.ptr as *mut core::ffi::c_void, self.len);
+        }
+    }
+}
+
+fn collect_needed_syms<'a>(
+    parsed_objs: &'a [ParsedObject],
+    required_roots: &'a [&'a str],
+    owned_alt: &'a [String],
+) -> FxHashSet<&'a [u8]> {
+    let mut set: FxHashSet<&'a [u8]> = FxHashSet::default();
+    for obj in parsed_objs {
+        for f in &obj.funcs {
+            set.insert(f.name.as_bytes());
+            for r in &f.relocs {
+                match &r.target {
+                    ObjRelocTarget::Symbol(s) | ObjRelocTarget::LocalText(s) => {
+                        set.insert(s.as_bytes());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for csect in &obj.const_data_sects {
+            for dr in &csect.relocs {
+                match &dr.target {
+                    ObjRelocTarget::Symbol(s) | ObjRelocTarget::LocalText(s) => {
+                        set.insert(s.as_bytes());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for &r in required_roots {
+        if !r.is_empty() {
+            set.insert(r.as_bytes());
+            if let Some(stripped) = r.strip_prefix('_') {
+                set.insert(stripped.as_bytes());
+            }
+        }
+    }
+    for alt in owned_alt {
+        set.insert(alt.as_bytes());
+    }
+    set
+}
+
+/// Lazily prepare a signed base executable (`dst_prepared`) containing a pre-reserved
+/// 1 MiB zero-filled `__WHIZZLER_P` segment before `__LINKEDIT`.
+///
+/// Subsequent patches clone `dst_prepared` via APFS `clonefile` and patch in-place via
+/// `MAP_SHARED` `mmap` + incremental `LC_CODE_SIGNATURE` SHA-256 page updates without
+/// shifting `__LINKEDIT` or spawning `/usr/bin/codesign`.
+pub fn prepare_patchable_base(src_binary: &Path, dst_prepared: &Path) -> Result<bool, ObjectError> {
+    let mut binary = std::fs::read(src_binary)
+        .map_err(|e| ObjectError(format!("read {}: {e}", src_binary.display())))?;
+    let exe = match parse_executable(&binary) {
+        Ok(info) => info,
+        Err(_) => return Ok(false),
+    };
+    if exe.existing_patch_seg_idx.is_none()
+        && ensure_patch_segments(&mut binary, &exe, PREPARED_PATCH_SEG_SIZE, 0).is_err()
+    {
+        return Ok(false);
+    }
+
+    let tmp_path = dst_prepared.with_extension(format!("preparing-{}", std::process::id()));
+    std::fs::write(&tmp_path, &binary)
+        .map_err(|e| ObjectError(format!("write {}: {e}", tmp_path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(src_binary) {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        } else {
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    if cfg!(target_os = "macos") {
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&tmp_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Ok(false);
+        }
+    }
+
+    std::fs::rename(&tmp_path, dst_prepared).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        ObjectError(format!("rename {} -> {}: {e}", tmp_path.display(), dst_prepared.display()))
+    })?;
+    Ok(true)
+}
+
+/// Fast-path in-place `MAP_SHARED` `mmap` patcher + incremental `LC_CODE_SIGNATURE`
+/// SHA-256 updater. Mutates `binary_path` ONLY after every symbol, relocation,
+/// trampoline, branch island, and `CodeDirectory` check succeeds.
+///
+/// Returns:
+/// - `Ok(Some(outcome))` if the fast path handled the patch (or hit a definitive `Fallback`)
+/// - `Ok(None)` to fall through cleanly to the full-buffer + `/usr/bin/codesign` path
+#[cfg(unix)]
+fn cow_clone_for_mmap(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const core::ffi::c_char, dst: *const core::ffi::c_char, flags: u32) -> i32;
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            let _ = std::fs::remove_file(dst);
+            // SAFETY: both paths are NUL-terminated C strings.
+            if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dst);
+    std::fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
+}
+
+#[cfg(unix)]
+fn try_patch_mmap_in_place(
+    binary_path: &Path,
+    parsed_objs: &[ParsedObject],
+    required_roots: &[&str],
+    needed_syms: &FxHashSet<&[u8]>,
+) -> Result<Option<PatchOutcome>, ObjectError> {
+    // Any __DATA,__const rebase requires growing __LINKEDIT; let the full-buffer path handle it.
+    if parsed_objs.iter().any(|o| !o.const_data_sects.is_empty()) {
+        return Ok(None);
+    }
+
+    // Read-only MAP_PRIVATE mmap of `binary_path` for zero-copy symtab/CodeDirectory parsing.
+    let Ok(mmap) = MmapRo::open(binary_path) else {
+        return Ok(None);
+    };
+
+    let code_dirs = if cfg!(target_os = "macos") {
+        match codesign::parse_code_directories(mmap.as_slice()) {
+            Ok(d) => d,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let exe = match parse_executable_needed(mmap.as_slice(), Some(needed_syms)) {
+        Ok(info) => info,
+        Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
+    };
+
+    for &root in required_roots {
+        if root.is_empty() {
+            continue;
+        }
+        let found = exe.text_slots.contains_key(root)
+            || exe.text_slots.contains_key(&format!("_{root}"))
+            || root.strip_prefix('_').is_some_and(|s| exe.text_slots.contains_key(s));
+        if !found {
+            return Ok(Some(PatchOutcome::Fallback(format!(
+                "required delta root `{root}` not in executable __TEXT,__text"
+            ))));
+        }
+    }
+
+    struct PendingInPlace {
+        fileoff: usize,
+        bytes: Vec<u8>,
+    }
+    struct PendingPlaced {
+        obj_idx: usize,
+        func_idx: usize,
+        trampoline_from: Option<(u64, usize, usize)>,
+    }
+
+    let has_new_funcs = parsed_objs
+        .iter()
+        .any(|obj| obj.funcs.iter().any(|f| !exe.text_slots.contains_key(&f.name)));
+
+    let mut unchanged = 0usize;
+    let mut in_place_patches: Vec<PendingInPlace> = Vec::new();
+    let mut placed: Vec<PendingPlaced> = Vec::new();
+    let empty_rodata = FxHashMap::default();
+    let empty_new_funcs = FxHashMap::default();
+
+    for (obj_idx, obj) in parsed_objs.iter().enumerate() {
+        for (func_idx, func) in obj.funcs.iter().enumerate() {
+            let Some(slot) = exe.text_slots.get(&func.name) else {
+                placed.push(PendingPlaced {
+                    obj_idx,
+                    func_idx,
+                    trampoline_from: None,
+                });
+                continue;
+            };
+
+            if !func.uses_local_rodata
+                && !func.uses_local_const_data
+                && !has_new_funcs
+                && func.code.len() <= slot.slot_size
+            {
+                let mut relocated = func.code.clone();
+                if let Err(reason) = apply_arm64_relocs(
+                    &mut relocated,
+                    slot.vmaddr,
+                    &func.relocs,
+                    &exe,
+                    &empty_rodata,
+                    &empty_rodata,
+                    &empty_new_funcs,
+                    None,
+                ) {
+                    return Ok(Some(PatchOutcome::Fallback(format!("{}: {reason}", func.name))));
+                }
+                let existing = &mmap.as_slice()[slot.fileoff..slot.fileoff + relocated.len()];
+                if existing == relocated.as_slice() {
+                    unchanged += 1;
+                    continue;
+                }
+                in_place_patches.push(PendingInPlace {
+                    fileoff: slot.fileoff,
+                    bytes: relocated,
+                });
+            } else {
+                placed.push(PendingPlaced {
+                    obj_idx,
+                    func_idx,
+                    trampoline_from: Some((slot.vmaddr, slot.fileoff, slot.slot_size)),
+                });
+            }
+        }
+    }
+
+    if in_place_patches.is_empty() && placed.is_empty() {
+        return Ok(Some(PatchOutcome::Patched(PatchReport {
+            functions_unchanged: unchanged,
+            functions_patched_in_place: 0,
+            functions_trampolined: 0,
+            patch_segment_bytes: 0,
+            code_signature_updated: false,
+        })));
+    }
+
+    // Prepare all __WHIZZLER_P bytes + trampolines in memory BEFORE mutating mmap!
+    let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
+    let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut patch_segment_bytes = 0u64;
+
+    if !placed.is_empty() {
+        let Some(pidx) = exe.existing_patch_seg_idx else {
+            // Base binary doesn't have pre-reserved __WHIZZLER_P yet -> full-buffer path.
+            return Ok(None);
+        };
+        let pseg = &exe.segments[pidx];
+        let seg_vmaddr = pseg.vmaddr;
+        let seg_fileoff = pseg.fileoff as usize;
+        let seg_filesize = pseg.filesize as usize;
+
+        let mut code_cursor = 0usize;
+        let mut rodata_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
+        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
+        for t in &placed {
+            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_rodata {
+                needed_rodata[t.obj_idx] = true;
+            }
+        }
+        for (obj_idx, needed) in needed_rodata.iter().enumerate() {
+            if *needed {
+                for rsect in &parsed_objs[obj_idx].rodata_sects {
+                    code_cursor = align_up(code_cursor as u64, 16) as usize;
+                    rodata_offsets[obj_idx].insert(rsect.sect_idx, code_cursor);
+                    code_cursor += rsect.bytes.len();
+                }
+            }
+        }
+        let mut func_offsets = Vec::with_capacity(placed.len());
+        for t in &placed {
+            code_cursor = align_up(code_cursor as u64, 4) as usize;
+            func_offsets.push(code_cursor);
+            code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
+        }
+        let max_branch_islands: usize = placed
+            .iter()
+            .map(|t| {
+                parsed_objs[t.obj_idx].funcs[t.func_idx]
+                    .relocs
+                    .iter()
+                    .filter(|r| r.r_type == macho::ARM64_RELOC_BRANCH26)
+                    .count()
+            })
+            .sum();
+        let island_start = align_up(code_cursor as u64, 8) as usize;
+        let island_end = island_start + max_branch_islands * 16;
+        if island_end > seg_filesize {
+            // Pre-reserved __WHIZZLER_P is too small -> fall through to full-buffer path.
+            return Ok(None);
+        }
+        patch_segment_bytes = align_up(island_end as u64, PAGE_SIZE).min(pseg.filesize);
+
+        let mut seg_buf = vec![0u8; island_end];
+        let mut rodata_addrs: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); parsed_objs.len()];
+        for (obj_idx, needed) in needed_rodata.iter().enumerate() {
+            if *needed {
+                for rsect in &parsed_objs[obj_idx].rodata_sects {
+                    let rel_off = rodata_offsets[obj_idx][&rsect.sect_idx];
+                    seg_buf[rel_off..rel_off + rsect.bytes.len()].copy_from_slice(&rsect.bytes);
+                    rodata_addrs[obj_idx].insert(rsect.sect_idx, seg_vmaddr + rel_off as u64);
+                }
+            }
+        }
+
+        let mut new_func_addrs: FxHashMap<String, u64> = FxHashMap::default();
+        for (idx, t) in placed.iter().enumerate() {
+            let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
+            if t.trampoline_from.is_none() {
+                new_func_addrs.insert(func.name.clone(), seg_vmaddr + func_offsets[idx] as u64);
+            }
+        }
+
+        let mut island_pool = BranchIslandPool {
+            binary: &mut seg_buf,
+            seg_fileoff: 0,
+            seg_vmaddr,
+            cursor: island_start,
+            end: island_end,
+            islands: FxHashMap::default(),
+        };
+
+        for (idx, t) in placed.iter().enumerate() {
+            let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
+            let rel_off = func_offsets[idx];
+            let new_vmaddr = seg_vmaddr + rel_off as u64;
+            let mut relocated = func.code.clone();
+            if let Err(reason) = apply_arm64_relocs(
+                &mut relocated,
+                new_vmaddr,
+                &func.relocs,
+                &exe,
+                &rodata_addrs[t.obj_idx],
+                &empty_rodata,
+                &new_func_addrs,
+                Some(&mut island_pool),
+            ) {
+                return Ok(Some(PatchOutcome::Fallback(format!("{}: {reason}", func.name))));
+            }
+            island_pool.binary[rel_off..rel_off + relocated.len()].copy_from_slice(&relocated);
+            if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
+                let tramp = match encode_trampoline(old_vmaddr, new_vmaddr, old_slot_size) {
+                    Ok(b) => b,
+                    Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
+                };
+                trampolines.push((old_fileoff, tramp));
+            }
+        }
+        let used_len = island_pool.cursor;
+        seg_buf.truncate(used_len);
+        patch_seg_write = Some((seg_fileoff, seg_buf));
+    }
+
+    // All relocations & trampolines succeeded! Now APFS-clone `binary_path` to a fresh inode,
+    // pwrite ONLY the dirty byte ranges synchronously, incrementally update the dirty 4 KiB
+    // page hashes in LC_CODE_SIGNATURE, and atomically rename onto `binary_path`.
+    drop(mmap);
+    let tmp_path = binary_path.with_extension(format!("whizzler-mmap-{}", std::process::id()));
+    if cow_clone_for_mmap(binary_path, &tmp_path).is_err() {
+        return Ok(None);
+    }
+    struct RemoveOnDrop(std::path::PathBuf, bool);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut guard = RemoveOnDrop(tmp_path.clone(), true);
+
+    use std::os::unix::fs::FileExt;
+    let out_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| ObjectError(format!("open {}: {e}", tmp_path.display())))?;
+
+    let mut dirty_ranges: Vec<(usize, usize)> = Vec::new();
+    for p in &in_place_patches {
+        out_file
+            .write_all_at(&p.bytes, p.fileoff as u64)
+            .map_err(|e| ObjectError(format!("pwrite in-place: {e}")))?;
+        dirty_ranges.push((p.fileoff, p.bytes.len()));
+    }
+    if let Some((seg_off, seg_bytes)) = patch_seg_write {
+        out_file
+            .write_all_at(&seg_bytes, seg_off as u64)
+            .map_err(|e| ObjectError(format!("pwrite __WHIZZLER_P: {e}")))?;
+        dirty_ranges.push((seg_off, seg_bytes.len()));
+    }
+    let trampolined_count = trampolines.len();
+    for (off, tramp) in trampolines {
+        out_file
+            .write_all_at(&tramp, off as u64)
+            .map_err(|e| ObjectError(format!("pwrite trampoline: {e}")))?;
+        dirty_ranges.push((off, tramp.len()));
+    }
+
+    let mut code_signature_updated = false;
+    if cfg!(target_os = "macos") {
+        if let Err(reason) = codesign::update_dirty_pages_file(&out_file, &code_dirs, &dirty_ranges) {
+            return Ok(Some(PatchOutcome::Fallback(reason)));
+        }
+        code_signature_updated = true;
+    }
+
+    drop(out_file);
+    std::fs::rename(&tmp_path, binary_path)
+        .map_err(|e| ObjectError(format!("rename {} -> {}: {e}", tmp_path.display(), binary_path.display())))?;
+    guard.1 = false;
+
+    Ok(Some(PatchOutcome::Patched(PatchReport {
+        functions_unchanged: unchanged,
+        functions_patched_in_place: in_place_patches.len(),
+        functions_trampolined: trampolined_count,
+        patch_segment_bytes,
+        code_signature_updated,
+    })))
+}
+
+// ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
 
@@ -1512,10 +2087,36 @@ pub fn patch_macho_arm64_with_roots(
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
     }
 
+    // Parse all changed .o files first (tiny & fail-closed)
+    let mut parsed_objs = Vec::with_capacity(changed_objects.len());
+    for obj_path in changed_objects {
+        let obj_bytes = match std::fs::read(obj_path) {
+            Ok(b) => b,
+            Err(e) => return Ok(PatchOutcome::Fallback(format!("read {}: {e}", obj_path.display()))),
+        };
+        match parse_object_file(&obj_bytes) {
+            Ok(p) => parsed_objs.push(p),
+            Err(reason) => return Ok(PatchOutcome::Fallback(format!("{}: {reason}", obj_path.display()))),
+        }
+    }
+
+    let alt_roots: Vec<String> = required_roots
+        .iter()
+        .filter(|r| !r.is_empty() && !r.starts_with('_'))
+        .map(|r| format!("_{r}"))
+        .collect();
+    let needed_syms = collect_needed_syms(&parsed_objs, required_roots, &alt_roots);
+
+    // Fast path: zero-copy MAP_SHARED mmap + incremental LC_CODE_SIGNATURE SHA-256 page updates.
+    #[cfg(unix)]
+    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, required_roots, &needed_syms)? {
+        return Ok(outcome);
+    }
+
     let mut binary = std::fs::read(binary_path)
         .map_err(|e| ObjectError(format!("read {}: {e}", binary_path.display())))?;
 
-    let exe = match parse_executable(&binary) {
+    let exe = match parse_executable_needed(&binary, Some(&needed_syms)) {
         Ok(info) => info,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
@@ -1530,19 +2131,6 @@ pub fn patch_macho_arm64_with_roots(
             return Ok(PatchOutcome::Fallback(format!(
                 "required delta root `{root}` not in executable __TEXT,__text"
             )));
-        }
-    }
-
-    // Parse all changed .o files first (fail-closed)
-    let mut parsed_objs = Vec::with_capacity(changed_objects.len());
-    for obj_path in changed_objects {
-        let obj_bytes = match std::fs::read(obj_path) {
-            Ok(b) => b,
-            Err(e) => return Ok(PatchOutcome::Fallback(format!("read {}: {e}", obj_path.display()))),
-        };
-        match parse_object_file(&obj_bytes) {
-            Ok(p) => parsed_objs.push(p),
-            Err(reason) => return Ok(PatchOutcome::Fallback(format!("{}: {reason}", obj_path.display()))),
         }
     }
 
@@ -1683,7 +2271,7 @@ pub fn patch_macho_arm64_with_roots(
             func_offsets.push(code_cursor);
             code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
         }
-        // Reserve 16-byte ARM64 branch islands for BRANCH26 targets > ±128 MiB away
+        // Reserve 12-byte PC-relative ARM64 branch islands for BRANCH26 targets > ±128 MiB away
         // (common in large >128 MiB debug binaries like Whizzle Desktop).
         let max_branch_islands: usize = placed
             .iter()
@@ -1695,8 +2283,8 @@ pub fn patch_macho_arm64_with_roots(
                     .count()
             })
             .sum();
-        let island_start = align_up(code_cursor as u64, 8) as usize;
-        let island_end = island_start + max_branch_islands * 16;
+        let island_start = align_up(code_cursor as u64, 4) as usize;
+        let island_end = island_start + max_branch_islands * BranchIslandPool::ISLAND_SIZE;
         code_cursor = island_end;
 
         let segs = match ensure_patch_segments(&mut binary, &exe, code_cursor, data_cursor) {
@@ -2089,6 +2677,68 @@ mod tests {
     }
 
     #[test]
+    fn prepared_mmap_patch_updates_codesign_incrementally_and_passes_strict_verify() {
+        let dir = temp_dir("mmap-codesign");
+        let main_c = dir.join("main.c");
+        let helper_c = dir.join("helper.c");
+        let main_o = dir.join("main.o");
+        let helper_o = dir.join("helper.o");
+        let bin = dir.join("app");
+        let prep = dir.join("app.prepared");
+        let patched = dir.join("app.patched");
+
+        std::fs::write(
+            &main_c,
+            "#include <stdio.h>\nconst char* msg(void);\nint main(void) { puts(msg()); return 0; }\n",
+        )
+        .unwrap();
+        std::fs::write(&helper_c, "const char* msg(void) { return \"v1\"; }\n").unwrap();
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&main_c).arg("-o").arg(&main_o));
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+        run_ok(
+            Command::new("cc")
+                .arg("-Wl,-headerpad,0x200")
+                .arg(&main_o)
+                .arg(&helper_o)
+                .arg("-o")
+                .arg(&bin),
+        );
+        assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "v1");
+
+        // Lazily prepare 1 MiB __WHIZZLER_P + one-time codesign
+        assert!(prepare_patchable_base(&bin, &prep).unwrap());
+        let prep_len = std::fs::metadata(&prep).unwrap().len();
+
+        // Grow helper function with a new cstring so it must trampoline into __WHIZZLER_P
+        std::fs::write(
+            &helper_c,
+            "const char* msg(void) { return \"v2-mmap-incremental-codesign-verified\"; }\n",
+        )
+        .unwrap();
+        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+
+        // Copy prepared base to fresh inode and patch in-place via mmap + incremental CodeDirectory
+        std::fs::copy(&prep, &patched).unwrap();
+        let outcome = patch_macho_arm64_with_roots(&patched, &[helper_o.as_path()], &["msg"]).unwrap();
+        match outcome {
+            PatchOutcome::Patched(r) => {
+                assert_eq!(r.functions_trampolined, 1);
+                assert!(r.code_signature_updated);
+            }
+            PatchOutcome::Fallback(reason) => panic!("expected mmap Patched, got Fallback: {reason}"),
+        }
+        // File size must be unchanged (zero __LINKEDIT shift)
+        assert_eq!(std::fs::metadata(&patched).unwrap().len(), prep_len);
+        // Apple's strict codesign verifier AND Apple Silicon AMFI execution must both accept it!
+        run_ok(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&patched));
+        assert_eq!(
+            run_ok(&mut Command::new(&patched)).trim(),
+            "v2-mmap-incremental-codesign-verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn patches_const_data_pointer_tables_for_both_dyld_info_and_chained_fixups() {
         for (tag, minos) in [("dyldinfo", "-mmacosx-version-min=11.0"), ("chained", "-mmacosx-version-min=14.0")] {
             let dir = temp_dir(&format!("constdata-{tag}"));
@@ -2144,5 +2794,43 @@ mod tests {
             assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "patched-alpha-longer|fn-v2");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn pc_relative_branch_island_and_trampoline_encoding() {
+        // Verify exact ADRP X16 + ADD X16 + BR X16 decoding for both positive and negative
+        // >128 MiB jumps (matching Whizzle Desktop's -161.8 MB jump distance).
+        for (from, to) in [
+            (0x1_09a5_1234u64, 0x1_0000_0458u64), // -161.8 MB backward
+            (0x1_0000_0458u64, 0x1_09a5_1234u64), // +161.8 MB forward
+            (0x1_0000_0000u64, 0x1_ffff_fffcu64), // near +4 GiB limit
+        ] {
+            let bytes = encode_pc_relative_jump_x16(from, to).expect("within ±4 GiB");
+            let adrp = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let add = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let br = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+
+            assert_eq!(adrp & 0x9F00_001F, 0x9000_0010, "ADRP X16");
+            assert_eq!(add & 0xFFC0_03FF, 0x9100_0210, "ADD X16, X16, #imm12");
+            assert_eq!(br, 0xD61F_0200, "BR X16");
+
+            // Decode PC-relative target under an arbitrary ASLR slide!
+            let slide = 0x0000_0002_489c_0000u64;
+            let immlo = (adrp >> 29) & 3;
+            let immhi = (adrp >> 5) & 0x7_FFFF;
+            let raw_imm21 = (immhi << 2) | immlo;
+            let signed_pages = (((raw_imm21 as i32) << 11) >> 11) as i64;
+            let page_off = ((add >> 10) & 0xFFF) as u64;
+            let computed = (((from + slide) & !0xFFF) as i64 + (signed_pages << 12)) as u64 + page_off;
+            assert_eq!(computed, to + slide, "ASLR-slid target mismatch");
+
+            // Verify encode_trampoline uses the 12-byte PC-relative form when >128 MiB
+            let tramp = encode_trampoline(from, to, 12).expect("12-byte trampoline");
+            assert_eq!(tramp.as_slice(), &bytes);
+            assert!(encode_trampoline(from, to, 8).is_err(), "fail closed when slot < 12B");
+        }
+
+        // Fail closed beyond ±4 GiB
+        assert!(encode_pc_relative_jump_x16(0x1_0000_0000, 0x2_0000_0000).is_err());
     }
 }

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, UNIX_EPOCH};
 
-use whizzler_object::patch::{PatchOutcome, patch_macho_arm64_with_roots};
+use whizzler_object::patch::{PatchOutcome, patch_macho_arm64_with_roots, prepare_patchable_base};
 
 use crate::sha256::Sha256;
 
@@ -647,6 +647,8 @@ pub fn run(args: &[String]) -> i32 {
         && !p.objects.is_empty()
     {
         let prev_bin = prev_binary_path(&p.output);
+        let prep_bin = prev_bin.with_extension("prev.prepared");
+        let _ = fs::remove_file(&prep_bin);
         let mpath = manifest_path(&p.output);
         if !prev_bin.is_file() {
             if log_enabled() {
@@ -811,36 +813,59 @@ pub fn run(args: &[String]) -> i32 {
                     }
                 }
 
-                // Always patch onto a fresh clone of the unpatched base `prev_bin` and leave
-                // `prev_bin` + `mpath` untouched so multi-edit sessions across different CGUs
-                // never wipe earlier edits' `__WHIZZLER_P` trampolines.
+                // Always patch onto a fresh APFS clonefile inode of the prepared base
+                // (`prev_bin.prepared`, lazily created on edit 1 with a pre-reserved 1 MiB
+                // `__WHIZZLER_P` segment) so edits 2..N patch in-place via `mmap` + incremental
+                // `LC_CODE_SIGNATURE` re-hashing without shifting `__LINKEDIT` or hitting stale
+                // macOS AMFI vnode csblob caches.
                 if all_hashed && !changed_paths.is_empty() && changed_paths.len() <= 32 {
-                    if cow_clone(&prev_bin, &p.output).is_ok() {
+                    let prep_bin = prev_bin.with_extension("prev.prepared");
+                    if !prep_bin.is_file() {
+                        let _ = prepare_patchable_base(&prev_bin, &prep_bin);
+                    }
+                    let base_bin = if prep_bin.is_file() { &prep_bin } else { &prev_bin };
+                    let used_prep = prep_bin.is_file();
+                    let tmp_out = p.output.with_extension(format!("whizzler-patch-{}", std::process::id()));
+                    if cow_clone(base_bin, &tmp_out).is_ok() {
                         let refs: Vec<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
                         let root_refs: Vec<&str> = required_roots.iter().map(String::as_str).collect();
-                        match patch_macho_arm64_with_roots(&p.output, &refs, &root_refs) {
+                        let t_patch = Instant::now();
+                        let mut outcome = patch_macho_arm64_with_roots(&tmp_out, &refs, &root_refs);
+                        // If the prepared base fell back (e.g. __DATA,__const needs __WHIZZLER_D
+                        // or >1 MiB __WHIZZLER_P), retry once on the clean unpatched `prev_bin`.
+                        if used_prep && matches!(outcome, Ok(PatchOutcome::Fallback(_))) {
+                            let _ = fs::remove_file(&tmp_out);
+                            if cow_clone(&prev_bin, &tmp_out).is_ok() {
+                                outcome = patch_macho_arm64_with_roots(&tmp_out, &refs, &root_refs);
+                            }
+                        }
+                        let patch_ms = t_patch.elapsed().as_secs_f64() * 1000.0;
+                        match outcome {
                             Ok(PatchOutcome::Patched(report)) => {
-                                if log_enabled() {
-                                    eprintln!(
-                                        "[whizzler-patch-link] patched {} in {:.1}ms (unchanged={}, in_place={}, trampolined={}, seg={}B)",
-                                        p.output.display(),
-                                        t0.elapsed().as_secs_f64() * 1000.0,
-                                        report.functions_unchanged,
-                                        report.functions_patched_in_place,
-                                        report.functions_trampolined,
-                                        report.patch_segment_bytes,
-                                    );
+                                if fs::rename(&tmp_out, &p.output).is_ok() {
+                                    if log_enabled() {
+                                        eprintln!(
+                                            "[whizzler-patch-link] patched {} in {:.1}ms (patch={patch_ms:.1}ms, unchanged={}, in_place={}, trampolined={}, seg={}B)",
+                                            p.output.display(),
+                                            t0.elapsed().as_secs_f64() * 1000.0,
+                                            report.functions_unchanged,
+                                            report.functions_patched_in_place,
+                                            report.functions_trampolined,
+                                            report.patch_segment_bytes,
+                                        );
+                                    }
+                                    return 0;
                                 }
-                                return 0;
+                                let _ = fs::remove_file(&tmp_out);
                             }
                             Ok(PatchOutcome::Fallback(reason)) => {
-                                let _ = fs::remove_file(&p.output);
+                                let _ = fs::remove_file(&tmp_out);
                                 if log_enabled() {
                                     eprintln!("[whizzler-patch-link] fallback to ld64 ({reason})");
                                 }
                             }
                             Err(e) => {
-                                let _ = fs::remove_file(&p.output);
+                                let _ = fs::remove_file(&tmp_out);
                                 if log_enabled() {
                                     eprintln!("[whizzler-patch-link] fallback on error ({e})");
                                 }
@@ -868,6 +893,8 @@ pub fn run(args: &[String]) -> i32 {
         && p.output.is_file()
     {
         let prev_bin = prev_binary_path(&p.output);
+        let prep_bin = prev_bin.with_extension("prev.prepared");
+        let _ = fs::remove_file(&prep_bin);
         let mpath = manifest_path(&p.output);
         // Index all `.o` and `target/` `.rlib` inputs BEFORE touching `prev_bin` or `mpath`
         // so a failed index can never leave `prev_bin` and `mpath` desynced.

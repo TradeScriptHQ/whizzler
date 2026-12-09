@@ -12,6 +12,7 @@
 use whizzler_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Triple};
 use whizzler_ir::{FuncId, ModuleDecls};
 
+mod codesign;
 mod dwarf;
 mod elf;
 mod fold;
