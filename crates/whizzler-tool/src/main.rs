@@ -15,6 +15,8 @@
 //! whizzler timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! ```
 
+#[cfg(unix)]
+mod build_script_cache;
 mod clean;
 mod daemon;
 mod doctor;
@@ -134,6 +136,11 @@ fn main() -> ExitCode {
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
+    // Build-script execution cache wrapper (`build_script_*` binaries delegate here).
+    #[cfg(unix)]
+    if argv.first().map(String::as_str) == Some("--whizzler-build-script") {
+        return child_exit_code(build_script_cache::run(&argv[1..]));
+    }
     // When rustc invokes us as `-Clinker=<whizzler>` for in-place Mach-O patching (M4).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if std::env::var_os("__WHIZZLER_LINKER").is_some()

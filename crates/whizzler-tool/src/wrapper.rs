@@ -3347,6 +3347,12 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let depinfo = inv.emit.contains(&"dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
+    #[cfg(unix)]
+    let build_script_bin = (!ctx.no_store
+        && inv.crate_name.starts_with("build_script_")
+        && inv.crate_types.contains(&"bin")
+        && inv.emit.contains(&"link"))
+    .then(|| (inv.out_dir.join(inv.output_stem()), ctx.store_root.clone()));
     let apple = inv.target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
     // `whizzler timings`: one line per unit, written when it is done.
     let timed = crate::timings::enabled().then(|| {
@@ -3356,6 +3362,10 @@ pub fn run(args: &[String]) -> i32 {
     let code = run_invocation(ctx, inv, compiler, rargs, expanded);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
+    }
+    #[cfg(unix)]
+    if code == 0 && let Some((bin_path, store_root)) = build_script_bin {
+        crate::build_script_cache::wrap_binary(&bin_path, &store_root);
     }
     if code == 0 && let Some(path) = depinfo {
         let mut deps = vec![("__WHIZZLER_CONFIG_ID", std::env::var("__WHIZZLER_CONFIG_ID").ok())];
