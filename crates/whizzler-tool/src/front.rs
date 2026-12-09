@@ -2623,6 +2623,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             noted.push(line.to_string());
         }
     }
+    // Wrappers whose `whizzlerd` could not listen: said once (and not again
+    // if the fast-edit attempt above already said it).
+    let no_daemon = format!("{}\t", crate::daemon::NO_DAEMON);
+    if let Some(why) = log.lines().find_map(|line| line.strip_prefix(&no_daemon)) {
+        crate::daemon::warn_cannot_listen(why);
+    }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("WHIZZLER_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.

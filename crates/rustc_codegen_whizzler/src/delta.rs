@@ -12,8 +12,8 @@
 //!   lowered into `<rlib>.whizzler-delta.o` + `.whizzler-delta.roots`, and emitted
 //!   via `Compilation::Stop` — skipping `.rmeta`, mono-walk, CGU partitioning, and
 //!   `.rlib` archiving.
-//! - On any interface, signature, generic, `#[inline]`, `const`/`static`, ADT,
-//!   or `async fn` coroutine layout change, this refreshes `.whizzler-abi`,
+//! - On any interface, signature, generic, `#[inline]`, `-> impl Trait`, `const`/`static`,
+//!   ADT, or `async fn` coroutine layout change, this refreshes `.whizzler-abi`,
 //!   deletes any stale delta sidecars, and returns `Ok(false)` (`Compilation::Continue`).
 
 use std::collections::BTreeMap;
@@ -28,14 +28,15 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::{
-    GenericParamDefKind, Instance, InstanceKind, PseudoCanonicalInput, TyCtxt, TypingEnv,
+    GenericParamDefKind, Instance, InstanceKind, PseudoCanonicalInput, TyCtxt, TypeVisitableExt, TypingEnv,
 };
 use rustc_session::config::OptLevel;
 use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-const ABI_VERSION: &str = "whizzler-abi-v4";
+// v5: functions returning `impl Trait` are no longer delta-eligible (baselines from v4 list them as eligible).
+const ABI_VERSION: &str = "whizzler-abi-v5";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {
@@ -401,6 +402,14 @@ fn is_delta_eligible_fn(tcx: TyCtxt<'_>, def_id: DefId, kind: DefKind) -> bool {
         return false;
     }
     if has_type_or_const_generics(tcx, def_id) || tcx.is_const_fn(def_id) {
+        return false;
+    }
+    // `-> impl Trait` (also nested, as in `Option<impl Iterator>`, and in trait impls): the body picks the hidden
+    // type, and callers are compiled against it (its layout, and direct calls to its methods). The signature only
+    // names the opaque type, so `sig_hash` cannot see the hidden type change: a delta of this body alone would leave
+    // every caller reading the new value as the old type. `async fn` returns an opaque future too, but its callers
+    // only move it and poll it through the coroutine, which the delta recompiles and whose layout is checked.
+    if !tcx.asyncness(def_id).is_async() && tcx.fn_sig(def_id).skip_binder().skip_binder().output().has_opaque_types() {
         return false;
     }
     let attrs = tcx.codegen_fn_attrs(def_id);
