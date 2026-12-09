@@ -35,7 +35,10 @@ struct RlibManifest {
     ctime_nanos: i128,
     ino: u64,
     dev: u64,
-    members: BTreeMap<String, String>, // *.o member name -> sha256 hex
+    /// `Some(members)` for pure-Rust `.rlib` archives diffed member-by-member;
+    /// `None` for opaque native-bundling `.rlib`s (e.g. `ring`, `zstd-sys`) that
+    /// skip parsing when stat-unchanged and fail closed to `ld64` if modified.
+    members: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +54,10 @@ impl LinkManifest {
             .rlibs
             .iter()
             .map(|(path, r)| {
+                let members_val = match &r.members {
+                    Some(m) => serde_json::json!(m),
+                    None => serde_json::Value::Null,
+                };
                 (
                     path.clone(),
                     serde_json::json!({
@@ -59,13 +66,13 @@ impl LinkManifest {
                         "ctime_nanos": r.ctime_nanos.to_string(),
                         "ino": r.ino,
                         "dev": r.dev,
-                        "members": r.members,
+                        "members": members_val,
                     }),
                 )
             })
             .collect();
         serde_json::json!({
-            "version": 3,
+            "version": 4,
             "static_fingerprint": self.static_fingerprint,
             "objects": self.objects,
             "rlibs": rlibs,
@@ -75,7 +82,7 @@ impl LinkManifest {
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        if v.get("version")?.as_u64()? != 3 {
+        if v.get("version")?.as_u64()? != 4 {
             return None;
         }
         let static_fingerprint = v.get("static_fingerprint")?.as_str()?.to_string();
@@ -92,11 +99,17 @@ impl LinkManifest {
             let ctime_nanos = val.get("ctime_nanos")?.as_str()?.parse::<i128>().ok()?;
             let ino = val.get("ino")?.as_u64()?;
             let dev = val.get("dev")?.as_u64()?;
-            let mem_map = val.get("members")?.as_object()?;
-            let mut members = BTreeMap::new();
-            for (mk, mv) in mem_map {
-                members.insert(mk.clone(), mv.as_str()?.to_string());
-            }
+            let members = match val.get("members")? {
+                serde_json::Value::Null => None,
+                serde_json::Value::Object(mem_map) => {
+                    let mut m = BTreeMap::new();
+                    for (mk, mv) in mem_map {
+                        m.insert(mk.clone(), mv.as_str()?.to_string());
+                    }
+                    Some(m)
+                }
+                _ => return None,
+            };
             rlibs.insert(
                 path.clone(),
                 RlibManifest { size, mtime_nanos, ctime_nanos, ino, dev, members },
@@ -280,13 +293,15 @@ fn rlib_member_key(name: &str) -> String {
 fn index_rlib(path: &Path) -> Option<RlibManifest> {
     let id = file_stat(path)?;
     let bytes = fs::read(path).ok()?;
-    let objs = parse_ar_objects(&bytes)?;
-    let mut members = BTreeMap::new();
-    for (name, payload) in objs {
-        if members.insert(rlib_member_key(&name), sha256_bytes(payload)).is_some() {
-            return None;
+    let members = parse_ar_objects(&bytes).and_then(|objs| {
+        let mut map = BTreeMap::new();
+        for (name, payload) in objs {
+            if map.insert(rlib_member_key(&name), sha256_bytes(payload)).is_some() {
+                return None;
+            }
         }
-    }
+        Some(map)
+    });
     Some(RlibManifest {
         size: id.size,
         mtime_nanos: id.mtime_nanos,
@@ -618,6 +633,11 @@ pub fn run(args: &[String]) -> i32 {
                         {
                             continue;
                         }
+                        // An opaque native-bundling `.rlib` changed: fail closed to ld64.
+                        let Some(prev_members) = &prev_rlib.members else {
+                            all_hashed = false;
+                            break;
+                        };
                         let Ok(bytes) = fs::read(rlib) else {
                             all_hashed = false;
                             break;
@@ -626,13 +646,13 @@ pub fn run(args: &[String]) -> i32 {
                             all_hashed = false;
                             break;
                         };
-                        if objs.len() != prev_rlib.members.len() {
+                        if objs.len() != prev_members.len() {
                             all_hashed = false;
                             break;
                         }
                         for (name, payload) in objs {
                             let mkey = rlib_member_key(&name);
-                            let Some(prev_hash) = prev_rlib.members.get(&mkey) else {
+                            let Some(prev_hash) = prev_members.get(&mkey) else {
                                 // Member added/renamed/removed: fail closed to ld64.
                                 all_hashed = false;
                                 break;
@@ -819,6 +839,9 @@ pub fn run(args: &[String]) -> i32 {
         if !saved {
             let _ = fs::remove_file(&mpath);
             let _ = fs::remove_file(&prev_bin);
+            if log_enabled() {
+                eprintln!("[whizzler-patch-link] snapshot skipped (ok={ok})");
+            }
         }
     }
     rc
@@ -892,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn link_manifest_v3_round_trip() {
+    fn link_manifest_v4_round_trip_with_opaque_rlib() {
         let mut objects = BTreeMap::new();
         objects.insert("/tmp/target/debug/deps/bin.rcgu.o".to_string(), "aaa".to_string());
         let mut members = BTreeMap::new();
@@ -906,12 +929,38 @@ mod tests {
                 ctime_nanos: 9876543211,
                 ino: 42,
                 dev: 7,
-                members,
+                members: Some(members),
+            },
+        );
+        rlibs.insert(
+            "/tmp/target/debug/deps/libring.rlib".to_string(),
+            RlibManifest {
+                size: 5678,
+                mtime_nanos: 1111111111,
+                ctime_nanos: 1111111112,
+                ino: 99,
+                dev: 7,
+                members: None,
             },
         );
         let m = LinkManifest { static_fingerprint: "fp".to_string(), objects, rlibs };
         let parsed = LinkManifest::from_bytes(m.to_json().as_bytes()).expect("round-trip");
         assert_eq!(parsed, m);
+    }
+
+    #[test]
+    fn index_rlib_marks_native_bundling_archive_opaque() {
+        let dir = crate::store::test_dir("patch-link-opaque-rlib");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("libnative.rlib");
+        let mut buf = b"!<arch>\n".to_vec();
+        buf.extend_from_slice(&ar_member("foo.rcgu.o", b"obj", false));
+        buf.extend_from_slice(&ar_member("libbundled.a", b"native", false));
+        fs::write(&path, &buf).unwrap();
+
+        let indexed = index_rlib(&path).expect("stat-only opaque manifest");
+        assert!(indexed.members.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
