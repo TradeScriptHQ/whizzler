@@ -35,7 +35,7 @@ use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-const ABI_VERSION: &str = "whizzler-abi-v2";
+const ABI_VERSION: &str = "whizzler-abi-v4";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {
@@ -142,11 +142,21 @@ struct CrateAbiSnapshot {
     /// generics, `#[inline]`, `const`, `static`, and `DefKind::Mod` children).
     non_fn_iface_hash: String,
     entries: BTreeMap<String, Entry>,
+    /// Per-owner hash of every non-eligible owner so pruned fast-edits can verify
+    /// non-eligible items inside `changed_files` individually without hashing
+    /// untouched pruned files.
+    non_fn_entries: BTreeMap<String, String>,
+    /// Number of HIR owners per canonical source file path so pruned fast-edits
+    /// detect added/removed items inside `changed_files` without false misses
+    /// from nested items dropped inside pruned untouched function bodies.
+    file_owner_counts: BTreeMap<String, usize>,
 }
 
 impl CrateAbiSnapshot {
     fn serialize(&self) -> String {
-        let mut out = String::with_capacity(self.entries.len() * 80 + 64);
+        let mut out = String::with_capacity(
+            (self.entries.len() + self.non_fn_entries.len()) * 80 + 64,
+        );
         out.push_str(ABI_VERSION);
         out.push('\n');
         out.push_str("iface ");
@@ -162,6 +172,12 @@ impl CrateAbiSnapshot {
                 }
             }
         }
+        for (key, hash) in &self.non_fn_entries {
+            out.push_str(&format!("other {key} {hash}\n"));
+        }
+        for (path, count) in &self.file_owner_counts {
+            out.push_str(&format!("file {count} {path}\n"));
+        }
         out
     }
 
@@ -173,9 +189,17 @@ impl CrateAbiSnapshot {
         let iface_line = lines.next()?;
         let non_fn_iface_hash = iface_line.strip_prefix("iface ")?.trim().to_string();
         let mut entries = BTreeMap::new();
+        let mut non_fn_entries = BTreeMap::new();
+        let mut file_owner_counts = BTreeMap::new();
         for line in lines {
             let line = line.trim();
             if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("file ") {
+                let (cnt_str, path_str) = rest.split_once(' ')?;
+                let cnt = cnt_str.parse::<usize>().ok()?;
+                file_owner_counts.insert(path_str.to_string(), cnt);
                 continue;
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -202,12 +226,17 @@ impl CrateAbiSnapshot {
                         },
                     );
                 }
+                ["other", key, hash] => {
+                    non_fn_entries.insert((*key).to_string(), (*hash).to_string());
+                }
                 _ => return None,
             }
         }
         Some(Self {
             non_fn_iface_hash,
             entries,
+            non_fn_entries,
+            file_owner_counts,
         })
     }
 }
@@ -300,25 +329,47 @@ fn hash_non_eligible_owner(
     kind: DefKind,
     nodes_hash: rustc_data_structures::fingerprint::Fingerprint,
     iface: &mut Fnv64,
-) {
+) -> String {
+    let mut single = Fnv64::new();
     let def_id = owner_id.def_id.to_def_id();
-    iface.write_str(key);
-    iface.write_str(&format!("{kind:?}"));
-    if kind == DefKind::Mod {
-        iface.write_str(&format!("{:?}", tcx.visibility(def_id)));
-        for child in tcx.module_children_local(owner_id.def_id) {
-            iface.write_str(&format!("child|{}|{:?}|{:?}", child.ident.name, child.res, child.vis));
+    for h in [iface as &mut Fnv64, &mut single] {
+        h.write_str(key);
+        h.write_str(&format!("{kind:?}"));
+        if kind == DefKind::Mod {
+            h.write_str(&format!("{:?}", tcx.visibility(def_id)));
+            for child in tcx.module_children_local(owner_id.def_id) {
+                match child.res.opt_def_id() {
+                    Some(did) => {
+                        h.write_str(&format!(
+                            "child|{}|{}|{:?}|{:?}",
+                            child.ident.name,
+                            child.res.descr(),
+                            tcx.def_path_hash(did),
+                            child.vis
+                        ));
+                    }
+                    None => {
+                        h.write_str(&format!("child|{}|{:?}|{:?}", child.ident.name, child.res, child.vis));
+                    }
+                }
+            }
+        } else {
+            nodes_hash.hash(h);
         }
-    } else {
-        nodes_hash.hash(iface);
     }
+    single.finish_hex()
 }
 
 fn compute_fn_sig_hash(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let attrs = tcx.codegen_fn_attrs(def_id);
     let mut h = Fnv64::new();
     h.write_str(&format!("{:?}", tcx.fn_sig(def_id).skip_binder()));
-    h.write_str(&format!("{:?}", tcx.visibility(def_id)));
+    match tcx.visibility(def_id) {
+        rustc_middle::ty::Visibility::Public => h.write_str("Public"),
+        rustc_middle::ty::Visibility::Restricted(parent) => {
+            h.write_str(&format!("Restricted({:?})", tcx.def_path_hash(parent.into())));
+        }
+    }
     h.write_str(&format!(
         "{:?}|{:?}|{:?}|{:?}|{:?}",
         attrs.flags, attrs.inline, attrs.symbol_name, attrs.link_section, attrs.linkage
@@ -357,6 +408,29 @@ fn sorted_owners(tcx: TyCtxt<'_>) -> Vec<(String, rustc_hir::OwnerId)> {
     owners
 }
 
+fn owner_canon_file(
+    tcx: TyCtxt<'_>,
+    owner_id: rustc_hir::OwnerId,
+    file_cache: &mut FxHashMap<rustc_span::SourceFileHash, Option<String>>,
+) -> Option<String> {
+    let span = tcx.def_span(owner_id.def_id);
+    let sf = tcx.sess.source_map().lookup_source_file(span.lo());
+    if let Some(cached) = file_cache.get(&sf.src_hash) {
+        return cached.clone();
+    }
+    let resolved = match &sf.name {
+        rustc_span::FileName::Real(real) => real.local_path().map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        }),
+        _ => None,
+    };
+    file_cache.insert(sf.src_hash, resolved.clone());
+    resolved
+}
+
 /// Build a full `CrateAbiSnapshot` (used ONLY when saving a fresh baseline after a miss).
 fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)]) -> Option<CrateAbiSnapshot> {
     let mir_keys: Vec<LocalDefId> = tcx.mir_keys(()).iter().copied().collect();
@@ -365,8 +439,14 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
     let mut iface = Fnv64::new();
     hash_crate_header(tcx, &mut iface);
     let mut entries = BTreeMap::new();
+    let mut non_fn_entries = BTreeMap::new();
+    let mut file_owner_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut file_cache: FxHashMap<rustc_span::SourceFileHash, Option<String>> = FxHashMap::default();
 
     for (key, owner_id) in owners {
+        if let Some(path_str) = owner_canon_file(tcx, *owner_id, &mut file_cache) {
+            *file_owner_counts.entry(path_str).or_insert(0) += 1;
+        }
         let local_def_id = owner_id.def_id;
         let def_id = local_def_id.to_def_id();
         let kind = tcx.def_kind(def_id);
@@ -397,64 +477,144 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
                 },
             );
         } else {
-            hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+            let single = hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+            non_fn_entries.insert(key.clone(), single);
         }
     }
 
     Some(CrateAbiSnapshot {
         non_fn_iface_hash: iface.finish_hex(),
         entries,
+        non_fn_entries,
+        file_owner_counts,
     })
 }
 
 /// Fast-path diff against an existing `prev` baseline:
 /// - Unchanged eligible functions (`opt_hash == prev_entry.body_hash`) skip ALL `TyCtxt`
 ///   queries (`fn_sig`, `generics_of`, `codegen_fn_attrs`, `asyncness`, `layout_of`).
+/// - When `pruned` is true and `changed_files` is non-empty, only owners belonging to
+///   `changed_files` are hash-compared (untouched files had their bodies pruned to
+///   `{ loop {} }`), while per-file owner counts and per-owner non-fn hashes inside
+///   `changed_files` are strictly verified.
 /// - Only the `0..=MAX_DELTA_ROOTS` changed functions are checked for ABI/layout stability.
 /// Returns `Ok(dirty_list)` on a clean body-only match, or `Err(reason)` to fall back.
 fn fast_diff_against_baseline(
     tcx: TyCtxt<'_>,
     owners: &[(String, rustc_hir::OwnerId)],
     prev: &CrateAbiSnapshot,
+    changed_files: &[PathBuf],
+    pruned: bool,
 ) -> Result<Vec<(LocalDefId, Option<LocalDefId>)>, String> {
-    let mut iface = Fnv64::new();
-    hash_crate_header(tcx, &mut iface);
-
-    let mut seen_eligible = 0usize;
     let mut changed: Vec<(LocalDefId, &Entry)> = Vec::new();
 
-    for (key, owner_id) in owners {
-        let nodes_hash = tcx
-            .hir_owner_nodes(*owner_id)
-            .opt_hash
-            .ok_or_else(|| "missing HIR opt_hash".to_string())?;
-        if let Some(prev_entry) = prev.entries.get(key) {
-            seen_eligible += 1;
-            let curr_body = hash_fingerprint_hex(nodes_hash);
-            if curr_body != prev_entry.body_hash {
-                if changed.len() >= MAX_DELTA_ROOTS {
-                    return Err(format!("more than {MAX_DELTA_ROOTS} dirty functions"));
-                }
-                changed.push((owner_id.def_id, prev_entry));
-            }
-        } else {
-            let kind = tcx.def_kind(owner_id.def_id.to_def_id());
-            hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+    if pruned && !changed_files.is_empty() {
+        let mut changed_canon: FxHashSet<String> = FxHashSet::default();
+        for p in changed_files {
+            let c = std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .to_string_lossy()
+                .into_owned();
+            changed_canon.insert(c);
         }
-    }
+        let mut file_cache: FxHashMap<rustc_span::SourceFileHash, Option<String>> = FxHashMap::default();
+        let mut seen_per_file: FxHashMap<String, usize> = FxHashMap::default();
+        let mut dummy_iface = Fnv64::new();
 
-    if seen_eligible != prev.entries.len() {
-        return Err(format!(
-            "eligible fn count changed ({seen_eligible} vs {})",
-            prev.entries.len()
-        ));
-    }
-    let curr_iface = iface.finish_hex();
-    if curr_iface != prev.non_fn_iface_hash {
-        return Err(format!(
-            "iface changed ({} vs {})",
-            prev.non_fn_iface_hash, curr_iface
-        ));
+        for (key, owner_id) in owners {
+            let Some(file_str) = owner_canon_file(tcx, *owner_id, &mut file_cache) else {
+                continue;
+            };
+            if !changed_canon.contains(&file_str) {
+                continue;
+            }
+            *seen_per_file.entry(file_str).or_insert(0) += 1;
+
+            let nodes_hash = tcx
+                .hir_owner_nodes(*owner_id)
+                .opt_hash
+                .ok_or_else(|| "missing HIR opt_hash".to_string())?;
+            if let Some(prev_entry) = prev.entries.get(key) {
+                let curr_body = hash_fingerprint_hex(nodes_hash);
+                if curr_body != prev_entry.body_hash {
+                    if changed.len() >= MAX_DELTA_ROOTS {
+                        return Err(format!("more than {MAX_DELTA_ROOTS} dirty functions"));
+                    }
+                    changed.push((owner_id.def_id, prev_entry));
+                }
+            } else if let Some(prev_other_hash) = prev.non_fn_entries.get(key) {
+                let kind = tcx.def_kind(owner_id.def_id.to_def_id());
+                if kind == DefKind::Mod {
+                    continue;
+                }
+                let curr_hash = hash_non_eligible_owner(
+                    tcx,
+                    key,
+                    *owner_id,
+                    kind,
+                    nodes_hash,
+                    &mut dummy_iface,
+                );
+                if curr_hash != *prev_other_hash {
+                    return Err(format!(
+                        "non-eligible item changed in edited file: {:?} {}",
+                        kind,
+                        tcx.def_path_str(owner_id.def_id.to_def_id())
+                    ));
+                }
+            } else {
+                return Err("new owner added in edited file".to_string());
+            }
+        }
+
+        for cf in &changed_canon {
+            let expected = prev.file_owner_counts.get(cf).copied().unwrap_or(0);
+            let actual = seen_per_file.get(cf).copied().unwrap_or(0);
+            if actual != expected {
+                return Err(format!(
+                    "owner count changed in {cf} ({actual} vs {expected})"
+                ));
+            }
+        }
+    } else {
+        let mut iface = Fnv64::new();
+        hash_crate_header(tcx, &mut iface);
+
+        let mut seen_eligible = 0usize;
+
+        for (key, owner_id) in owners {
+            let nodes_hash = tcx
+                .hir_owner_nodes(*owner_id)
+                .opt_hash
+                .ok_or_else(|| "missing HIR opt_hash".to_string())?;
+            if let Some(prev_entry) = prev.entries.get(key) {
+                seen_eligible += 1;
+                let curr_body = hash_fingerprint_hex(nodes_hash);
+                if curr_body != prev_entry.body_hash {
+                    if changed.len() >= MAX_DELTA_ROOTS {
+                        return Err(format!("more than {MAX_DELTA_ROOTS} dirty functions"));
+                    }
+                    changed.push((owner_id.def_id, prev_entry));
+                }
+            } else {
+                let kind = tcx.def_kind(owner_id.def_id.to_def_id());
+                let _ = hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+            }
+        }
+
+        if seen_eligible != prev.entries.len() {
+            return Err(format!(
+                "eligible fn count changed ({seen_eligible} vs {})",
+                prev.entries.len()
+            ));
+        }
+        let curr_iface = iface.finish_hex();
+        if curr_iface != prev.non_fn_iface_hash {
+            return Err(format!(
+                "iface changed ({} vs {})",
+                prev.non_fn_iface_hash, curr_iface
+            ));
+        }
     }
 
     if changed.is_empty() {
@@ -511,7 +671,12 @@ fn fast_diff_against_baseline(
 /// - `Ok(true)` if a delta `.o` (or clean no-op) was handled and `whizzlerd` should return `Compilation::Stop`.
 /// - `Ok(false)` to fall through to normal full compilation (`Compilation::Continue`).
 /// - `Err(msg)` if the crate has compilation errors.
-pub(crate) fn try_compile_delta(tcx: TyCtxt<'_>, rlib_path: &Path) -> Result<bool, String> {
+pub(crate) fn try_compile_delta(
+    tcx: TyCtxt<'_>,
+    rlib_path: &Path,
+    changed_files: &[PathBuf],
+    pruned: bool,
+) -> Result<bool, String> {
     if tcx.dcx().has_errors().is_some() {
         return Err("compilation had errors".to_string());
     }
@@ -527,11 +692,16 @@ pub(crate) fn try_compile_delta(tcx: TyCtxt<'_>, rlib_path: &Path) -> Result<boo
     let abi_file = abi_path(rlib_path);
 
     let save_baseline_and_continue = |reason: &str| -> Result<bool, String> {
+        remove_delta_sidecars(rlib_path);
+        if pruned {
+            // NEVER overwrite .whizzler-abi from a pruned compilation!
+            eprintln!("[whizzler-delta] pruned miss: {reason}");
+            return Ok(false);
+        }
         let t_snap = Instant::now();
         if let Some(curr) = build_full_snapshot(tcx, &owners) {
             let _ = write_atomic(&abi_file, curr.serialize().as_bytes());
         }
-        remove_delta_sidecars(rlib_path);
         trace(&format!(
             "miss: {reason} (saved baseline in {:.1}ms)",
             t_snap.elapsed().as_secs_f64() * 1e3
@@ -549,7 +719,7 @@ pub(crate) fn try_compile_delta(tcx: TyCtxt<'_>, rlib_path: &Path) -> Result<boo
         return save_baseline_and_continue("failed to parse .whizzler-abi");
     };
 
-    let dirty_defs = match fast_diff_against_baseline(tcx, &owners, &prev) {
+    let dirty_defs = match fast_diff_against_baseline(tcx, &owners, &prev, changed_files, pruned) {
         Ok(d) => d,
         Err(reason) => return save_baseline_and_continue(&reason),
     };

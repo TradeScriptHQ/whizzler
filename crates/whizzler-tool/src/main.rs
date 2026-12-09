@@ -20,6 +20,8 @@ mod build_script_cache;
 mod clean;
 mod daemon;
 mod doctor;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod fast_edit;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;

@@ -24,6 +24,8 @@ use std::time::Instant;
 struct DaemonCallbacks {
     patch_dir: Option<String>,
     delta_rlib: Option<String>,
+    changed_files: Vec<PathBuf>,
+    prune_untouched: bool,
     delta_hit: bool,
     prewarm: bool,
     direct_err: Option<String>,
@@ -34,6 +36,11 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
         config.make_codegen_backend = Some(Box::new(|_opts| {
             Box::new(rustc_codegen_whizzler::WhizzlerCodegenBackend)
         }));
+        if self.prune_untouched && !self.changed_files.is_empty() {
+            config.file_loader = Some(rustc_codegen_whizzler::make_pruning_file_loader(
+                &self.changed_files,
+            ));
+        }
     }
 
     fn after_analysis<'tcx>(
@@ -57,12 +64,26 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
             }
         }
         if let Some(ref delta_rlib) = self.delta_rlib {
-            match rustc_codegen_whizzler::try_compile_delta(tcx, std::path::Path::new(delta_rlib)) {
+            let pruned = self.prune_untouched && !self.changed_files.is_empty();
+            match rustc_codegen_whizzler::try_compile_delta(
+                tcx,
+                std::path::Path::new(delta_rlib),
+                &self.changed_files,
+                pruned,
+            ) {
                 Ok(true) => {
                     self.delta_hit = true;
                     return rustc_driver::Compilation::Stop;
                 }
-                Ok(false) => return rustc_driver::Compilation::Continue,
+                Ok(false) => {
+                    if pruned {
+                        // Never continue codegen with pruned bodies; fail closed so
+                        // `whizzler build` falls back cleanly to normal Cargo.
+                        self.direct_err = Some("pruned delta miss".to_string());
+                        return rustc_driver::Compilation::Stop;
+                    }
+                    return rustc_driver::Compilation::Continue;
+                }
                 Err(e) => {
                     self.direct_err = Some(e);
                     return rustc_driver::Compilation::Stop;
@@ -79,6 +100,8 @@ struct CompileRequest {
     env: Vec<(String, String)>,
     patch_dir: Option<String>,
     delta_rlib: Option<String>,
+    changed_files: Vec<PathBuf>,
+    prune_untouched: bool,
     strip_incremental: bool,
     prewarm: bool,
     stdout_path: Option<String>,
@@ -123,10 +146,23 @@ impl CompileRequest {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let changed_files = v
+            .get("changed_files")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prune_untouched = v
+            .get("prune_untouched")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let strip_incremental = v
             .get("strip_incremental")
             .and_then(|x| x.as_bool())
-            .unwrap_or(patch_dir.is_some());
+            .unwrap_or(patch_dir.is_some() || prune_untouched);
         let prewarm = v
             .get("prewarm")
             .and_then(|x| x.as_bool())
@@ -147,6 +183,8 @@ impl CompileRequest {
             env,
             patch_dir,
             delta_rlib,
+            changed_files,
+            prune_untouched,
             strip_incremental,
             prewarm,
             stdout_path,
@@ -157,7 +195,8 @@ impl CompileRequest {
 
 fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
     let is_hotpatch = req.patch_dir.is_some();
-    let mut out = Vec::with_capacity(req.args.len() + 6);
+    let is_pruned = req.prune_untouched && !req.changed_files.is_empty();
+    let mut out = Vec::with_capacity(req.args.len() + 8);
     out.push("rustc".to_string());
     let mut i = 0;
     while i < req.args.len() {
@@ -175,12 +214,22 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
             i += 1;
             continue;
         }
-        // In hot-patch replay mode, skip incremental dep-graph disk serialization
-        // (~2-3 ms per edit), DWARF debuginfo emission (~1-2 ms), and multi-CGU
-        // partitioning since whizzler's own body_cache tracks dirty functions.
-        if req.strip_incremental || is_hotpatch {
+        // In pruned fast-edit mode, strip existing --cap-lints so we can pass
+        // --cap-lints=allow (preventing `#![deny(unused_variables)]` on `{ loop {} }`).
+        if is_pruned {
+            if a == "--cap-lints" {
+                i += 2;
+                continue;
+            } else if a.starts_with("--cap-lints=") {
+                i += 1;
+                continue;
+            }
+        }
+        // In hot-patch or pruned fast-edit mode, skip incremental dep-graph disk
+        // serialization so pruned HIR never pollutes Cargo's incremental cache.
+        if req.strip_incremental || is_hotpatch || is_pruned {
             let skip_c_val = |v: &str| {
-                (req.strip_incremental && v.starts_with("incremental="))
+                ((req.strip_incremental || is_pruned) && v.starts_with("incremental="))
                     || (is_hotpatch
                         && (v.starts_with("debuginfo=")
                             || v.starts_with("split-debuginfo=")
@@ -202,6 +251,20 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
         }
         out.push(a.clone());
         i += 1;
+    }
+    if is_pruned {
+        out.push("--cap-lints=allow".to_string());
+        if let Some(ref rlib) = req.delta_rlib {
+            let rlib_p = std::path::Path::new(rlib);
+            let base = rlib_p
+                .ancestors()
+                .find(|a| a.file_name().is_some_and(|n| n == "debug" || n == "release"))
+                .or_else(|| rlib_p.parent())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let pruned_incr = base.join(".whizzler-delta").join("pruned-incr");
+            let _ = std::fs::create_dir_all(&pruned_incr);
+            out.push(format!("-Cincremental={}", pruned_incr.display()));
+        }
     }
     if is_hotpatch {
         out.push("-C".to_string());
@@ -301,11 +364,15 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
 
     let patch_dir = req.patch_dir.clone();
     let delta_rlib = req.delta_rlib.clone();
+    let changed_files = req.changed_files.clone();
+    let prune_untouched = req.prune_untouched;
     let prewarm = req.prewarm;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut callbacks = DaemonCallbacks {
             patch_dir,
             delta_rlib,
+            changed_files,
+            prune_untouched,
             delta_hit: false,
             prewarm,
             direct_err: None,

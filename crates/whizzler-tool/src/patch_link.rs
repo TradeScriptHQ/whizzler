@@ -122,10 +122,22 @@ impl LinkManifest {
 /// Find the profile/target root (`debug`, `release`, or `target`) containing `output`.
 fn find_target_root(output: &Path) -> Option<PathBuf> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    // Check logical ancestors first so symlinked profile dirs (e.g. `target/debug -> /Volumes/.../gitcoder-target-debug`)
+    // still resolve to their canonical profile directory.
+    for anc in parent.ancestors() {
+        if anc.file_name().is_some_and(|n| n == "debug" || n == "release" || n == "target") {
+            return Some(fs::canonicalize(anc).unwrap_or_else(|_| anc.to_path_buf()));
+        }
+    }
     let abs = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     for anc in abs.ancestors() {
         if anc.file_name().is_some_and(|n| n == "debug" || n == "release" || n == "target") {
             return Some(anc.to_path_buf());
+        }
+        if anc.file_name().is_some_and(|n| n == "deps" || n == "build" || n == "examples")
+            && let Some(p) = anc.parent()
+        {
+            return Some(p.to_path_buf());
         }
     }
     None
@@ -973,6 +985,7 @@ pub fn run(args: &[String]) -> i32 {
                 && fs::rename(&tmp_manifest, &mpath).is_ok()
             {
                 saved = true;
+                crate::fast_edit::record_bin(&p.output, &prev_bin, &p.rlibs);
                 if log_enabled() {
                     eprintln!(
                         "[whizzler-patch-link] full link {} in {:.1}ms (saved snapshot, {} .o, {} .rlib)",

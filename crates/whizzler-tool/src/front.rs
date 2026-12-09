@@ -456,6 +456,33 @@ fn target_dir_arg(args: &[String]) -> Option<PathBuf> {
     found
 }
 
+/// Resolve the active Cargo profile directory (`<target>/debug`, etc.) for the
+/// zero-Cargo fast-edit bypass on macOS ARM64 dev builds.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn fast_edit_profile_dir(parsed: &CargoArgs, cwd: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    if !matches!(parsed.subcommand.as_deref(), Some("build" | "b")) {
+        return None;
+    }
+    if parsed.profile != "dev" || !parsed.targets.is_empty() {
+        return None;
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if var("CARGO_BUILD_BUILD_DIR").is_some()
+        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
+    {
+        return None;
+    }
+    let env = var("CARGO_TARGET_DIR")
+        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
+        .map(PathBuf::from);
+    let target = target_dir_arg(&parsed.cargo)
+        .or(env)
+        .map(|dir| cwd.join(dir))
+        .or_else(|| root.map(|r| r.join("target")))?;
+    Some(target.join("debug"))
+}
+
 fn cold_profile(target: &Path, profile: &str, triples: &[String]) -> bool {
     let name = match profile {
         "dev" | "test" => "debug",
@@ -2416,9 +2443,29 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("WHIZZLER_LAZY_LIBS", "0");
     }
     let config = config_id(&cmd);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fast_config = compilation_config(
+        std::env::vars_os().filter(|(k, _)| {
+            k != "__WHIZZLER_COLD_TARGET"
+                && k != "WHIZZLER_FAST_EDIT_TRACE"
+                && k != "WHIZZLER_DELTA_TRACE"
+        }),
+        cmd.get_envs()
+            .filter(|(k, _)| *k != OsStr::new("__WHIZZLER_COLD_TARGET")),
+    );
+    let fast_ws_root = {
+        let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
+        workspace_root(&start)
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fast_profile_dir = if temp_target.is_none() && !install_bins && !parsed.no_store {
+        fast_edit_profile_dir(parsed, &cwd, fast_ws_root.as_deref())
+    } else {
+        None
+    };
     // A build of a tree, toolchain and setting whizzler built before puts that build's artifacts back (see `replay.rs`).
     let replay = (temp_target.is_none() && !install_bins).then(|| crate::replay::Replay::plan(parsed, &cwd, &store_root, &config, &tc.version)).flatten();
-    cmd.env("__WHIZZLER_CONFIG_ID", config);
+    cmd.env("__WHIZZLER_CONFIG_ID", &config);
     match std::env::current_exe() {
         Ok(exe) => {
             if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
@@ -2456,6 +2503,19 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         read.transpose().map(|_| status)
     };
     if let Some(code) = replay.as_ref().and_then(crate::replay::Replay::try_replay) {
+        if let Some(path) = session {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
+            let _ = fs::remove_file(delta_fallback_file(path));
+        }
+        link_tools.remove();
+        drop(scheduled);
+        return CargoRun { code, stdout: String::new(), rustc_version: tc.version };
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(ref pdir) = fast_profile_dir
+        && let Some(code) = crate::fast_edit::try_fast_edit(pdir, &fast_config, &parsed.cargo, &cwd, allow_nightly_flags)
+    {
         if let Some(path) = session {
             let _ = fs::remove_file(path);
             let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
@@ -2585,6 +2645,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // so the worker never inherits the scheduler `owner` FD or a stale `__WHIZZLER_SESSION`.
     let sync_replay = std::env::var("WHIZZLER_REPLAY_SYNC").is_ok_and(|v| v == "1");
     let build_ok = status.as_ref().is_ok_and(|s| s.success());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if build_ok
+        && let Some(ref pdir) = fast_profile_dir
+    {
+        crate::fast_edit::record_build_state(pdir, &fast_config, &parsed.cargo, &cwd, fast_ws_root.as_deref());
+    }
     if build_ok && sync_replay && let Some(r) = &replay {
         r.after_build(|| {
             let mut q = Command::new(cmd.get_program());

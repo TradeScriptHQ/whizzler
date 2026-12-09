@@ -55,6 +55,7 @@ mod intrinsics;
 mod lto;
 mod num;
 mod place;
+mod prune;
 mod shims;
 mod simd;
 mod timings;
@@ -93,12 +94,25 @@ pub fn compile_hotpatch_direct(tcx: TyCtxt<'_>, patch_dir: &str) -> Result<bool,
     driver::compile_hotpatch_direct(tcx, patch_dir)
 }
 
+/// Build a RAM-cached `FileLoader` that prunes untouched `.rs` function bodies
+/// to `{ loop {} }` for fast single-file edits in `whizzlerd`.
+pub fn make_pruning_file_loader(
+    changed_files: &[std::path::PathBuf],
+) -> Box<dyn rustc_span::source_map::FileLoader + Send + Sync> {
+    Box::new(prune::PruningFileLoader::new(changed_files))
+}
+
 /// Incremental delta compilation called from `whizzlerd`'s `Callbacks::after_analysis`.
 /// Returns `Ok(true)` if a body-only delta `.o` (or clean no-op) was emitted and the
 /// daemon should stop before `.rmeta`/mono-walk/`.rlib`, or `Ok(false)` to continue
-/// with a full compile (after refreshing `.whizzler-abi`).
-pub fn try_compile_delta(tcx: TyCtxt<'_>, rlib_path: &std::path::Path) -> Result<bool, String> {
-    delta::try_compile_delta(tcx, rlib_path)
+/// with a full compile (after refreshing `.whizzler-abi`, unless `pruned` is true).
+pub fn try_compile_delta(
+    tcx: TyCtxt<'_>,
+    rlib_path: &std::path::Path,
+    changed_files: &[std::path::PathBuf],
+    pruned: bool,
+) -> Result<bool, String> {
+    delta::try_compile_delta(tcx, rlib_path, changed_files, pruned)
 }
 
 /// In-memory `.rmeta` cache for `whizzlerd`: avoids re-opening, parsing `ar`

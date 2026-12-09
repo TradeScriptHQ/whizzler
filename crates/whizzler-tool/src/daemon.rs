@@ -313,6 +313,91 @@ pub fn try_compile(
     Some(CompileResult { exit_code, stderr, stdout, delta_hit })
 }
 
+/// Compile a recorded workspace crate directly through a warm `whizzlerd` worker
+/// for the zero-Cargo fast-edit bypass (`TS-995`), optionally pruning untouched
+/// `.rs` function bodies via `PruningFileLoader`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn try_compile_fast(
+    cwd: &str,
+    args: &[String],
+    env: &[(String, String)],
+    delta_rlib: &Path,
+    changed_files: &[PathBuf],
+    prune_untouched: bool,
+) -> Option<CompileResult> {
+    if std::env::var_os("WHIZZLER_DAEMON").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let whizzlerd = find_whizzlerd()?;
+    let dir = pool_dir();
+    if crate::store::create_private_dir_all(&dir).is_err() {
+        return None;
+    }
+    let slot = try_acquire_slot(&dir, worker_count())?;
+    let stream = connect_or_spawn(&whizzlerd, &slot.sock_path)?;
+
+    static FAST_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = FAST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stdout_path = dir.join(format!("fast-{pid}-{seq}.out"));
+    let stderr_path = dir.join(format!("fast-{pid}-{seq}.err"));
+
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = Cleanup(stdout_path.clone(), stderr_path.clone());
+
+    let changed_strs: Vec<String> = changed_files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let filtered_env: Vec<(&str, &str)> = env
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "CARGO_MAKEFLAGS" | "MAKEFLAGS"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let req = serde_json::json!({
+        "cwd": cwd,
+        "args": args,
+        "env": filtered_env,
+        "delta_rlib": delta_rlib.to_string_lossy(),
+        "changed_files": changed_strs,
+        "prune_untouched": prune_untouched,
+        "strip_incremental": prune_untouched,
+        "stdout_path": stdout_path.to_string_lossy(),
+        "stderr_path": stderr_path.to_string_lossy(),
+    });
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+
+    let mut reader = BufReader::new(stream);
+    if reader.get_mut().write_all(line.as_bytes()).is_err()
+        || reader.get_mut().flush().is_err()
+    {
+        let _ = fs::remove_file(&slot.sock_path);
+        return None;
+    }
+
+    let mut resp = String::new();
+    if reader.read_line(&mut resp).ok()? == 0 {
+        let _ = fs::remove_file(&slot.sock_path);
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(resp.trim()).ok()?;
+    let exit_code = v.get("exit_code").and_then(|x| x.as_i64())? as i32;
+    if exit_code == 101 {
+        return None;
+    }
+    let delta_hit = v.get("delta_hit").and_then(|x| x.as_bool()).unwrap_or(false);
+    let stdout = fs::read(&stdout_path).unwrap_or_default();
+    let stderr = fs::read(&stderr_path).unwrap_or_default();
+    Some(CompileResult { exit_code, stderr, stdout, delta_hit })
+}
+
 #[cfg(not(unix))]
 pub fn try_compile(
     _compiler: &[String],

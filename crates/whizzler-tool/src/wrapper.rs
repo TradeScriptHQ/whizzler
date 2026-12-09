@@ -3724,8 +3724,26 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // (`front::compilation_config`): what a target directory holds stays
     // valid when the mode changes.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
-    let threads = if uses_whizzler || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let clippy = is_clippy_driver(&compiler[0]);
+    let is_delta_candidate = delta_rlib(inv, uses_whizzler, clippy, std::env::var_os("WHIZZLER_DELTA").as_deref()).is_some();
+    let adaptive_threads = if is_delta_candidate
+        && ctx.threads.is_some()
+        && std::env::var("WHIZZLER_THREADS").ok().filter(|v| !v.is_empty()).is_none()
+    {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get().clamp(4, 8))
+            .unwrap_or(4);
+        Some(n.to_string())
+    } else {
+        None
+    };
+    let threads = if adaptive_threads.is_some() {
+        &adaptive_threads
+    } else if uses_whizzler || !codegen {
+        &ctx.threads
+    } else {
+        &ctx.llvm_threads
+    };
     // Clippy is not tested with the parallel frontend.
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
         extra.push(n);
@@ -3836,6 +3854,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             remove_delta_sidecars(&rlib);
             if run.as_ref().is_ok_and(|(e, ..)| e.code == Some(0)) && delta.is_some() {
                 save_delta_baselines(inv, &rlib);
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
+                    crate::fast_edit::record_crate(&rlib, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
+                }
             }
         }
         return match run {
