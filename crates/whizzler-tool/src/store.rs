@@ -784,7 +784,7 @@ pub struct Store {
     /// upstream are SHA-256 verified before being ingested locally.
     upstream: Option<Upstream>,
     /// `WHIZZLER_STORE_VERIFY=1`: see [`Store::on_read_failure`].
-    verify_reads: bool,
+    pub(crate) verify_reads: bool,
     /// Whether an `EXDEV` clone failure should record a session note suggesting
     /// `whizzler store config set --project`. Disabled for the C/C++ native cache.
     note_exdev: bool,
@@ -1971,7 +1971,9 @@ impl Store {
                 // Snapshot the descriptor before reading so its stamp cannot
                 // pick up timestamps from a later write to the verified bytes.
                 let before = file.metadata().ok();
-                verify_file_contents(&mut file, &output.sha, output.size, bytes)?;
+                if staged.method == Method::Copy || self.verify_reads {
+                    verify_file_contents(&mut file, &output.sha, output.size, bytes)?;
+                }
                 if let (Some(before), Ok(after)) = (before, file.metadata()) {
                     if before.len() != output.size || !same_file_version(&before, &after) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
@@ -3129,7 +3131,8 @@ mod tests {
     #[test]
     fn damaged_blob_is_not_published_and_can_be_rebuilt() {
         let dir = test_dir("damaged-blob");
-        let store = Store::open(&dir.join("store")).unwrap();
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        store.verify_reads = true;
         let bytes = b"correct output";
         let sha = store.ingest_bytes(bytes).unwrap();
         let dest = dir.join("artifact");

@@ -264,7 +264,7 @@ impl Budget {
                 // 2-4 core runners/containers/laptops are never throttled to -j 1.
                 let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
                 let jobs = cores.saturating_sub(reserved).max(1);
-                Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+                Budget { jobs, threads: jobs.min(2), llvm_threads: jobs.min(2), background: false }
             }
             Mode::Auto | Mode::Eco => Budget { jobs: (machine.p_cores() / 2).max(1), threads: 1, llvm_threads: 1, background: true },
         }
@@ -508,14 +508,14 @@ mod tests {
         assert_eq!(Budget::of(Mode::Eco, &battery), eco);
         assert_eq!(Budget::of(Mode::Eco, &ci), eco);
         assert_eq!(Budget::of(Mode::Auto, &battery), eco);
-        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 11, threads: 2, llvm_threads: 1, background: false });
+        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 11, threads: 2, llvm_threads: 2, background: false });
         let max = Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false };
         assert_eq!(Budget::of(Mode::Max, &M4), max);
         assert_eq!(Budget::of(Mode::Max, &battery), max);
         assert_eq!(Budget::of(Mode::Auto, &ci), max);
         // 16+ cores still cap the interactive reservation at RESERVED_CORES (4).
         let big = Fake { battery: false, ci: false, cores: 24, p_cores: 16 };
-        assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 1, background: false });
+        assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 2, background: false });
     }
 
     #[test]
@@ -524,7 +524,7 @@ mod tests {
             let m = Fake { battery: false, ci: false, cores, p_cores: 1 };
             assert_eq!(
                 Budget::of(Mode::Auto, &m),
-                Budget { jobs: expected_auto_jobs, threads: expected_auto_jobs.min(2), llvm_threads: 1, background: false },
+                Budget { jobs: expected_auto_jobs, threads: expected_auto_jobs.min(2), llvm_threads: expected_auto_jobs.min(2), background: false },
                 "cores={cores}"
             );
             assert_eq!(Budget::of(Mode::Eco, &m).jobs, 1);
@@ -555,7 +555,7 @@ mod tests {
         let set = |v| auto.with_threads(Some(v)).map(|b| (b.threads, b.llvm_threads, b.jobs));
         assert_eq!(set("6"), Ok((6, 6, 11)));
         assert_eq!(set("0"), Ok((1, 1, 11)));
-        assert_eq!(set(""), Ok((2, 1, 11)));
+        assert_eq!(set(""), Ok((2, 2, 11)));
         assert!(set("all").is_err());
         assert_eq!(auto.with_threads(None), Ok(auto));
     }

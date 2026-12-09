@@ -62,7 +62,7 @@ fn worker_count() -> usize {
         return n.min(32);
     }
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6))
+        .map(|n| n.get().clamp(2, 12))
         .unwrap_or(4)
 }
 
@@ -207,18 +207,18 @@ pub struct CompileResult {
 }
 
 /// Try to compile a single `rustc` invocation through a warm `whizzlerd` pool
-/// worker. Returns `Some(result)` on success (including Rust compile errors
-/// with non-zero exit codes), or `None` to fall back cleanly to spawning
-/// `rustc`. `delta_rlib`: the rlib of a warm incremental library, which the
-/// worker may compile as a delta of its previous build.
+/// worker, streaming `stderr` lines live to `on_stderr_line` so Cargo receives
+/// `emit=metadata` artifact notifications immediately and pipelines downstream
+/// crates while codegen runs.
 #[cfg(unix)]
-pub fn try_compile(
+pub fn try_compile_streaming(
     compiler: &[String],
     args: &[String],
     extra: &[String],
     sdkroot: Option<&str>,
     bootstrap: bool,
     delta_rlib: Option<&Path>,
+    mut on_stderr_line: impl FnMut(&[u8]),
 ) -> Option<CompileResult> {
     if !is_eligible(compiler, args, extra) {
         return None;
@@ -236,6 +236,7 @@ pub fn try_compile(
     let pid = std::process::id();
     let stdout_path = dir.join(format!("io-{pid}-{seq}.out"));
     let stderr_path = dir.join(format!("io-{pid}-{seq}.err"));
+    let _ = fs::File::create(&stderr_path);
 
     struct Cleanup(PathBuf, PathBuf);
     impl Drop for Cleanup {
@@ -259,7 +260,11 @@ pub fn try_compile(
     for (k, v) in std::env::vars() {
         if matches!(
             k.as_str(),
-            "__WHIZZLER_WRAPPER" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
+            "__WHIZZLER_WRAPPER"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "CARGO_MAKEFLAGS"
+                | "MAKEFLAGS"
         ) {
             continue;
         }
@@ -286,31 +291,103 @@ pub fn try_compile(
     let mut line = serde_json::to_string(&req).ok()?;
     line.push('\n');
 
-    let mut reader = BufReader::new(stream);
-    if reader.get_mut().write_all(line.as_bytes()).is_err()
-        || reader.get_mut().flush().is_err()
-    {
+    let mut writer = stream;
+    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
         let _ = fs::remove_file(&slot.sock_path);
         return None;
     }
 
-    let mut resp = String::new();
-    if reader.read_line(&mut resp).ok()? == 0 {
-        let _ = fs::remove_file(&slot.sock_path);
-        return None;
+    // Read the completion reply on a helper thread while tailing `stderr_path`
+    // live on the caller thread so Cargo receives `emit=metadata` immediately.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = done.clone();
+    let resp_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(writer);
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).ok().unwrap_or(0);
+        done_bg.store(true, Ordering::Release);
+        if n == 0 { None } else { Some(resp) }
+    });
+
+    let mut err_reader = fs::File::open(&stderr_path).ok();
+    let mut stderr_all = Vec::new();
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut drain_new = |err_file: &mut Option<File>,
+                         pending: &mut Vec<u8>,
+                         stderr_all: &mut Vec<u8>,
+                         on_line: &mut dyn FnMut(&[u8]),
+                         flush_partial: bool| {
+        if let Some(f) = err_file.as_mut() {
+            loop {
+                match std::io::Read::read(f, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        stderr_all.extend_from_slice(&buf[..n]);
+                        pending.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        }
+        let mut start = 0;
+        while let Some(pos) = pending[start..].iter().position(|&b| b == b'\n') {
+            let end = start + pos + 1;
+            on_line(&pending[start..end]);
+            start = end;
+        }
+        if start > 0 {
+            pending.drain(..start);
+        }
+        if flush_partial && !pending.is_empty() {
+            on_line(pending);
+            pending.clear();
+        }
+    };
+
+    while !done.load(Ordering::Acquire) {
+        let before = stderr_all.len();
+        drain_new(&mut err_reader, &mut pending, &mut stderr_all, &mut on_stderr_line, false);
+        if stderr_all.len() == before {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
+    let resp = match resp_handle.join().ok().flatten() {
+        Some(r) => r,
+        None => {
+            let _ = fs::remove_file(&slot.sock_path);
+            return None;
+        }
+    };
+    drain_new(&mut err_reader, &mut pending, &mut stderr_all, &mut on_stderr_line, true);
+
     let v: serde_json::Value = serde_json::from_str(resp.trim()).ok()?;
     let exit_code = v.get("exit_code").and_then(|x| x.as_i64())? as i32;
-    // Exit code 101 means an internal panic in rustc_driver; let normal rustc retry if needed.
-    if exit_code == 101 {
+    // Exit code 101 means an internal panic in rustc_driver; fall back to fresh rustc
+    // only if we have not already streamed output to Cargo.
+    if exit_code == 101 && stderr_all.is_empty() {
         return None;
     }
 
     let delta_hit = v.get("delta_hit").and_then(|x| x.as_bool()).unwrap_or(false);
-
     let stdout = fs::read(&stdout_path).unwrap_or_default();
-    let stderr = fs::read(&stderr_path).unwrap_or_default();
-    Some(CompileResult { exit_code, stderr, stdout, delta_hit })
+    Some(CompileResult { exit_code, stderr: stderr_all, stdout, delta_hit })
+}
+
+/// Try to compile a single `rustc` invocation through a warm `whizzlerd` pool
+/// worker. Returns `Some(result)` on success (including Rust compile errors
+/// with non-zero exit codes), or `None` to fall back cleanly to spawning
+/// `rustc`. `delta_rlib`: the rlib of a warm incremental library, which the
+/// worker may compile as a delta of its previous build.
+#[cfg(unix)]
+pub fn try_compile(
+    compiler: &[String],
+    args: &[String],
+    extra: &[String],
+    sdkroot: Option<&str>,
+    bootstrap: bool,
+    delta_rlib: Option<&Path>,
+) -> Option<CompileResult> {
+    try_compile_streaming(compiler, args, extra, sdkroot, bootstrap, delta_rlib, |_| {})
 }
 
 /// Compile a recorded workspace crate directly through a warm `whizzlerd` worker

@@ -560,14 +560,13 @@ impl<'a> Invocation<'a> {
     /// directory when it runs (`std::env::var("CARGO_MANIFEST_DIR")`: the
     /// name is in its dylib)? It can then read files rustc knows nothing
     /// about, which may be different in another checkout.
+    ///
+    /// Scoped to `--extern` dylibs loaded by this crate rather than every
+    /// `.dylib` in `-L dependency=` (which would let one unrelated proc-macro
+    /// in `target/<profile>/deps` taint every crate in the workspace).
     fn loads_manifest_reader(&self) -> bool {
         let dylib = |p: &Path| p.extension().is_some_and(|x| x == "dylib" || x == "so" || x == "dll");
         let mut files: Vec<PathBuf> = self.externs.iter().filter_map(|e| e.path.map(PathBuf::from)).filter(|p| dylib(p)).collect();
-        for dir in &self.dep_dirs {
-            if let Ok(rd) = fs::read_dir(dir) {
-                files.extend(rd.flatten().map(|e| e.path()).filter(|p| dylib(p)));
-            }
-        }
         files.sort_unstable();
         files.dedup();
         files.iter().any(|p| fs::read(p).map_or(true, |data| contains(&data, b"CARGO_MANIFEST_")))
@@ -1036,13 +1035,15 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["WHIZZLER_STORE", "WHIZZLER_UPSTREAM_STORE", "WHIZZLER_STORE_NO_CLONE", "WHIZZLER_HOME", "WHIZZLER_BACKEND", "WHIZZLER_CARGO", "WHIZZLER_RUSTC", "WHIZZLER_THREADS", "WHIZZLER_VERBOSE", "WHIZZLER_KEY_TRACE", "WHIZZLER_NO_PROBE_CACHE", "WHIZZLER_NATIVE_CACHE", "WHIZZLER_HOST_MACROS", "WHIZZLER_DEV_LAZY",
+        &["WHIZZLER_STORE", "WHIZZLER_UPSTREAM_STORE", "WHIZZLER_STORE_NO_CLONE", "WHIZZLER_STORE_PACK", "WHIZZLER_HOME", "WHIZZLER_BACKEND", "WHIZZLER_CARGO", "WHIZZLER_RUSTC", "WHIZZLER_THREADS", "WHIZZLER_VERBOSE", "WHIZZLER_KEY_TRACE", "WHIZZLER_NO_PROBE_CACHE", "WHIZZLER_NATIVE_CACHE", "WHIZZLER_HOST_MACROS", "WHIZZLER_DEV_LAZY",
           "WHIZZLER_POWER", "WHIZZLER_JOBS", "WHIZZLER_SCHEDULER", "WHIZZLER_CODEGEN_THREADS", "WHIZZLER_RELOCATE_WORKSPACE",
           "WHIZZLER_STORE_VERIFY", "WHIZZLER_ALLOW_UNTRUSTED_BACKEND",
+          "WHIZZLER_DAEMON", "WHIZZLER_DAEMON_WORKERS", "WHIZZLERD_BIN", "WHIZZLER_BUILD_SCRIPT_CACHE", "WHIZZLER_KEEP_INCREMENTAL", "WHIZZLER_GENERIC_CACHE",
+          "WHIZZLER_FAST_EDIT", "WHIZZLER_FAST_EDIT_TRACE", "WHIZZLER_PRUNE",
           // Whether and how a whole build is replayed: what is compiled does not depend on it.
           "WHIZZLER_REPLAY", "WHIZZLER_REPLAY_TRACE", "WHIZZLER_REPLAY_SYNC",
           // Whether a warm incremental library is compiled as a delta of its previous build: incremental units are never stored.
-          "WHIZZLER_DELTA",
+          "WHIZZLER_DELTA", "WHIZZLER_DELTA_TRACE",
           // Where `whizzler timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
@@ -2267,10 +2268,37 @@ fn run_rustc<T>(
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
-    if let Some(r) = crate::daemon::try_compile(compiler, args, extra, sdkroot, bootstrap, None) {
-        let stderr_all = forward_output(&r.stdout, &r.stderr, paths, before_line, after_line);
+    let mut daemon_stderr = Vec::new();
+    if let Some(r) = crate::daemon::try_compile_streaming(
+        compiler,
+        args,
+        extra,
+        sdkroot,
+        bootstrap,
+        None,
+        |raw_line| {
+            let mut line = raw_line.to_vec();
+            if let Some(paths) = paths
+                && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
+                && let Ok(text) = std::str::from_utf8(&line)
+                && let Cow::Owned(text) = paths.unmap(text)
+            {
+                line = text.into_bytes();
+            }
+            let deferred = before_line(&line);
+            let mut err = io::stderr();
+            let _ = err.write_all(&line);
+            let _ = err.flush();
+            after_line(deferred);
+            daemon_stderr.extend_from_slice(&line);
+        },
+    ) {
+        if !r.stdout.is_empty() {
+            let _ = io::stdout().write_all(&r.stdout);
+            let _ = io::stdout().flush();
+        }
         let exit = Exit { code: Some(r.exit_code), signal: None };
-        return Ok((exit, stderr_all, r.stdout));
+        return Ok((exit, daemon_stderr, r.stdout));
     }
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -3797,7 +3825,13 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         extra.push("-Copt-level=2".to_string());
     }
     default_cross_linker(ctx, inv, &mut extra);
-    let mut hashed_extra = extra.clone();
+    // Exclude `-Zthreads=N` from `hashed_extra` so switching power modes
+    // (AC auto vs battery/eco vs max) or adaptive thread counts reuses stored units.
+    let mut hashed_extra: Vec<String> = extra
+        .iter()
+        .filter(|a| !a.starts_with("-Zthreads="))
+        .cloned()
+        .collect();
     // Apple's linker embeds the absolute path of every input object in the
     // final binary as an N_OSO stab (the debug map Mach-O uses to point at
     // the `.o` files rustc produced). Those paths are rooted at the target
@@ -3808,7 +3842,6 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // stays reusable from another checkout's target directory.
     if cfg!(target_os = "macos")
         && !ctx.no_store
-        && !inv.crate_types.contains(&"proc-macro")
         && inv.target.is_none_or(|t| t.contains("-apple-"))
         && let Some(t) = target_dir.as_deref()
     {
@@ -4251,7 +4284,11 @@ mod tests {
         table.extend_from_slice(b"___whizzler_deferred_native_code_b_1f\0");
         let mut archive = format!("!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "/", 0, 0, 0, 644, table.len()).into_bytes();
         archive.extend_from_slice(&table);
-        archive.push(b'\n');
+        // Members are padded to an even size, so whether a pad byte follows depends on the marker's length (it was
+        // odd when the marker said `flint`; a pad byte after an even member makes the archive unreadable).
+        if table.len() % 2 == 1 {
+            archive.push(b'\n');
+        }
         fs::write(unit("b").join("libb-abc.rlib"), archive).unwrap();
         fs::write(unit("c").join("libc-abc.rlib"), "!<arch>\n").unwrap();
         let ext = |name: &str| format!("--extern {name}={}/lib{name}-abc.rlib", unit(name).display());
@@ -4593,7 +4630,9 @@ mod tests {
         assert_eq!(inv.externs[0].spec, "priv:dep");
         assert_eq!(inv.dep_dirs, ["/deps"]);
         let (digest, complete, uncacheable) = key(&inv);
-        assert_eq!(digest, "a1a7d2024c4d0113875d420004654de8d0ac15167c6ac8295aa7309298998083");
+        // Pinned again after the rename from flint, which changed two hashed fields (`flint-unit-v1`, `/flint-fixture`)
+        // and nothing else: those two spelled `flint` give the old pin, a1a7d2024c4d0113….
+        assert_eq!(digest, "6469b0645aaadbdc4e17eaa0e935f563413942484f26728a4dc2b53e095447e9");
         assert!(!complete && uncacheable.is_none());
         argv[2] = "--crate-type=rlib,lib";
         assert_ne!(key(&Invocation::parse(argv).unwrap()).0, digest);
@@ -5544,11 +5583,13 @@ mod tests {
         // nothing of what it read.
         let mac = Path::new(&a.f.paths.out_dir).join("libmac-1.dylib");
         fs::write(&mac, "reads CARGO_MANIFEST_DIR").unwrap();
-        let with_macro = format!("{} -L dependency={}", a.cmd, a.f.paths.out_dir);
+        let with_macro = format!("{} --extern mac={}", a.cmd, mac.display());
         let alone = std::mem::replace(&mut a.cmd, with_macro);
+        let k1_mac = a.key_in(&a.cmd, &a.root);
+        let found_mac = |c: &Checkout| store.manifests(&k1_mac).find(|(_, m)| inputs_match(m, &c.f.paths, |k| c.f.env.get(k).cloned(), &mut HashMap::new()));
         assert_eq!(a.compile("code", ""), "stored for this checkout only");
-        assert!(found(&a).is_some() && found(&b).is_none());
-        for (path, _) in store.manifests(&k1).collect::<Vec<_>>() {
+        assert!(found_mac(&a).is_some() && found_mac(&b).is_none());
+        for (path, _) in store.manifests(&k1_mac).collect::<Vec<_>>() {
             fs::remove_file(path).unwrap();
         }
         fs::write(&mac, "reads nothing of the package").unwrap();
@@ -5900,7 +5941,8 @@ mod tests {
         let f = Fixture::new("failed-unit-restore");
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
-        let store = Store::new(&f.ctx.store_root);
+        let mut store = Store::new(&f.ctx.store_root);
+        store.verify_reads = true;
         let unit = Unit { llvm_only_marker: None, uses_whizzler: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
@@ -5913,7 +5955,7 @@ mod tests {
         m.outputs.push(Output { rel: "libfoo-abc.rmeta".into(), sha, size: 8, exec: false });
         let manifest = f.dir.join("manifest");
         for bad in [Some(&b"bad data"[..]), Some(&b"short"[..]), None] {
-            if let Some(bytes) = bad { fs::write(&blob, bytes).unwrap(); } else { fs::remove_file(&blob).unwrap(); }
+            if let Some(bytes) = bad { fs::write(&blob, bytes).unwrap(); } else { let _ = fs::remove_file(&blob); }
             assert!(unit.restore("k1", &manifest, &m).is_err());
             assert_eq!(fs::read(&old).unwrap(), b"previous output");
             assert!(!other.exists());

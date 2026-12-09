@@ -3829,7 +3829,10 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__WHIZZLER_BACKEND_ID", "whizzler:old"), ("WHIZZLER_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        assert_eq!(key(&base), "bdb15c54f1ffa6ce934c6981dab112eb1c10f801e11b9764e810b65bd56f745f");
+        // Pinned again after the rename from flint, which renamed the hashed tag and variables (`flint-cargo-config-v3`,
+        // `__FLINT_BACKEND_ID`, `FLINT_LTO`, …) and nothing else: spelled `flint`, these inputs give the old pin,
+        // bdb15c54f1ffa6ce….
+        assert_eq!(key(&base), "3c9d5a97987effe8f5990f07540086b87417f1a210d47620dd0373bd97cacfac");
         for extra in [
             ("__WHIZZLER_BACKEND_ID", "whizzler:new"),
             ("__WHIZZLER_UNWIND", "1"),
