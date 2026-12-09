@@ -426,6 +426,7 @@ dependencies = [
  "serde_json",
  "toml_edit",
  "whizzler",
+ "whizzler-object",
  "whizzler-x86_64",
 ]
 

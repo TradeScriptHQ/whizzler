@@ -2164,7 +2164,32 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
     let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
     if let (Some(cc), false) = (cc, has_explicit_linker(inv.hashed.iter().copied())) {
-        extra.push(format!("-Clinker={cc}"));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let use_patch_linker = !host_only
+            && !strips
+            && inv.crate_types.contains(&"bin")
+            && std::env::var_os("WHIZZLER_PATCH_LINK").as_deref() != Some(std::ffi::OsStr::new("0"))
+            && std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n == "whizzler"))
+                .unwrap_or(false);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let use_patch_linker = false;
+
+        if use_patch_linker {
+            if let Ok(whizzler_exe) = std::env::current_exe() {
+                // SAFETY: the wrapper has one thread.
+                unsafe { std::env::set_var("__WHIZZLER_LINKER", &cc) };
+                extra.push(format!("-Clinker={}", whizzler_exe.display()));
+                extra.push("-Clink-arg=-Wl,-headerpad,0x200".to_string());
+            } else {
+                extra.push(format!("-Clinker={cc}"));
+            }
+        } else {
+            // SAFETY: the wrapper has one thread.
+            unsafe { std::env::remove_var("__WHIZZLER_LINKER") };
+            extra.push(format!("-Clinker={cc}"));
+        }
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
 }

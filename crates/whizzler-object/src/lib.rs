@@ -17,6 +17,7 @@ mod elf;
 mod fold;
 mod local_names;
 mod macho;
+pub mod patch;
 mod symbols;
 
 /// Splits a whizzler IR symbol name into `(raw_name, is_verbatim)`.

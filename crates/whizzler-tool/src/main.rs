@@ -26,6 +26,8 @@ mod install;
 mod native_cache;
 #[cfg(unix)]
 mod native_objects;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod patch_link;
 mod power;
 mod private_tmp;
 mod remote;
@@ -132,6 +134,13 @@ fn main() -> ExitCode {
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
+    // When rustc invokes us as `-Clinker=<whizzler>` for in-place Mach-O patching (M4).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::var_os("__WHIZZLER_LINKER").is_some()
+        && !argv.first().is_some_and(|arg| rustc_like(arg))
+    {
+        return child_exit_code(patch_link::run(&argv));
+    }
     // Cargo runs us as `whizzler <rustc> <args>` during a `whizzler build`.
     if std::env::var_os("__WHIZZLER_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
         return child_exit_code(wrapper::run(&argv));
