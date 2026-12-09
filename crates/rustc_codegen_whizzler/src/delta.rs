@@ -320,6 +320,23 @@ fn hash_crate_header(tcx: TyCtxt<'_>, iface: &mut Fnv64) {
         iface.write_str(&format!("{ct:?}"));
     }
     iface.write_str(&format!("{:?}", tcx.sess.opts.optimize));
+    // Include upstream crate SVH hashes so rebuilding an upstream workspace crate
+    // automatically invalidates stale baselines instead of risking E0460.
+    let mut deps: Vec<(String, String)> = tcx
+        .crates(())
+        .iter()
+        .map(|&cnum| {
+            (
+                tcx.crate_name(cnum).as_str().to_string(),
+                format!("{:?}", tcx.crate_hash(cnum)),
+            )
+        })
+        .collect();
+    deps.sort();
+    for (name, hash) in deps {
+        iface.write_str(&name);
+        iface.write_str(&hash);
+    }
 }
 
 fn hash_non_eligible_owner(
@@ -363,7 +380,8 @@ fn hash_non_eligible_owner(
 fn compute_fn_sig_hash(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let attrs = tcx.codegen_fn_attrs(def_id);
     let mut h = Fnv64::new();
-    h.write_str(&format!("{:?}", tcx.fn_sig(def_id).skip_binder()));
+    let erased_sig = tcx.instantiate_bound_regions_with_erased(tcx.fn_sig(def_id).skip_binder());
+    h.write_str(&format!("{erased_sig:?}"));
     match tcx.visibility(def_id) {
         rustc_middle::ty::Visibility::Public => h.write_str("Public"),
         rustc_middle::ty::Visibility::Restricted(parent) => {
@@ -413,7 +431,7 @@ fn owner_canon_file(
     owner_id: rustc_hir::OwnerId,
     file_cache: &mut FxHashMap<rustc_span::SourceFileHash, Option<String>>,
 ) -> Option<String> {
-    let span = tcx.def_span(owner_id.def_id);
+    let span = tcx.def_span(owner_id.def_id).source_callsite();
     let sf = tcx.sess.source_map().lookup_source_file(span.lo());
     if let Some(cached) = file_cache.get(&sf.src_hash) {
         return cached.clone();
@@ -633,7 +651,10 @@ fn fast_diff_against_baseline(
         }
         let curr_sig = compute_fn_sig_hash(tcx, def_id);
         if curr_sig != prev_entry.sig_hash {
-            return Err("edited fn signature or attrs changed".to_string());
+            return Err(format!(
+                "edited fn signature or attrs changed ({})",
+                tcx.def_path_str(def_id)
+            ));
         }
         if tcx.asyncness(def_id).is_async() {
             let map = coro_map.get_or_insert_with(|| {

@@ -59,7 +59,7 @@ impl PruningFileLoader {
             return true;
         }
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && matches!(name, "lib.rs" | "main.rs")
+            && name == "main.rs"
         {
             return true;
         }
@@ -397,20 +397,16 @@ fn attr_forbids_pruning(src: &str, toks: &[Tok<'_>], bracket_start: usize, brack
 }
 
 /// Replace eligible untouched function bodies with `{ loop {} }`.
-/// Returns `None` if the file defines macros (`macro_rules!`, `#[macro_export]`,
-/// `#[proc_macro`) or if no bodies were pruned.
+/// Keeps `macro_rules!` blocks verbatim while still pruning eligible functions
+/// around them (including in `lib.rs`). Returns `None` for proc-macro files or
+/// when no bodies were pruned.
 pub fn prune_rust_source(src: &str) -> Option<String> {
     let toks = tokenize(src);
     if toks.is_empty() {
         return None;
     }
 
-    // Fail closed on any file defining macros so macro expansion across modules never breaks.
-    for w in toks.windows(2) {
-        if w[0].kind == TokKind::Ident("macro_rules") && w[1].kind == TokKind::Punct(b'!') {
-            return None;
-        }
-    }
+    // Fail closed on proc-macro crate source files.
     for (idx, t) in toks.iter().enumerate() {
         if t.kind == TokKind::Punct(b'#') {
             let mut j = idx + 1;
@@ -421,7 +417,7 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                 && let Some(end) = find_matching_delim(&toks, j, b'[', b']')
             {
                 let text = &src[toks[j].start..toks[end].end];
-                if text.contains("macro_export") || text.contains("proc_macro") {
+                if text.contains("proc_macro") {
                     return None;
                 }
             }
@@ -471,6 +467,26 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                     continue;
                 }
                 i += 1;
+            }
+            TokKind::Ident("macro_rules")
+                if toks.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'!')) =>
+            {
+                // Skip `macro_rules! name { ... }` / `(...)` / `[...]` completely verbatim.
+                let mut j = i + 2;
+                if matches!(toks.get(j).map(|t| t.kind), Some(TokKind::Ident(_))) {
+                    j += 1;
+                }
+                let next_i = match toks.get(j).map(|t| t.kind) {
+                    Some(TokKind::Punct(b'{')) => find_matching_delim(&toks, j, b'{', b'}').map(|e| e + 1),
+                    Some(TokKind::Punct(b'(')) => find_matching_delim(&toks, j, b'(', b')').map(|e| e + 1),
+                    Some(TokKind::Punct(b'[')) => find_matching_delim(&toks, j, b'[', b']').map(|e| e + 1),
+                    _ => None,
+                };
+                saw_const = false;
+                saw_async = false;
+                saw_forbid_attr = false;
+                pending_block = None;
+                i = next_i.unwrap_or(j);
             }
             TokKind::Ident("const") => {
                 saw_const = true;
@@ -689,11 +705,21 @@ pub trait Bar {
     }
 
     #[test]
-    fn skips_files_with_macro_rules() {
+    fn prunes_fns_around_macro_rules_while_keeping_macro_verbatim() {
         let src = r#"
-macro_rules! my_mac { () => { 1 } }
-pub fn big() -> i32 { let a = 1; let b = 2; a + b }
+macro_rules! my_mac {
+    ($x:expr) => {
+        pub fn inside_macro() -> i32 { $x + 1 + 2 + 3 }
+    };
+}
+pub fn big() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
 "#;
-        assert!(prune_rust_source(src).is_none());
+        let pruned = prune_rust_source(src).expect("should prune fn outside macro_rules!");
+        assert!(pruned.contains("pub fn inside_macro() -> i32 { $x + 1 + 2 + 3 }"));
+        assert!(pruned.contains("pub fn big() -> i32 { loop {} }"));
     }
 }

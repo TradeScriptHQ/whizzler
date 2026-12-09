@@ -29,6 +29,10 @@ struct DaemonCallbacks {
     delta_hit: bool,
     prewarm: bool,
     direct_err: Option<String>,
+    started: Instant,
+    #[cfg(unix)]
+    early_reply: Option<std::os::unix::net::UnixStream>,
+    replied_early: bool,
 }
 
 impl rustc_driver::Callbacks for DaemonCallbacks {
@@ -73,6 +77,18 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
             ) {
                 Ok(true) => {
                     self.delta_hit = true;
+                    #[cfg(unix)]
+                    if let Some(mut stream) = self.early_reply.take() {
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
+                        let ms = self.started.elapsed().as_secs_f64() * 1e3;
+                        let msg = format!(
+                            "{{\"ok\":true,\"exit_code\":0,\"compile_ms\":{ms:.2},\"delta_hit\":true}}\n"
+                        );
+                        if stream.write_all(msg.as_bytes()).is_ok() && stream.flush().is_ok() {
+                            self.replied_early = true;
+                        }
+                    }
                     return rustc_driver::Compilation::Stop;
                 }
                 Ok(false) => {
@@ -394,7 +410,10 @@ impl Drop for StdioRedirect {
     }
 }
 
-fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
+fn handle_compile(
+    req: CompileRequest,
+    #[cfg(unix)] early_reply: Option<std::os::unix::net::UnixStream>,
+) -> (bool, i32, f64, bool, bool) {
     let t0 = Instant::now();
 
     if !req.cwd.is_empty() {
@@ -427,7 +446,7 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
     let changed_files = req.changed_files.clone();
     let prune_untouched = req.prune_untouched;
     let prewarm = req.prewarm;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut callbacks = DaemonCallbacks {
             patch_dir,
             delta_rlib,
@@ -436,11 +455,15 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
             delta_hit: false,
             prewarm,
             direct_err: None,
+            started: t0,
+            #[cfg(unix)]
+            early_reply,
+            replied_early: false,
         };
         let res = rustc_driver::catch_fatal_errors(|| {
             rustc_driver::compiler_entrypoint(&rustc_args, &mut callbacks);
         });
-        (res, callbacks.direct_err, callbacks.delta_hit)
+        (res, callbacks.direct_err, callbacks.delta_hit, callbacks.replied_early)
     }));
 
     #[cfg(unix)]
@@ -456,7 +479,7 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     match result {
-        Ok((Ok(()), None, delta_hit)) => {
+        Ok((Ok(()), None, delta_hit, replied_early)) => {
             if delta_hit
                 && req.prune_untouched
                 && !req.changed_files.is_empty()
@@ -464,10 +487,12 @@ fn handle_compile(req: CompileRequest) -> (bool, i32, f64, bool) {
             {
                 finalize_pruned_incr_sessions(&pruned_incr_dir(rlib));
             }
-            (true, 0, elapsed_ms, delta_hit)
+            (true, 0, elapsed_ms, delta_hit, replied_early)
         }
-        Ok((_, Some(_), _)) | Ok((Err(_), _, _)) => (false, 1, elapsed_ms, false),
-        Err(_) => (false, 101, elapsed_ms, false),
+        Ok((_, Some(_), _, replied_early)) | Ok((Err(_), _, _, replied_early)) => {
+            (false, 1, elapsed_ms, false, replied_early)
+        }
+        Err(_) => (false, 101, elapsed_ms, false, false),
     }
 }
 
@@ -608,9 +633,17 @@ fn main() {
                         std::process::exit(0);
                     }
                     busy.store(true, Ordering::Relaxed);
+                    let mut already_replied = false;
                     let reply = match CompileRequest::from_json(trimmed) {
                         Ok(req) => {
-                            let (ok, exit_code, compile_ms, delta_hit) = handle_compile(req);
+                            let early = if req.delta_rlib.is_some() {
+                                reader.get_ref().try_clone().ok()
+                            } else {
+                                None
+                            };
+                            let (ok, exit_code, compile_ms, delta_hit, replied_early) =
+                                handle_compile(req, early);
+                            already_replied = replied_early;
                             format!(
                                 "{{\"ok\":{ok},\"exit_code\":{exit_code},\"compile_ms\":{compile_ms:.2},\"delta_hit\":{delta_hit}}}\n"
                             )
@@ -622,8 +655,9 @@ fn main() {
                     };
                     busy.store(false, Ordering::Relaxed);
                     last_activity.store(now_secs(), Ordering::Relaxed);
-                    if reader.get_mut().write_all(reply.as_bytes()).is_err()
-                        || reader.get_mut().flush().is_err()
+                    if !already_replied
+                        && (reader.get_mut().write_all(reply.as_bytes()).is_err()
+                            || reader.get_mut().flush().is_err())
                     {
                         break;
                     }
