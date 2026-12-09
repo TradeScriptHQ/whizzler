@@ -3,8 +3,9 @@
 //! [`crate::replay`].
 //!
 //! `git status` answers the same question, but right after a checkout every file carries the same second as the index,
-//! so git cannot trust its stat data: it reads and hashes every file again, on one core (land on an M4: 33 ms of a
-//! 35 ms replay). Here the files whose stat data cannot be trusted, by git's own rule, are hashed on every core. The
+//! so git cannot trust its stat data: it reads and hashes every file again, on one core (the Whizzle repository's
+//! 8,468 files on an M4 Pro: about 480 ms, against 45 ms once git has refreshed its index). Here the files whose stat
+//! data cannot be trusted, by git's own rule, are hashed on every core. The
 //! answer is only ever "clean", "ask git" or "never": anything this reader does not know (another index format, a
 //! split or sparse index, submodules, an untracked or ignored file, a file whose content is not its blob, as with
 //! end-of-line conversion) goes back to `git status`.

@@ -6,7 +6,7 @@ Nothing else needs to be read to understand whizzler; deeper subsystem notes liv
 
 **How to read it.** Part I is the model: what whizzler is for, how we think, the whole system, the laws, and the settled decisions that get Rust builds to 10x faster than Cargo on any repository. It describes the target and says nothing about today's code, apart from the dated baselines in section 6. Part II is a short table of where the code does not match the model yet. Part III lists signs of the old model so no one builds on leftovers. Part IV holds history.
 
-**House style.** Plain words. Every rule gets a concrete example from a real crate or real build (`land`, `uv`, crates.io). Every law fails closed.
+**House style.** Plain words. Every rule gets a concrete example from a real crate or real build (Whizzle Desktop, Whizzle Sheets, `uv`, crates.io). Every law fails closed.
 
 **How it changes.** A new ruling is written into Part I in place (with its date); what it replaces moves to Part III. Any code change that closes a gap updates Part II in the same commit. Pass lines (measured before/after numbers) live in the commit or pull request.
 
@@ -23,8 +23,8 @@ Said another way: whizzler has two distinct jobs that compose cleanly without bl
 1. **The content-addressed store (never compile the same unit twice).** Every compiled crate, generic instantiation, native C/C++ object, and whole-build artifact is named by the exact cryptographic hash of every input that shaped it. Whether the build runs with whizzler's own backend or with `--llvm`, an unchanged unit is cloned in milliseconds — across local git worktrees, agent swarms, CI runners, and a signed public crates.io registry store.
 2. **The Rust-only native backend (compile new code fast without LLVM).** For the small fraction of code that actually changed — or when compiling fresh — whizzler lowers Rust MIR directly to a compact SSA IR, runs only sound, high-return optimizations, encodes native machine code directly to Mach-O/ELF without an assembler, and patches changed functions directly into existing binaries.
 
-What real repositories (`land`, `uv`, and adversarial audits) taught us:
-- **Most of a "cold" Rust build is somebody else's code.** On `land` (110 crates), 96 crates (87%) are unmodified crates.io dependencies (`ring`, `rustls`, `serde`, `zstd`, `icu_*`, `ureq`, `ed25519-dalek`). On `uv` (453s cold Cargo build), hundreds of crates are public dependencies. Speeding up codegen alone can never beat the `rustc` frontend floor (~2x cold); eliminating redundant compilation of crates.io dependencies and generics is what unlocks 10x+ on any repository.
+What real repositories (Whizzle Desktop, `uv`, and adversarial audits) taught us:
+- **Most of a "cold" Rust build is somebody else's code.** On Whizzle Desktop (595 crates), 550 crates (92%) are unmodified crates.io dependencies (`tokio`, `rustls`, `ring`, `serde`, `zstd`, `rusqlite`, `aws-lc-sys`), 16 more are Tauri from git, and only 29 are Whizzle's own. On `uv` (453s cold Cargo build), hundreds of crates are public dependencies. Speeding up codegen alone can never beat the `rustc` frontend floor (~2x cold); eliminating redundant compilation of crates.io dependencies and generics is what unlocks 10x+ on any repository.
 - **Silent wrong code destroys trust faster than speed wins it.** In a compiler, a single silent miscompile (`255u8.checked_add(1)` returning `Some(0)`, or a stack local overwriting another local) costs more than ten thousand fast builds save. Every optimization and every cache hit must fail closed.
 - **Debug edit loops and multi-worktree agent loops dominate developer time.** Re-linking a whole binary after editing one function body wastes seconds; rebuilding 100 unchanged crates in a fresh agent worktree wastes a minute.
 
@@ -46,7 +46,7 @@ Example: instead of seven optimizer passes each writing their own list of which 
 - One metadata-preserving function constructor (`Function::with_meta_from`) so no lowering pass can ever drop `ptr_32`, `locs`, `stack_protector`, or `section`.
 - Real Rust sum types (`Unvisited | External | Slot(u32) | Multi`) instead of overloaded sentinel integers (`u32::MAX`).
 
-**Prove it against LLVM continuously.** Every merge to `main` passes through `land` running unit tests, a regression suite covering every previously found bug, and a seeded differential fuzzer compiling and executing randomized Rust programs with both LLVM and whizzler (with `WHIZZLER_VERIFY_EACH_PASS=1`).
+**Prove it against LLVM continuously.** Every merge to `main` passes CI (`cargo test --workspace` in `.github/workflows/ci.yml`): unit tests, a regression suite covering every previously found bug, and a seeded differential fuzzer compiling and executing randomized Rust programs with both LLVM and whizzler (with `WHIZZLER_VERIFY_EACH_PASS=1`).
 
 ## 3. The whole system, and what flows where
 
@@ -80,7 +80,7 @@ flowchart TD
 What each layer owns:
 - **CLI & resident daemon (`whizzler-tool`):** Intercepts Cargo invocations, resolves exact build identity (never trusting `mtime` or undocumented Cargo folder layouts), schedules builds across all checkouts on one machine, and keeps dependency metadata warm in memory so workspace crates pipeline without repeated process spawns.
 - **Unified store (`store.rs` + `replay.rs` + `native_cache.rs`):** One content-addressed blob pool with copy-on-write (`clonefile` / `FICLONE`) materialization, full `verify` and `gc` coverage, and strict fail-closed input hashing. Never hard-links store blobs into mutable `target/` paths.
-- **Signed public crates.io store (Milestone 1):** Pre-compiled, quorum-signed `.rmeta` and `.whizzler-lto` units for crates.io packages (built by multi-cloud `land` runners), keyed by exact crate hash, enabled features, target triple, rustc version, and flags. Works for **any** Rust repository; exotic feature sets or custom `build.rs` scripts fall back seamlessly to local compilation.
+- **Signed public crates.io store (Milestone 1):** Pre-compiled, quorum-signed `.rmeta` and `.whizzler-lto` units for crates.io packages (built by multi-cloud CI runners), keyed by exact crate hash, enabled features, target triple, rustc version, and flags. Works for **any** Rust repository; exotic feature sets or custom `build.rs` scripts fall back seamlessly to local compilation.
 - **Parallel MIR→IR & generic cache (Milestone 3):** Lowers MIR across worker threads and caches monomorphized generic functions (`Vec::push`, `serde_json`, `core::fmt`) by `(DefId, Substs)` across crates so no generic is lowered or optimized twice.
 - **Optimizer (`whizzler-opt`) & IR (`whizzler-ir`):** Every pass obeys the single `InstData` effect contract and algebraic lattices. Passes are kept only if they are both provably sound (passing the differential fuzzer) and measurably worth their compile time.
 - **Codegen & object writer (`whizzler-codegen`, `whizzler-aarch64`, `whizzler-x86_64`, `whizzler-object`):** Direct machine-code encoding with full support for `#[used]` (`N_NO_DEAD_STRIP` / `S_ATTR_NO_DEAD_STRIP` / `SHF_GNU_RETAIN`), custom `#[link_section]` on both statics and functions, and DWARF line info (including legalized `i128` functions). Milestone 4 extends `whizzler-object` into an incremental function-level patcher for sub-250ms edit loops.
@@ -92,32 +92,31 @@ What each layer owns:
 3. **Complete input closure.** A cached unit or replay record is served only when every input that influenced it (source bytes, lockfile, Cargo configs, compiler version, codegen flags, env vars, untracked/external dep-info files) is hashed and matches. Missing evidence means cache miss.
 4. **Single effect authority.** Optimizer passes do not maintain private copies of memory/sync/volatile/trap classification; they call `InstData`'s effect methods.
 5. **Metadata preservation across IR transforms.** Any pass that constructs a replacement `Function` uses `Function::with_meta_from` and propagates instruction source locations (`loc`/`set_loc`).
-6. **Continuous differential proof.** No change merges to `main` without passing `unit` and `diff` (LLVM-vs-whizzler regression + randomized safe-Rust differential fuzzer with `WHIZZLER_VERIFY_EACH_PASS=1`) in `.land/tests`.
+6. **Continuous differential proof.** No change merges to `main` without passing `unit` and `diff` (LLVM-vs-whizzler regression + randomized safe-Rust differential fuzzer with `WHIZZLER_VERIFY_EACH_PASS=1`) in CI (`cargo test --workspace`, `.github/workflows/ci.yml`).
 
 ## 5. The 10x revamp roadmap (any Rust repository)
 
 | Milestone | What changes | Primary bottleneck eliminated |
 |---|---|---|
-| **M0 — Soundness & structural baseline** | Fix all Round 1 & 2 miscompiles, unify `InstData` effects, algebraic `stack_color`, CoW replay, `#[used]`/`#[link_section]`, differential fuzzer in `.land/tests`. | Trust blocker: makes whizzler safe to turn on everywhere. |
-| **M1 — Signed public crates.io store** | Quorum-signed prebuilt crates.io units (keyed by crate + features + target + flags), streamed on cold miss into the local store. | Eliminates 75–95% of cold-build crates on any Rust repo (`land`: 96/110 crates; `uv`: hundreds). |
+| **M0 — Soundness & structural baseline** | Fix all Round 1 & 2 miscompiles, unify `InstData` effects, algebraic `stack_color`, CoW replay, `#[used]`/`#[link_section]`, differential fuzzer in CI. | Trust blocker: makes whizzler safe to turn on everywhere. |
+| **M1 — Signed public crates.io store** | Quorum-signed prebuilt crates.io units (keyed by crate + features + target + flags), streamed on cold miss into the local store. | Eliminates 75–95% of cold-build crates on any Rust repo (Whizzle Desktop: 550/595 crates; `uv`: hundreds). |
 | **M2 — Resident workspace daemon (`whizzlerd`)** | Keep `std` & dependency `.rmeta` warm in RAM, pipeline crate metadata across workspace members, share one cross-checkout jobserver. | Eliminates repeated `rustc` spawns, metadata re-parsing, and serial crate-chain idling. |
-| **M3 — Parallel MIR→IR & cross-crate generic cache** | Parallelize MIR lowering off `rustc`'s main thread; cache monomorphized generic bodies across crates in the store. | Cuts MIR→IR lowering (`3.4s` → `<0.4s` on `land`) and eliminates duplicate generic codegen in `axum`/`serde`/`diesel`/`bevy` repos. |
+| **M3 — Parallel MIR→IR & cross-crate generic cache** | Parallelize MIR lowering off `rustc`'s main thread; cache monomorphized generic bodies across crates in the store. | Cuts MIR→IR lowering time and eliminates duplicate generic codegen in `axum`/`serde`/`diesel`/`bevy` repos. |
 | **M4 — Incremental function-level hot-patching** | Recompile only modified function bodies and patch directly into existing Mach-O/ELF binaries via `whizzler-object`. | Drops debug & release 1-line edit loops from `1.5–2.1s` → `100–250ms`. |
 | **M5 — Parallel Rust frontend + speculative borrowck (moonshot)** | Multi-core parsing/typecheck straight to `whizzler-ir`, running borrow-checking in parallel with codegen (abort link on borrow error). | Breaks through the `rustc` frontend floor for 10x cold builds even on 100% first-party zero-cache code. |
 
 ## 6. Baselines and target pass lines
 
-Measured baselines (7 Dec 2026, `land` 110-crate workspace & `uv`, offline):
+Measured baselines (9 Dec 2026, Apple M4 Pro 14-core, offline; Whizzle Desktop is a 595-crate Tauri + CEF app built in debug, Whizzle Sheets a 99-crate library built in release; `uv` and the last row from 7 Dec on Linux 16-core). Targets for the Whizzle rows are the speedups over Cargo set on 7 Dec for the same kind of workload.
 
-| Workload | Cargo baseline | Whizzler today (7 Dec 2026) | Target after M1–M4 | Target after M5 |
+| Workload | Cargo baseline | Whizzler today (9 Dec 2026) | Target after M1–M4 | Target after M5 |
 |---|---|---|---|---|
-| `land` cold release (Linux 16-core, fresh machine) | 59.4s | 27.8s (2.1x) | **4 – 6s** (10–15x) | **3 – 4s** |
-| `land` cold release (Mac M4 18-core, fresh machine) | 20.1s | 14.1s (1.4x) | **2.5 – 3.5s** (6–8x) | **1.5 – 2.5s** |
-| `land` cold debug test build (`.land/tests` build step) | 13.5s | 10.5s (1.3x) | **1.5 – 2.5s** (6–9x) | **1 – 1.5s** |
-| `land` release edit (1 function, LTO) | 12.5s (Linux) | 1.45s (8.6x) | **0.25 – 0.5s** (25–50x) | **< 0.1s** |
-| `land` debug edit (1 function) | 0.99s (Linux) | 2.06s (0.5x) | **0.1 – 0.2s** (5–10x) | **< 0.1s** |
-| `land` fresh worktree, 1 crate changed (warm store) | 20.1s / 59.4s | 2.6s (0 changed) / ~4s | **0.4 – 0.8s** (25–75x) | **< 0.3s** |
-| `land` fresh worktree, unchanged commit (replay) | 20.1s / 59.4s | 14 – 21 ms | **10 – 20 ms** (>1000x) | **10 – 20 ms** |
+| Whizzle Desktop cold debug build (fresh clone) | 245.7s | 599.6s (0.4x) | **6–9x** | **9–13x** |
+| Whizzle Desktop debug edit (1 function) | 57.0s | 33.1s (1.7x) | **5–10x** | **> 10x** |
+| Whizzle Desktop fresh clone, unchanged commit (warm store; debug artifacts hold their path, so no replay) | 245.7s | 197 – 242s (1.0 – 1.2x) | **25–75x** | **> 65x** |
+| Whizzle Sheets cold release build (fresh clone) | 40.0s | 41.4s (1.0x) | **6–8x** | **8–13x** |
+| Whizzle Sheets release edit (1 function, library, no LTO) | 2.78s | 2.10s (1.3x) | **25–50x** | **> 125x** |
+| Whizzle Sheets fresh clone, unchanged commit (warm store; a library has nothing to replay) | 40.0s | 9.9s (4.0x) | **25–75x** | **> 65x** |
 | `uv` cold release (Linux 16-core, fresh machine) | 452.8s | ~200s | **20 – 35s** (13–22x) | **10 – 20s** |
 | 100k-LOC 100% first-party cold build (zero cache) | ~60s | ~28s | ~15s (M2+M3) | **5 – 7s** (9–12x) |
 
@@ -131,10 +130,10 @@ Measured baselines (7 Dec 2026, `land` 110-crate workspace & `uv`, offline):
 | Sound `whizzler-opt` passes & algebraic lattices | **Yes (M0 complete).** Fixed `licm`, `heapfwd`, `alias`, `fnattr`, `deadloop`, `cse` cross-width `add_no_overflow`, `stack_color` `Src` sum type, `ifconv` volatile/trap barrier, `memcpyopt`/`slp`/`heapfwd` acquire barriers, `dse` no-fnattr `read_after`, `slotfwd` 32-bit sign-extension, `eqprop` wide switch keys. | `differential_gate` (`regression_suite_matches_llvm` + `differential_fuzz_safe_rust`) |
 | `i128` legalization & debug line preservation (`whizzler-codegen`) | **Yes.** `legalize_i128` uses `Function::with_meta_from` and carries `f.locs` onto every lowered instruction. | `differential_gate`, `objdump --line-numbers` |
 | Mach-O & ELF object emission (`whizzler-object`) | **Yes.** `#[used]` (`N_NO_DEAD_STRIP` + `S_ATTR_NO_DEAD_STRIP` on Mach-O; `SHF_GNU_RETAIN` on ELF) and `#[link_section]` on both statics and non-naked functions. | `differential_gate` (Mach-O & ELF) |
-| `rustc_codegen_whizzler` lowering & shims | **Mostly.** Fixed macOS `no_std` `system_malloc_fast_path` (`std` check), x86 `cpuid` mnemonic/width check, `AtomicU128` C-bool / Linux `libatomic` fallback, `simd` masked gather/scatter trap safety, `rustc_codegen_whizzler` fallback notes on fatal errors, and `asm!` signed `const` / `may_unwind` / AArch64 frame fallback. Still pending: parallel MIR→IR lowering (M3). | `differential_gate`, `land` full release build (110/110 crates, 0 fallbacks) |
+| `rustc_codegen_whizzler` lowering & shims | **Mostly.** Fixed macOS `no_std` `system_malloc_fast_path` (`std` check), x86 `cpuid` mnemonic/width check, `AtomicU128` C-bool / Linux `libatomic` fallback, `simd` masked gather/scatter trap safety, `rustc_codegen_whizzler` fallback notes on fatal errors, and `asm!` signed `const` / `may_unwind` / AArch64 frame fallback. Still pending: parallel MIR→IR lowering (M3). | `differential_gate`, Whizzle Desktop full debug build (763/763 units, 0 fallbacks) |
 | Content-addressed store & CoW replay (`whizzler-tool`) | **Yes.** Fixed `replay.rs` dep-info/env tracking (`LD_RUN_PATH`, `TOOLCHAINS`), `--manifest-path` exclusion, CoW `clone_or_copy` (zero hard-link blob mutation), unified `replay` into the single `v1/blobs/` pool (`store verify` checks replay blob presence; `store gc` traces live replay SHAs in one sweep), `ctime`-based source change detection in `Unit::put`, and Linux `DLL_EXTENSION` in `HostRecord`. | `cargo test -p whizzler-tool --bin whizzler`, CoW replay isolation test |
-| Continuous differential fuzzer gate (`.land/tests`) | **Yes.** `diff` unit runs regression suite + seeded safe-Rust differential fuzzer with `WHIZZLER_VERIFY_EACH_PASS=1` against LLVM on every merge. | `.land/tests` (`diff`) |
-| **M1** — Signed public crates.io store | **M1a + M1b landed.** Local/mounted AND HTTP/HTTPS read-only upstream store (`WHIZZLER_UPSTREAM_STORE=<dir|http://...|https://...>`) with mandatory SHA-256 verification on ingest, `whizzler store serve [--addr HOST:PORT]` built-in zero-dep HTTP/1.1 mirror server, and cross-machine `$CARGO_HOME` registry/git crate key portability (`registry_cargo_root`). Next (M1c): quorum signature verification + public crates.io runner pipeline. | `store::tests::upstream_store_read_through_and_rejects_tampered_blob`, `remote::tests::http_remote_store_serves_manifests_blobs_and_rejects_tampering`, `wrapper::tests::registry_crate_keys_match_across_different_cargo_homes`, live `land` HTTP build |
+| Continuous differential fuzzer gate (CI) | **Yes.** `differential_gate` runs the regression suite + seeded safe-Rust differential fuzzer with `WHIZZLER_VERIFY_EACH_PASS=1` against LLVM on every pull request and push to `main`. | `.github/workflows/ci.yml` (`cargo test --workspace`) |
+| **M1** — Signed public crates.io store | **M1a + M1b landed.** Local/mounted AND HTTP/HTTPS read-only upstream store (`WHIZZLER_UPSTREAM_STORE=<dir|http://...|https://...>`) with mandatory SHA-256 verification on ingest, `whizzler store serve [--addr HOST:PORT]` built-in zero-dep HTTP/1.1 mirror server, and cross-machine `$CARGO_HOME` registry/git crate key portability (`registry_cargo_root`). Next (M1c): quorum signature verification + public crates.io runner pipeline. | `store::tests::upstream_store_read_through_and_rejects_tampered_blob`, `remote::tests::http_remote_store_serves_manifests_blobs_and_rejects_tampering`, `wrapper::tests::registry_crate_keys_match_across_different_cargo_homes` |
 | **M2** — Resident workspace daemon (`whizzlerd`) | **Not started.** | — |
 | **M3** — Parallel MIR→IR & cross-crate generic cache | **Not started.** (IR body cache exists in `whizzler-ir/src/body_cache.rs` as foundation.) | — |
 | **M4** — Incremental function-level hot-patching | **Not started.** | — |

@@ -3,7 +3,8 @@
 //! Compiles self-contained Rust programs with stock `rustc` (LLVM) and with
 //! `rustc -Zcodegen-backend=<librustc_codegen_whizzler>` (with IR verification
 //! enabled between every optimizer pass) and asserts identical exit codes and
-//! stdout. Run directly or via `.land/tests` on every merge.
+//! stdout. Run directly, and by CI (`cargo test --workspace`) on every pull
+//! request and push to `main`.
 
 use std::env;
 use std::fs;
