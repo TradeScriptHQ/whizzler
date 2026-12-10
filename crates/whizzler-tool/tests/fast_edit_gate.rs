@@ -226,4 +226,15 @@ fn fast_edit_matches_a_full_build() {
     let log = build();
     assert!(log.contains("fast-patched"), "body-only edit after the fallback was not fast-patched:\n{log}");
     assert_eq!(run(), "v4 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit after the fallback");
+
+    // Adding a brand-new private helper function and calling it from an edited function
+    // must also fast-patch in place (placed into `__WHIZZLER_P` alongside the edited caller).
+    edit(
+        &gen_rs,
+        "\"v4\"\n}",
+        "helper_label()\n}\n\n#[inline(never)]\nfn helper_label() -> &'static str {\n    \"v5-helper\"\n}",
+    );
+    let log = build();
+    assert!(log.contains("fast-patched"), "adding a new private helper fn was not fast-patched:\n{log}");
+    assert_eq!(run(), "v5-helper [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with new private helper");
 }

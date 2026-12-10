@@ -598,9 +598,10 @@ pub fn try_fast_edit(
         }
     }
 
-    // Scan recorded workspace crates for modified `.rs` files.
+    // Scan recorded workspace crates for modified `.rs` files (up to 4 dirty crates).
+    const MAX_DIRTY_CRATES: usize = 4;
     let crates_dir = delta_dir.join("fast-crates");
-    let mut dirty: Option<(CrateRecord, Vec<PathBuf>)> = None;
+    let mut dirty: Vec<(CrateRecord, Vec<PathBuf>)> = Vec::new();
     for entry in fs::read_dir(&crates_dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -628,23 +629,28 @@ pub fn try_fast_edit(
             }
         }
         if !changed_files.is_empty() {
-            if dirty.is_some() {
-                trace("miss: multiple crates modified");
+            if dirty.len() >= MAX_DIRTY_CRATES {
+                trace("miss: too many crates modified");
                 return None;
             }
-            dirty = Some((rec, changed_files));
+            dirty.push((rec, changed_files));
         }
     }
 
-    let Some((crate_rec, changed_files)) = dirty else {
+    if dirty.is_empty() {
         trace("miss: 0 modified .rs files");
         return None;
-    };
+    }
 
-    // Find all linked executables that depend on this single dirty crate.
-    let dirty_canon = fs::canonicalize(&crate_rec.rlib).unwrap_or_else(|_| crate_rec.rlib.clone());
+    // Find all linked executables that depend on any dirty crate, and verify
+    // every dirty crate is linked by at least one recorded executable.
+    let dirty_canons: Vec<PathBuf> = dirty
+        .iter()
+        .map(|(rec, _)| fs::canonicalize(&rec.rlib).unwrap_or_else(|_| rec.rlib.clone()))
+        .collect();
     let bins_dir = delta_dir.join("fast-bins");
     let mut target_bins = Vec::new();
+    let mut crate_covered = vec![false; dirty.len()];
     for entry in fs::read_dir(&bins_dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -652,23 +658,32 @@ pub fn try_fast_edit(
         }
         if let Some(bin) = BinRecord::from_file(&path)
             && bin.prev_bin.is_file()
-            && bin.rlibs.iter().any(|r| {
-                *r == crate_rec.rlib
-                    || fs::canonicalize(r).unwrap_or_else(|_| r.clone()) == dirty_canon
-            })
         {
-            target_bins.push(bin);
+            let bin_rlibs: Vec<PathBuf> = bin
+                .rlibs
+                .iter()
+                .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+                .collect();
+            let mut matched_any = false;
+            for (idx, ((rec, _), canon)) in dirty.iter().zip(&dirty_canons).enumerate() {
+                if bin.rlibs.iter().any(|r| *r == rec.rlib) || bin_rlibs.iter().any(|c| c == canon) {
+                    crate_covered[idx] = true;
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                target_bins.push(bin);
+            }
         }
     }
-    if target_bins.is_empty() {
+    if target_bins.is_empty() || crate_covered.iter().any(|&c| !c) {
         trace("miss: no matching target executable in fast-bins");
         return None;
     }
 
-    // Adaptive `-Zthreads` for single-crate fast edits: 4..=12 (respects explicit WHIZZLER_THREADS).
-    let mut args = crate_rec.args.clone();
-    if allow_nightly_flags {
-        let threads = std::env::var("WHIZZLER_THREADS")
+    // Adaptive `-Zthreads` for fast edits: divide available parallelism across dirty crates.
+    let per_crate_threads = if allow_nightly_flags {
+        let total = std::env::var("WHIZZLER_THREADS")
             .ok()
             .filter(|v| !v.is_empty())
             .and_then(|v| v.parse::<usize>().ok())
@@ -677,62 +692,110 @@ pub fn try_fast_edit(
                     .map(|n| n.get().clamp(4, 12))
                     .unwrap_or(8)
             });
-        if threads > 1 {
-            args.push(format!("-Zthreads={threads}"));
-        }
-    }
+        (total / dirty.len()).max(2)
+    } else {
+        1
+    };
 
     let prune_untouched =
         std::env::var_os("WHIZZLER_PRUNE").as_deref() != Some(OsStr::new("0"));
     let t_compile = Instant::now();
-    let res = crate::daemon::try_compile_fast(
-        &crate_rec.cwd,
-        &args,
-        &crate_rec.env,
-        &crate_rec.rlib,
-        &changed_files,
-        prune_untouched,
-    )?;
+
+    let cleanup_all = || {
+        for (rec, _) in &dirty {
+            remove_delta_sidecars(&delta_dir, &rec.rlib);
+        }
+    };
+
+    let results: Vec<Option<crate::daemon::CompileResult>> = if dirty.len() == 1 {
+        let (rec, changed_files) = &dirty[0];
+        let mut args = rec.args.clone();
+        if allow_nightly_flags && per_crate_threads > 1 {
+            args.push(format!("-Zthreads={per_crate_threads}"));
+        }
+        vec![crate::daemon::try_compile_fast(
+            &rec.cwd,
+            &args,
+            &rec.env,
+            &rec.rlib,
+            changed_files,
+            prune_untouched,
+        )]
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = dirty
+                .iter()
+                .map(|(rec, changed_files)| {
+                    s.spawn(move || {
+                        let mut args = rec.args.clone();
+                        if allow_nightly_flags && per_crate_threads > 1 {
+                            args.push(format!("-Zthreads={per_crate_threads}"));
+                        }
+                        crate::daemon::try_compile_fast(
+                            &rec.cwd,
+                            &args,
+                            &rec.env,
+                            &rec.rlib,
+                            changed_files,
+                            prune_untouched,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        })
+    };
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
 
-    if res.exit_code != 0 || !res.delta_hit {
-        remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
-        let stderr_preview = String::from_utf8_lossy(&res.stderr);
-        let log_text = format!(
-            "exit={} delta_hit={} compile_ms={:.1} prune={prune_untouched}\nchanged={changed_files:?}\nstderr:\n{}\n",
-            res.exit_code,
-            res.delta_hit,
-            compile_ms,
-            stderr_preview.chars().take(4000).collect::<String>(),
-        );
-        let _ = fs::write(delta_dir.join("last-fast-edit.log"), log_text);
-        trace(&format!(
-            "miss: whizzlerd exit={} delta_hit={} compile_ms={:.1}",
-            res.exit_code, res.delta_hit, compile_ms
-        ));
-        return None;
+    for (res_opt, (_, changed_files)) in results.iter().zip(&dirty) {
+        let Some(res) = res_opt else {
+            cleanup_all();
+            return None;
+        };
+        if res.exit_code != 0 || !res.delta_hit {
+            cleanup_all();
+            let stderr_preview = String::from_utf8_lossy(&res.stderr);
+            let log_text = format!(
+                "exit={} delta_hit={} compile_ms={:.1} prune={prune_untouched}\nchanged={changed_files:?}\nstderr:\n{}\n",
+                res.exit_code,
+                res.delta_hit,
+                compile_ms,
+                stderr_preview.chars().take(4000).collect::<String>(),
+            );
+            let _ = fs::write(delta_dir.join("last-fast-edit.log"), log_text);
+            trace(&format!(
+                "miss: whizzlerd exit={} delta_hit={} compile_ms={:.1}",
+                res.exit_code, res.delta_hit, compile_ms
+            ));
+            return None;
+        }
     }
 
-    let rlib_name = crate_rec
-        .rlib
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("lib");
-    let delta_obj = delta_dir.join(format!("{rlib_name}.whizzler-delta.o"));
-    let delta_roots_file = delta_dir.join(format!("{rlib_name}.whizzler-delta.roots"));
-
     let t_patch = Instant::now();
-    let roots: Vec<String> = if delta_obj.is_file() && delta_roots_file.is_file() {
-        fs::read_to_string(&delta_roots_file)
-            .ok()?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut delta_objs: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
+    for (rec, _) in &dirty {
+        let rlib_name = rec
+            .rlib
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lib");
+        let delta_obj = delta_dir.join(format!("{rlib_name}.whizzler-delta.o"));
+        let delta_roots_file = delta_dir.join(format!("{rlib_name}.whizzler-delta.roots"));
+        if delta_obj.is_file() && delta_roots_file.is_file() {
+            let crate_roots: Vec<String> = fs::read_to_string(&delta_roots_file)
+                .ok()?
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !crate_roots.is_empty() {
+                delta_objs.push(delta_obj);
+                roots.extend(crate_roots);
+            }
+        }
+    }
 
     for bin in &target_bins {
         let tmp_out = bin
@@ -745,14 +808,14 @@ pub fn try_fast_edit(
                 || fs::rename(&tmp_out, &bin.output).is_err()
             {
                 let _ = fs::remove_file(&tmp_out);
-                remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                cleanup_all();
                 return None;
             }
             if let Some(ref pbin) = bin.profile_bin
                 && pbin.parent().is_some_and(Path::is_dir)
                 && update_profile_bin(&bin.output, pbin).is_err()
             {
-                remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                cleanup_all();
                 return None;
             }
             continue;
@@ -768,37 +831,36 @@ pub fn try_fast_edit(
             &bin.prev_bin
         };
         if cow_clone(base_bin, &tmp_out).is_err() {
-            remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+            cleanup_all();
             return None;
         }
+        let obj_refs: Vec<&Path> = delta_objs.iter().map(PathBuf::as_path).collect();
         let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-        let mut outcome =
-            patch_macho_arm64_with_roots(&tmp_out, &[delta_obj.as_path()], &root_refs);
+        let mut outcome = patch_macho_arm64_with_roots(&tmp_out, &obj_refs, &root_refs);
         if used_prep && matches!(outcome, Ok(PatchOutcome::Fallback(_))) {
             let _ = fs::remove_file(&tmp_out);
             if cow_clone(&bin.prev_bin, &tmp_out).is_ok() {
-                outcome =
-                    patch_macho_arm64_with_roots(&tmp_out, &[delta_obj.as_path()], &root_refs);
+                outcome = patch_macho_arm64_with_roots(&tmp_out, &obj_refs, &root_refs);
             }
         }
         match outcome {
             Ok(PatchOutcome::Patched(_)) => {
                 if fs::rename(&tmp_out, &bin.output).is_err() {
                     let _ = fs::remove_file(&tmp_out);
-                    remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                    cleanup_all();
                     return None;
                 }
                 if let Some(ref pbin) = bin.profile_bin
                     && pbin.parent().is_some_and(Path::is_dir)
                     && update_profile_bin(&bin.output, pbin).is_err()
                 {
-                    remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                    cleanup_all();
                     return None;
                 }
             }
             Ok(PatchOutcome::Fallback(reason)) => {
                 let _ = fs::remove_file(&tmp_out);
-                remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                cleanup_all();
                 let _ = fs::write(
                     delta_dir.join("last-fast-edit.log"),
                     format!("patcher_fallback: {reason}\ncompile_ms={compile_ms:.1}\nroots={roots:?}\n"),
@@ -812,7 +874,7 @@ pub fn try_fast_edit(
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_out);
-                remove_delta_sidecars(&delta_dir, &crate_rec.rlib);
+                cleanup_all();
                 let _ = fs::write(
                     delta_dir.join("last-fast-edit.log"),
                     format!("patcher_error: {e}\ncompile_ms={compile_ms:.1}\nroots={roots:?}\n"),

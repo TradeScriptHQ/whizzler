@@ -534,8 +534,9 @@ fn fast_diff_against_baseline(
     prev: &CrateAbiSnapshot,
     changed_files: &[PathBuf],
     pruned: bool,
-) -> Result<Vec<(LocalDefId, Option<LocalDefId>)>, String> {
+) -> Result<(Vec<(LocalDefId, Option<LocalDefId>)>, FxHashSet<DefId>), String> {
     let mut changed: Vec<(LocalDefId, &Entry)> = Vec::new();
+    let mut new_private_fn_ids: FxHashSet<DefId> = FxHashSet::default();
 
     if pruned && !changed_files.is_empty() {
         let mut changed_canon: FxHashSet<String> = FxHashSet::default();
@@ -548,6 +549,7 @@ fn fast_diff_against_baseline(
         }
         let mut file_cache: FxHashMap<rustc_span::SourceFileHash, Option<String>> = FxHashMap::default();
         let mut seen_per_file: FxHashMap<String, usize> = FxHashMap::default();
+        let mut new_private_fns_per_file: FxHashMap<String, usize> = FxHashMap::default();
         let mut dummy_iface = Fnv64::new();
 
         for (key, owner_id) in owners {
@@ -557,7 +559,7 @@ fn fast_diff_against_baseline(
             if !changed_canon.contains(&file_str) {
                 continue;
             }
-            *seen_per_file.entry(file_str).or_insert(0) += 1;
+            *seen_per_file.entry(file_str.clone()).or_insert(0) += 1;
 
             let nodes_hash = tcx
                 .hir_owner_nodes(*owner_id)
@@ -592,16 +594,33 @@ fn fast_diff_against_baseline(
                     ));
                 }
             } else {
-                return Err("new owner added in edited file".to_string());
+                // Allow newly added private, non-async, delta-eligible helper
+                // functions/methods in the edited file: they cannot affect any
+                // external crate's ABI, and `delta.rs`'s transitive worklist +
+                // `patch.rs`'s `__WHIZZLER_P` segment place them alongside the
+                // edited caller.
+                let def_id = owner_id.def_id.to_def_id();
+                let kind = tcx.def_kind(def_id);
+                if is_delta_eligible_fn(tcx, def_id, kind)
+                    && !tcx.asyncness(def_id).is_async()
+                    && !matches!(tcx.visibility(def_id), rustc_middle::ty::Visibility::Public)
+                {
+                    new_private_fn_ids.insert(def_id);
+                    *new_private_fns_per_file.entry(file_str).or_insert(0) += 1;
+                } else {
+                    return Err("new owner added in edited file".to_string());
+                }
             }
         }
 
         for cf in &changed_canon {
             let expected = prev.file_owner_counts.get(cf).copied().unwrap_or(0);
+            let added = new_private_fns_per_file.get(cf).copied().unwrap_or(0);
             let actual = seen_per_file.get(cf).copied().unwrap_or(0);
-            if actual != expected {
+            if actual != expected + added {
                 return Err(format!(
-                    "owner count changed in {cf} ({actual} vs {expected})"
+                    "owner count changed in {cf} ({actual} vs {})",
+                    expected + added
                 ));
             }
         }
@@ -647,7 +666,7 @@ fn fast_diff_against_baseline(
     }
 
     if changed.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), new_private_fn_ids));
     }
 
     // Lazily build the O(N) coroutine map ONLY if at least one dirty function is `async fn`.
@@ -694,7 +713,7 @@ fn fast_diff_against_baseline(
         }
     }
 
-    Ok(dirty_defs)
+    Ok((dirty_defs, new_private_fn_ids))
 }
 
 /// Entry point called from `whizzlerd`'s `Callbacks::after_analysis` when `delta_rlib` is set.
@@ -751,7 +770,7 @@ pub(crate) fn try_compile_delta(
         return save_baseline_and_continue("failed to parse .whizzler-abi");
     };
 
-    let dirty_defs = match fast_diff_against_baseline(tcx, &owners, &prev, changed_files, pruned) {
+    let (dirty_defs, new_private_fn_ids) = match fast_diff_against_baseline(tcx, &owners, &prev, changed_files, pruned) {
         Ok(d) => d,
         Err(reason) => return save_baseline_and_continue(&reason),
     };
@@ -854,8 +873,10 @@ pub(crate) fn try_compile_delta(
                 }
                 let needs_local_def = matches!(callee.def, InstanceKind::Shim(_))
                     || (def_id.is_local()
-                        && tcx.def_kind(def_id) == DefKind::Closure
-                        && dirty_owner_ids.iter().any(|&root_id| is_descendant_of(tcx, def_id, root_id)));
+                        && (new_private_fn_ids.contains(&def_id)
+                            || (tcx.def_kind(def_id) == DefKind::Closure
+                                && (dirty_owner_ids.iter().any(|&root_id| is_descendant_of(tcx, def_id, root_id))
+                                    || new_private_fn_ids.iter().any(|&helper_id| is_descendant_of(tcx, def_id, helper_id))))));
                 if !needs_local_def {
                     return None;
                 }
