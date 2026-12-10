@@ -183,7 +183,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Write a compact sorted-by-hash symbol index beside a prepared executable so
 /// subsequent mmap patches resolve `needed_syms` in O(K log N) (<1ms) instead
 /// of scanning millions of `LC_SYMTAB` entries on every edit.
-fn write_symidx_for_binary(buf: &[u8], symidx_path: &Path) -> Result<(), String> {
+fn write_symidx_for_binary(buf: &[u8], signed_file_size: u64, symidx_path: &Path) -> Result<(), String> {
     if buf.len() < 32 || rd_u32(buf, 0)? != macho::MH_MAGIC_64 {
         return Err("not 64-bit Mach-O".into());
     }
@@ -259,7 +259,7 @@ fn write_symidx_for_binary(buf: &[u8], symidx_path: &Path) -> Result<(), String>
     out.extend_from_slice(SYMIDX_MAGIC);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&(raw_entries.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(buf.len() as u64).to_le_bytes());
+    out.extend_from_slice(&signed_file_size.to_le_bytes());
     out.extend_from_slice(&(symoff as u64).to_le_bytes());
     out.extend_from_slice(&(nsyms as u64).to_le_bytes());
     out.extend_from_slice(&(stroff as u64).to_le_bytes());
@@ -2074,7 +2074,10 @@ pub fn prepare_patchable_base(src_binary: &Path, dst_prepared: &Path) -> Result<
         let _ = std::fs::remove_file(&tmp_path);
         ObjectError(format!("rename {} -> {}: {e}", tmp_path.display(), dst_prepared.display()))
     })?;
-    let _ = write_symidx_for_binary(&binary, &dst_prepared.with_extension("prepared.symidx"));
+    let signed_size = std::fs::metadata(dst_prepared)
+        .map(|m| m.len())
+        .unwrap_or(binary.len() as u64);
+    let _ = write_symidx_for_binary(&binary, signed_size, &dst_prepared.with_extension("prepared.symidx"));
     Ok(true)
 }
 
