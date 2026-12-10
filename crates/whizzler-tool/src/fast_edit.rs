@@ -539,6 +539,7 @@ pub fn try_fast_edit(
     cargo_args: &[String],
     cwd: &Path,
     allow_nightly_flags: bool,
+    patcher_refused: &mut bool,
 ) -> Option<i32> {
     if std::env::var_os("WHIZZLER_FAST_EDIT").as_deref() == Some(OsStr::new("0"))
         || std::env::var_os("WHIZZLER_DELTA").as_deref() == Some(OsStr::new("0"))
@@ -803,6 +804,10 @@ pub fn try_fast_edit(
                     format!("patcher_fallback: {reason}\ncompile_ms={compile_ms:.1}\nroots={roots:?}\n"),
                 );
                 trace(&format!("miss: patcher fallback ({reason})"));
+                // `patch_link.rs` checks the same roots against the same binary: a
+                // delta link would fail the same way, delete the rlib and make cargo
+                // run twice.
+                *patcher_refused = true;
                 return None;
             }
             Err(e) => {

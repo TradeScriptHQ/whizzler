@@ -2514,8 +2514,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         return CargoRun { code, stdout: String::new(), rustc_version: tc.version };
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut patcher_refused = false;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(ref pdir) = fast_profile_dir
-        && let Some(code) = crate::fast_edit::try_fast_edit(pdir, &fast_config, &parsed.cargo, &cwd, allow_nightly_flags)
+        && let Some(code) = crate::fast_edit::try_fast_edit(pdir, &fast_config, &parsed.cargo, &cwd, allow_nightly_flags, &mut patcher_refused)
     {
         if let Some(path) = session {
             let _ = fs::remove_file(path);
@@ -2525,6 +2527,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         link_tools.remove();
         drop(scheduled);
         return CargoRun { code, stdout: String::new(), rustc_version: tc.version };
+    }
+    // The patcher already refused this edit (an edited function the binary
+    // does not link): compile whole at once instead of failing a delta link.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if patcher_refused {
+        cmd.env("WHIZZLER_DELTA", "0");
     }
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
