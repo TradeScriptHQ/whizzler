@@ -3487,6 +3487,70 @@ fn without_cargo_incremental(args: &[String], out_dir: &Path) -> Option<Vec<Stri
     (found == 1).then_some(out)
 }
 
+/// Short directory name for a whizzler backend's incremental cache, derived
+/// from `ctx.backend_id`. `rustc`'s own incremental dep-graph does not hash
+/// the codegen backend dylib, so scoping `-C incremental=<dir>` by backend
+/// prevents green CGUs from hardlinking stale `.o` / `.asm.o` files produced
+/// by an older backend build (or an LLVM build).
+fn backend_incremental_tag(backend_id: &str) -> String {
+    let hex = backend_id.strip_prefix("whizzler:").unwrap_or(backend_id);
+    if hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("whizzler-{}", &hex[..16])
+    } else {
+        format!("whizzler-{}", &crate::sha256::hex_of(backend_id.as_bytes())[..16])
+    }
+}
+
+/// Rewrite every `-C incremental=<dir>` (inline or separate, `-C` or
+/// `--codegen`) in `args` to `<dir>/<backend_incremental_tag(backend_id)>`.
+/// Returns `None` if `args` has no incremental directory flag to rewrite.
+fn scope_incremental_dir(args: &[String], backend_id: &str) -> Option<Vec<String>> {
+    let tag = backend_incremental_tag(backend_id);
+    let mut out = Vec::with_capacity(args.len());
+    let mut changed = false;
+    let mut it = args.iter().peekable();
+    let scope = |dir: &str| -> Option<String> {
+        if dir.is_empty() {
+            return None;
+        }
+        let p = Path::new(dir);
+        if p.file_name().and_then(|n| n.to_str()) == Some(tag.as_str()) {
+            return None;
+        }
+        Some(p.join(&tag).to_string_lossy().into_owned())
+    };
+    while let Some(arg) = it.next() {
+        if let Some(dir) = arg.strip_prefix("-Cincremental=") {
+            if let Some(scoped) = scope(dir) {
+                out.push(format!("-Cincremental={scoped}"));
+                changed = true;
+                continue;
+            }
+        } else if let Some(dir) = arg.strip_prefix("--codegen=incremental=") {
+            if let Some(scoped) = scope(dir) {
+                out.push(format!("--codegen=incremental={scoped}"));
+                changed = true;
+                continue;
+            }
+        } else if (arg == "-C" || arg == "--codegen")
+            && let Some(next) = it.peek()
+            && let Some(dir) = next.strip_prefix("incremental=")
+        {
+            out.push(arg.clone());
+            let next = it.next().unwrap();
+            if let Some(scoped) = scope(dir) {
+                out.push(format!("incremental={scoped}"));
+                changed = true;
+            } else {
+                out.push(next.clone());
+            }
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    changed.then_some(out)
+}
+
 /// Cargo reads these comments after the wrapper returns. Add them after
 /// either compilation or restore, and also when the store is disabled.
 /// The store's key already contains these settings; its cached dep-info
@@ -3736,6 +3800,13 @@ fn try_delta(inv: &Invocation, compiler: &[String], args: &[String], extra: &[St
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>, stripped_incremental: bool) -> i32 {
     let uses_whizzler = marker.is_some();
+    let scoped_rargs;
+    let rargs = if uses_whizzler && let Some(args) = scope_incremental_dir(rargs, &ctx.backend_id) {
+        scoped_rargs = args;
+        &scoped_rargs[..]
+    } else {
+        rargs
+    };
     let env: BTreeMap<_, _> = if ctx.no_store {
         BTreeMap::new()
     } else {
@@ -5668,6 +5739,42 @@ mod tests {
             assert!(asks_for_incremental(name, "-C\x1fincremental=/x") && !asks_for_incremental(name, "-Copt-level=1"));
         }
         assert!(!asks_for_incremental("RUSTDOC", "incremental=/x"));
+    }
+
+    #[test]
+    fn incremental_dir_is_scoped_by_backend_id() {
+        let id_a = "whizzler:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id_b = "whizzler:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let tag_a = "whizzler-0123456789abcdef";
+        let tag_b = "whizzler-fedcba9876543210";
+
+        // Separate `-C incremental=<dir>` (Cargo's form).
+        let input = args("--crate-name a -C incremental=/t/release/incremental src/lib.rs");
+        let scoped_a = scope_incremental_dir(&input, id_a).unwrap();
+        assert_eq!(scoped_a, args(&format!("--crate-name a -C incremental=/t/release/incremental/{tag_a} src/lib.rs")));
+        // Idempotent if already scoped.
+        assert_eq!(scope_incremental_dir(&scoped_a, id_a), None);
+        // Different backend gets a distinct incremental directory.
+        let scoped_b = scope_incremental_dir(&input, id_b).unwrap();
+        assert_eq!(scoped_b, args(&format!("--crate-name a -C incremental=/t/release/incremental/{tag_b} src/lib.rs")));
+        assert_ne!(scoped_a, scoped_b);
+
+        // Inline and `--codegen` forms.
+        assert_eq!(
+            scope_incremental_dir(&args("-Cincremental=/x/inc"), id_a),
+            Some(args(&format!("-Cincremental=/x/inc/{tag_a}")))
+        );
+        assert_eq!(
+            scope_incremental_dir(&args("--codegen=incremental=/x/inc"), id_a),
+            Some(args(&format!("--codegen=incremental=/x/inc/{tag_a}")))
+        );
+        assert_eq!(
+            scope_incremental_dir(&args("--codegen incremental=/x/inc"), id_a),
+            Some(args(&format!("--codegen incremental=/x/inc/{tag_a}")))
+        );
+
+        // No incremental flag -> no rewrite.
+        assert_eq!(scope_incremental_dir(&args("--crate-name a -C opt-level=3 src/lib.rs"), id_a), None);
     }
 
     #[test]
