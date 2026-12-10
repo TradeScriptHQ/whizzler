@@ -35,10 +35,11 @@ use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-// v6: hash HIR owner nodes/bodies directly with spans ignored so cold (non-incremental)
-// builds produce the same baseline hashes as pruned/incremental fast-edit builds, and
-// inserting/removing lines does not invalidate unrelated items below in the same file.
-const ABI_VERSION: &str = "whizzler-abi-v6";
+// v7: hash each HIR owner by its span-offset-independent source snippet
+// (`hir_span_with_body().source_callsite()`, falling back to `opt_hash` for
+// synthetic items) so cold and incremental builds match without `-Zincremental-ignore-spans`
+// and multi-line edits do not invalidate `#[derive(...)]` items below in the same file.
+const ABI_VERSION: &str = "whizzler-abi-v7";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {
@@ -347,7 +348,7 @@ fn hash_non_eligible_owner(
     key: &str,
     owner_id: rustc_hir::OwnerId,
     kind: DefKind,
-    nodes_hash: rustc_data_structures::fingerprint::Fingerprint,
+    content_hash: &str,
     iface: &mut Fnv64,
 ) -> String {
     let mut single = Fnv64::new();
@@ -374,7 +375,7 @@ fn hash_non_eligible_owner(
                 }
             }
         } else {
-            nodes_hash.hash(h);
+            h.write_str(content_hash);
         }
     }
     single.finish_hex()
@@ -425,6 +426,25 @@ fn hash_fingerprint_hex(fp: rustc_data_structures::fingerprint::Fingerprint) -> 
     let mut bh = Fnv64::new();
     fp.hash(&mut bh);
     bh.finish_hex()
+}
+
+/// Span-offset-independent content hash for a HIR owner. Uses the owner's
+/// source snippet (`hir_span_with_body().source_callsite()`) so inserting or
+/// deleting lines above an item (or switching between cold non-incremental and
+/// pruned incremental builds) never changes unrelated items' hashes.
+fn owner_content_hash(tcx: TyCtxt<'_>, owner_id: rustc_hir::OwnerId) -> Option<String> {
+    let sm = tcx.sess.source_map();
+    let hir_id = tcx.local_def_id_to_hir_id(owner_id.def_id);
+    let body_span = tcx.hir_span_with_body(hir_id).source_callsite();
+    if let Ok(snippet) = sm.span_to_snippet(body_span)
+        && !snippet.is_empty()
+    {
+        let mut h = Fnv64::new();
+        h.write_str(&snippet);
+        return Some(h.finish_hex());
+    }
+    let fp = tcx.hir_owner_nodes(owner_id).opt_hash?;
+    Some(hash_fingerprint_hex(fp))
 }
 
 fn sorted_owners(tcx: TyCtxt<'_>) -> Vec<(String, rustc_hir::OwnerId)> {
@@ -479,7 +499,7 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
         let local_def_id = owner_id.def_id;
         let def_id = local_def_id.to_def_id();
         let kind = tcx.def_kind(def_id);
-        let nodes_hash = tcx.hir_owner_nodes(*owner_id).opt_hash?;
+        let content_hash = owner_content_hash(tcx, *owner_id)?;
 
         let mut eligible = false;
         let mut async_layout = None;
@@ -501,12 +521,12 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
                 key.clone(),
                 Entry {
                     sig_hash: compute_fn_sig_hash(tcx, def_id),
-                    body_hash: hash_fingerprint_hex(nodes_hash),
+                    body_hash: content_hash,
                     async_layout,
                 },
             );
         } else {
-            let single = hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+            let single = hash_non_eligible_owner(tcx, key, *owner_id, kind, &content_hash, &mut iface);
             non_fn_entries.insert(key.clone(), single);
         }
     }
@@ -561,13 +581,10 @@ fn fast_diff_against_baseline(
             }
             *seen_per_file.entry(file_str.clone()).or_insert(0) += 1;
 
-            let nodes_hash = tcx
-                .hir_owner_nodes(*owner_id)
-                .opt_hash
-                .ok_or_else(|| "missing HIR opt_hash".to_string())?;
+            let content_hash = owner_content_hash(tcx, *owner_id)
+                .ok_or_else(|| "missing HIR content hash".to_string())?;
             if let Some(prev_entry) = prev.entries.get(key) {
-                let curr_body = hash_fingerprint_hex(nodes_hash);
-                if curr_body != prev_entry.body_hash {
+                if content_hash != prev_entry.body_hash {
                     if changed.len() >= MAX_DELTA_ROOTS {
                         return Err(format!("more than {MAX_DELTA_ROOTS} dirty functions"));
                     }
@@ -583,7 +600,7 @@ fn fast_diff_against_baseline(
                     key,
                     *owner_id,
                     kind,
-                    nodes_hash,
+                    &content_hash,
                     &mut dummy_iface,
                 );
                 if curr_hash != *prev_other_hash {
@@ -631,14 +648,11 @@ fn fast_diff_against_baseline(
         let mut seen_eligible = 0usize;
 
         for (key, owner_id) in owners {
-            let nodes_hash = tcx
-                .hir_owner_nodes(*owner_id)
-                .opt_hash
-                .ok_or_else(|| "missing HIR opt_hash".to_string())?;
+            let content_hash = owner_content_hash(tcx, *owner_id)
+                .ok_or_else(|| "missing HIR content hash".to_string())?;
             if let Some(prev_entry) = prev.entries.get(key) {
                 seen_eligible += 1;
-                let curr_body = hash_fingerprint_hex(nodes_hash);
-                if curr_body != prev_entry.body_hash {
+                if content_hash != prev_entry.body_hash {
                     if changed.len() >= MAX_DELTA_ROOTS {
                         return Err(format!("more than {MAX_DELTA_ROOTS} dirty functions"));
                     }
@@ -646,7 +660,7 @@ fn fast_diff_against_baseline(
                 }
             } else {
                 let kind = tcx.def_kind(owner_id.def_id.to_def_id());
-                let _ = hash_non_eligible_owner(tcx, key, *owner_id, kind, nodes_hash, &mut iface);
+                let _ = hash_non_eligible_owner(tcx, key, *owner_id, kind, &content_hash, &mut iface);
             }
         }
 
