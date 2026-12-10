@@ -35,8 +35,10 @@ use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-// v5: functions returning `impl Trait` are no longer delta-eligible (baselines from v4 list them as eligible).
-const ABI_VERSION: &str = "whizzler-abi-v5";
+// v6: hash HIR owner nodes/bodies directly with spans ignored so cold (non-incremental)
+// builds produce the same baseline hashes as pruned/incremental fast-edit builds, and
+// inserting/removing lines does not invalidate unrelated items below in the same file.
+const ABI_VERSION: &str = "whizzler-abi-v6";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {

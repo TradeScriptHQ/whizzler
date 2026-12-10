@@ -29,7 +29,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::sha256::Sha256;
 
@@ -518,6 +518,60 @@ fn run_real_passthrough(real_bin: &Path, extra_args: &[String]) -> i32 {
     }
 }
 
+fn set_mtime_nofollow(path: &Path, target: SystemTime) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(dur) = target.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let ts = libc::timespec {
+        tv_sec: dur.as_secs() as libc::time_t,
+        tv_nsec: dur.subsec_nanos() as libc::c_long,
+    };
+    let times = [ts, ts];
+    // SAFETY: `c_path` is NUL-terminated and `times` is a valid 2-element array.
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+    }
+}
+
+fn clamp_path_mtime_recursive(path: &Path, cutoff: SystemTime, target: SystemTime) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                clamp_path_mtime_recursive(&entry.path(), cutoff, target);
+            }
+        }
+    }
+    if meta.modified().ok().is_some_and(|m| m >= cutoff) {
+        set_mtime_nofollow(path, target);
+    }
+}
+
+/// If a build script creates or restores a file/directory inside `OUT_DIR` and
+/// emits `cargo::rerun-if-changed=<that path>` (e.g. `cef-dll-sys` extracting
+/// `out/cef_macos_aarch64`), its mtime is newer than Cargo's `invoked.timestamp`
+/// (written *before* the build script started), forcing Cargo to re-run the
+/// build script on the very next no-op build. Clamping those newly written
+/// `OUT_DIR` paths to `started_at - 2s` makes the next build fresh while still
+/// re-running if anything modifies or deletes them later.
+fn clamp_out_dir_rerun_paths(stdout_str: &str, out_dir: &Path, manifest_dir: &Path, started_at: SystemTime) {
+    let target = started_at.checked_sub(Duration::from_secs(2)).unwrap_or(UNIX_EPOCH);
+    let (raw_paths, _) = parse_cargo_directives(stdout_str);
+    for spec in raw_paths {
+        let resolved = resolve_rerun_path(&spec, manifest_dir);
+        if resolved.starts_with(out_dir) {
+            clamp_path_mtime_recursive(&resolved, started_at, target);
+        }
+    }
+}
+
 /// Entry point for `whizzler --whizzler-build-script <real_bin> <store_root> [args...]`.
 pub fn run(args: &[String]) -> i32 {
     let Some(real_bin) = args.first().map(PathBuf::from) else {
@@ -548,6 +602,7 @@ pub fn run(args: &[String]) -> i32 {
     let manifest_file = entry_dir.join("manifest.json");
     let cached_out = entry_dir.join("out");
     let t0 = Instant::now();
+    let started_at = SystemTime::now();
 
     // 1. Try cache hit
     if let Ok(mbytes) = fs::read(&manifest_file)
@@ -560,6 +615,7 @@ pub fn run(args: &[String]) -> i32 {
                 .stdout_tokenized
                 .replace(OUT_DIR_TOKEN, &out_dir_str)
                 .replace(MANIFEST_DIR_TOKEN, &manifest_dir_str);
+            clamp_out_dir_rerun_paths(&stdout, &out_dir, &manifest_dir, started_at);
             let _ = std::io::stdout().write_all(stdout.as_bytes());
             let _ = std::io::stdout().flush();
             if log_enabled() {
@@ -593,8 +649,9 @@ pub fn run(args: &[String]) -> i32 {
         return code;
     }
 
-    // 3. Store result atomically (best-effort, fail-closed)
+    // 3. Clamp self-referential OUT_DIR rerun-if-changed mtimes and store result atomically
     if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
+        clamp_out_dir_rerun_paths(stdout_str, &out_dir, &manifest_dir, started_at);
         let (raw_paths, raw_envs) = parse_cargo_directives(stdout_str);
         let mut rerun_paths = BTreeMap::new();
         let mut cacheable = true;
@@ -740,6 +797,39 @@ mod tests {
         // Editing the watched file must invalidate the cache entry
         fs::write(&watched, "v2").unwrap();
         assert!(!manifest_matches(&m, &manifest_dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamps_self_referential_out_dir_rerun_mtimes_below_start_time() {
+        let dir = temp_dir("clamp-out-dir");
+        let manifest_dir = dir.join("crate");
+        let out_dir = dir.join("out");
+        let extracted = out_dir.join("cef_macos_aarch64");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let outside = manifest_dir.join("build.rs");
+        fs::write(&outside, "fn main() {}").unwrap();
+        let started_at = SystemTime::now();
+
+        // Simulate a build script extracting files inside OUT_DIR after Cargo wrote invoked.timestamp.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::create_dir_all(&extracted).unwrap();
+        let inner = extracted.join("archive.json");
+        fs::write(&inner, "{}").unwrap();
+        let outside_after = fs::metadata(&outside).unwrap().modified().unwrap();
+
+        let stdout = format!(
+            "cargo::rerun-if-changed=build.rs\ncargo::rerun-if-changed={}\n",
+            extracted.display()
+        );
+        clamp_out_dir_rerun_paths(&stdout, &out_dir, &manifest_dir, started_at);
+
+        assert!(fs::metadata(&extracted).unwrap().modified().unwrap() < started_at);
+        assert!(fs::metadata(&inner).unwrap().modified().unwrap() < started_at);
+        assert_eq!(fs::metadata(&outside).unwrap().modified().unwrap(), outside_after);
 
         let _ = fs::remove_dir_all(&dir);
     }

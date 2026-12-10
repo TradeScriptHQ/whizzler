@@ -205,9 +205,10 @@ fn fast_edit_matches_a_full_build() {
     build();
     assert_eq!(run(), "v1 [0, 1, 2] other=[7, 7, 7]", "full build");
 
-    // Two body-only edits: the first leaves a delta baseline, the second is patched in place.
+    // Edit #1 right after the cold build must already fast-patch in place (cold build seeded the delta baseline).
     edit(&gen_rs, "\"v1\"", "\"v2\"");
-    build();
+    let log1 = build();
+    assert!(log1.contains("fast-patched"), "first edit after cold build was not fast-patched:\n{log1}");
     assert_eq!(run(), "v2 [0, 1, 2] other=[7, 7, 7]", "first edit");
     edit(&gen_rs, "\"v2\"", "\"v3\"");
     let log = build();

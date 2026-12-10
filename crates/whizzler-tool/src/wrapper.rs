@@ -2263,6 +2263,7 @@ fn run_rustc<T>(
     extra: &[String],
     sdkroot: Option<&str>,
     bootstrap: bool,
+    delta_rlib: Option<&Path>,
     paths: Option<&Paths>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
@@ -2275,7 +2276,7 @@ fn run_rustc<T>(
         extra,
         sdkroot,
         bootstrap,
-        None,
+        delta_rlib,
         |raw_line| {
             let mut line = raw_line.to_vec();
             if let Some(paths) = paths
@@ -2970,7 +2971,7 @@ impl Unit<'_> {
 
     /// Runs rustc, then records ids for the outputs and, unless `why_not`,
     /// stores them.
-    fn compile(&self, compiler: &[String], args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
+    fn compile(&self, compiler: &[String], args: &[String], extra: &[String], mut why_not: Option<&'static str>, delta_rlib: Option<&Path>) -> i32 {
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
         // timestamp a new output just before SystemTime::now(). Snapshot this
@@ -3023,13 +3024,13 @@ impl Unit<'_> {
             }
         };
         let bootstrap = self.uses_whizzler && self.ctx.rustc_bootstrap;
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, delta_rlib, Some(self.paths), &before_line, &after_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, delta_rlib, Some(self.paths), &before_line, &after_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -3404,11 +3405,13 @@ pub fn run(args: &[String]) -> i32 {
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
     let whole_args;
+    let mut stripped_incremental = false;
     let rargs = if ctx.cold && !ctx.no_store && std::env::var_os("WHIZZLER_KEEP_INCREMENTAL").is_none() && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
         && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
         && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
+        stripped_incremental = true;
         whole_args = args;
         &whole_args[..]
     } else {
@@ -3428,7 +3431,7 @@ pub fn run(args: &[String]) -> i32 {
         let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
-    let code = run_invocation(ctx, inv, compiler, rargs, expanded);
+    let code = run_invocation(ctx, inv, compiler, rargs, expanded, stripped_incremental);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
     }
@@ -3517,7 +3520,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
     fs::write(path, out)
 }
 
-fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String]) -> i32 {
+fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String], stripped_incremental: bool) -> i32 {
     let marker = inv.uses_whizzler(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_whizzler = marker.as_ref().is_some_and(|m| !m.exists());
     crate::timings::note_backend(uses_whizzler);
@@ -3544,7 +3547,7 @@ fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[Strin
             return 1;
         }
     }
-    let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref());
+    let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), stripped_incremental);
     if code == 0 {
         host_unit_done(&ctx, &inv, marker.as_deref());
     }
@@ -3731,7 +3734,7 @@ fn try_delta(inv: &Invocation, compiler: &[String], args: &[String], extra: &[St
 
 /// Compiles the unit, or takes it from the store. `marker`: whizzler compiles
 /// it, and this is where to note that it cannot.
-fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
+fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>, stripped_incremental: bool) -> i32 {
     let uses_whizzler = marker.is_some();
     let env: BTreeMap<_, _> = if ctx.no_store {
         BTreeMap::new()
@@ -3754,8 +3757,9 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
     let clippy = is_clippy_driver(&compiler[0]);
     let is_delta_candidate = delta_rlib(inv, uses_whizzler, clippy, std::env::var_os("WHIZZLER_DELTA").as_deref()).is_some();
-    let adaptive_threads = if is_delta_candidate
-        && ctx.threads.is_some()
+    let is_primary_package = std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
+    let adaptive_threads = if (is_delta_candidate || is_primary_package)
+        && ctx.threads.as_deref().is_some_and(|t| t != "1")
         && std::env::var("WHIZZLER_THREADS").ok().filter(|v| !v.is_empty()).is_none()
     {
         let n = std::thread::available_parallelism()
@@ -3881,7 +3885,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         let hit = attempt.as_ref().is_some_and(|(_, _, hit)| *hit);
         let run = match attempt {
             Some((exit, stderr, _)) => Ok((exit, stderr, Vec::new())),
-            None => run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {}),
+            None => run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, None, |_| {}, |_| {}),
         };
         if !hit && let Some(rlib) = inv.rlib_path() {
             remove_delta_sidecars(&rlib);
@@ -3916,12 +3920,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             return exec_plain(compiler, rargs, &extra, sdkroot, bootstrap);
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, None, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, None, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -3984,6 +3988,34 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             }
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let cold_delta_rlib: Option<PathBuf> = (stripped_incremental
+        && uses_whizzler
+        && !clippy
+        && !inv.is_check()
+        && inv.unoptimized()
+        && std::env::var_os("WHIZZLER_DELTA").as_deref() != Some(OsStr::new("0")))
+    .then(|| inv.rlib_path())
+    .flatten();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let cold_delta_rlib: Option<PathBuf> = {
+        let _ = stripped_incremental;
+        None
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let record_cold_fast_edit = || {
+        if let Some(ref rlib) = cold_delta_rlib {
+            save_delta_baselines(inv, rlib);
+            let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+            let abi_file = delta_dir_for(rlib).join(format!("{name}.whizzler-abi"));
+            if abi_file.is_file() {
+                let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
+                crate::fast_edit::record_crate(rlib, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
+            }
+        }
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let record_cold_fast_edit = || {};
     let unit = Unit { llvm_only_marker: marker, uses_whizzler, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
@@ -4002,14 +4034,20 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             false
         };
         if try_key(&unit.k1) {
+            record_cold_fast_edit();
             return 0;
         }
         let rkey = rendered_key(&unit.k1, inv);
         if try_key(&rkey) {
+            record_cold_fast_edit();
             return 0;
         }
     }
-    unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not)
+    let code = unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not, cold_delta_rlib.as_deref());
+    if code == 0 {
+        record_cold_fast_edit();
+    }
+    code
 }
 
 #[cfg(test)]
@@ -4577,11 +4615,11 @@ mod tests {
         // One that is not there makes the unit incomplete.
         script("libfoo-abc.other");
         settle(&source);
-        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        assert_eq!(unit.compile(&compiler, &[], &[], None, None), 0);
         assert_eq!(store.manifests(&k1).count(), 0);
 
         script("libfoo-abc.rmeta");
-        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        assert_eq!(unit.compile(&compiler, &[], &[], None, None), 0);
         let (path, mut m) = store.manifests(&k1).next().unwrap();
         assert_eq!(m.outputs.iter().map(|o| o.rel.as_str()).collect::<Vec<_>>(), ["libfoo-abc.rmeta"]);
         let rmeta = inv.out_dir.join("libfoo-abc.rmeta");
@@ -5295,7 +5333,7 @@ mod tests {
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
             let unit = Unit { llvm_only_marker: None, uses_whizzler: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
-            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None), 0);
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, None), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
     }
