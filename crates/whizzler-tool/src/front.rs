@@ -3347,7 +3347,8 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         let daemon_name = format!("whizzlerd{}", std::env::consts::EXE_SUFFIX);
         let installed_daemon = if let Some(src_daemon) = exe.parent().map(|d| d.join(&daemon_name)).filter(|p| p.is_file()) {
             let dest_daemon = bin_dir.join(&daemon_name);
-            install_binary(&src_daemon, &dest_daemon)?;
+            let daemon_backend = match_daemon_backend(&src_daemon, &installed);
+            install_daemon(&src_daemon, &dest_daemon, &backend_dir, daemon_backend)?;
             Some(dest_daemon)
         } else {
             None
@@ -3417,6 +3418,131 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Picks the installed backend plugin that matches `src_daemon`'s `rustc_driver`
+/// hash, falling back to the first installed plugin if only one exists or the
+/// driver hash cannot be read.
+fn match_daemon_backend<'a>(src_daemon: &Path, installed: &'a [(PathBuf, Toolchain, Marker)]) -> Option<&'a Path> {
+    let daemon_driver = fs::read(src_daemon).ok().and_then(|d| scan_plugin_driver(&d));
+    if let Some(ref wanted) = daemon_driver
+        && let Some((dest, _, _)) = installed
+            .iter()
+            .find(|(dest, _, _)| fs::read(dest).ok().and_then(|d| scan_plugin_driver(&d)).as_deref() == Some(wanted.as_str()))
+    {
+        return Some(dest.as_path());
+    }
+    installed.first().map(|(dest, _, _)| dest.as_path())
+}
+
+/// Computes the Mach-O `LC_LOAD_DYLIB` path for an installed `whizzlerd` in
+/// `<home>/bin/whizzlerd` to load its matching backend plugin in
+/// `<home>/backend/...`. Uses `@executable_path/../backend/<rel>` when the
+/// plugin lives under `backend_dir` so the install stays relocatable.
+fn desired_daemon_backend_load_path(backend_dir: &Path, plugin_dest: &Path) -> String {
+    if let Ok(rel) = plugin_dest.strip_prefix(backend_dir) {
+        format!("@executable_path/../backend/{}", rel.to_string_lossy())
+    } else {
+        plugin_dest.to_string_lossy().into_owned()
+    }
+}
+
+/// Reads the `LC_LOAD_DYLIB` path for `librustc_codegen_whizzler.dylib` from a
+/// 64-bit little-endian Mach-O binary, if present.
+fn macho_backend_dylib_path(data: &[u8]) -> Option<String> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_LOAD_DYLIB: u32 = 0x0c;
+    if data.len() < 32 || u32::from_le_bytes(data[0..4].try_into().ok()?) != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        if off + 8 > data.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
+        let cmdsize = u32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?) as usize;
+        if cmdsize < 8 || off + cmdsize > data.len() {
+            break;
+        }
+        if cmd == LC_LOAD_DYLIB && cmdsize >= 24 {
+            let name_off = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?) as usize;
+            if name_off < cmdsize {
+                let raw = &data[off + name_off..off + cmdsize];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if let Ok(path) = std::str::from_utf8(&raw[..end])
+                    && (path == "librustc_codegen_whizzler.dylib" || path.ends_with("/librustc_codegen_whizzler.dylib"))
+                {
+                    return Some(path.to_string());
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    None
+}
+
+/// Installs `whizzlerd` to `dest`, and on macOS rewrites its `LC_LOAD_DYLIB`
+/// entry for `librustc_codegen_whizzler.dylib` from the build-tree path to the
+/// installed copy under `backend_dir` (plus an ad-hoc signature) before the
+/// atomic rename.
+fn install_daemon(source: &Path, dest: &Path, backend_dir: &Path, plugin_dest: Option<&Path>) -> std::io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (backend_dir, plugin_dest);
+        return install_binary(source, dest);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(plugin_dest) = plugin_dest else {
+            return install_binary(source, dest);
+        };
+        let desired = desired_daemon_backend_load_path(backend_dir, plugin_dest);
+        let same_file = source.canonicalize()? == dest.canonicalize().unwrap_or_default();
+        let current = fs::read(source).ok().and_then(|d| macho_backend_dylib_path(&d));
+        if same_file && current.as_deref() == Some(desired.as_str()) {
+            return Ok(());
+        }
+        let tmp = store::temp_sibling(dest);
+        let result = store::copy_new(source, &tmp).and_then(|_| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tmp)?.permissions().mode();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode & 0o755))?;
+            if let Some(old) = current.as_deref()
+                && old != desired
+            {
+                let status = Command::new("install_name_tool")
+                    .args(["-change", old, &desired])
+                    .arg(&tmp)
+                    .output()
+                    .map_err(|e| std::io::Error::other(format!("install_name_tool failed to start: {e}")))?;
+                if !status.status.success() {
+                    return Err(std::io::Error::other(format!(
+                        "install_name_tool failed: {}",
+                        String::from_utf8_lossy(&status.stderr).trim()
+                    )));
+                }
+                let sign = Command::new("codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&tmp)
+                    .output()
+                    .map_err(|e| std::io::Error::other(format!("codesign failed to start: {e}")))?;
+                if !sign.status.success() {
+                    return Err(std::io::Error::other(format!(
+                        "codesign failed: {}",
+                        String::from_utf8_lossy(&sign.stderr).trim()
+                    )));
+                }
+            }
+            fs::rename(&tmp, dest)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -4198,5 +4324,45 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn macho_backend_dylib_path_reads_lc_load_dylib_and_computes_relocatable_path() {
+        // Minimal 64-bit Mach-O header with two LC_LOAD_DYLIB commands:
+        // first libSystem, second the build-tree librustc_codegen_whizzler.dylib.
+        let mut buf = vec![0u8; 32];
+        buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds = 2
+        let push_load_dylib = |out: &mut Vec<u8>, path: &str| {
+            let start = out.len();
+            let mut cmd = Vec::new();
+            cmd.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+            cmd.extend_from_slice(&0u32.to_le_bytes()); // cmdsize placeholder
+            cmd.extend_from_slice(&24u32.to_le_bytes()); // name offset
+            cmd.extend_from_slice(&[0u8; 12]); // timestamp, current_version, compat_version
+            cmd.extend_from_slice(path.as_bytes());
+            cmd.push(0);
+            while cmd.len() % 8 != 0 {
+                cmd.push(0);
+            }
+            let size = cmd.len() as u32;
+            cmd[4..8].copy_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&cmd);
+            let _ = start;
+        };
+        push_load_dylib(&mut buf, "/usr/lib/libSystem.B.dylib");
+        let build_path = "/tmp/target/release/build/rustc_codegen_whizzler/abc/out/librustc_codegen_whizzler.dylib";
+        push_load_dylib(&mut buf, build_path);
+        assert_eq!(macho_backend_dylib_path(&buf).as_deref(), Some(build_path));
+
+        let backend_dir = Path::new("/Users/me/.whizzler/backend");
+        assert_eq!(
+            desired_daemon_backend_load_path(backend_dir, &backend_dir.join("librustc_codegen_whizzler.dylib")),
+            "@executable_path/../backend/librustc_codegen_whizzler.dylib"
+        );
+        assert_eq!(
+            desired_daemon_backend_load_path(backend_dir, &backend_dir.join("nightly-2026/librustc_codegen_whizzler.dylib")),
+            "@executable_path/../backend/nightly-2026/librustc_codegen_whizzler.dylib"
+        );
     }
 }

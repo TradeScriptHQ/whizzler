@@ -35,4 +35,7 @@ fn main() {
     {
         println!("cargo::rustc-link-arg-bin=whizzlerd=-Wl,-rpath,{sysroot}/lib");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo::rustc-link-arg-bin=whizzlerd=-Wl,-rpath,$ORIGIN/../backend");
+    }
 }
