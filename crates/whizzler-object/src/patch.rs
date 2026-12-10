@@ -1700,7 +1700,7 @@ fn apply_const_data_rebases(
         pos += cmdsize;
     }
 
-    if rebases.is_empty() && chained_fixups_pos.is_none() {
+    if rebases.is_empty() && chained_fixups_pos.is_none() && dyld_info_pos.is_none() {
         return Ok(());
     }
 
@@ -1728,6 +1728,17 @@ fn apply_const_data_rebases(
         } else {
             Vec::new()
         };
+        if rebases.is_empty() && preregister_empty_chained {
+            // Pre-reserve 4 KiB of trailing REBASE_OPCODE_DONE (0x00) padding so
+            // subsequent mmap patches can append __WHIZZLER_D rebase opcodes in-place
+            // without growing __LINKEDIT or re-running /usr/bin/codesign.
+            stream.resize(stream.len() + 4096, 0x00);
+            let new_size = stream.len() as u32;
+            let new_off = insert_linkedit_blob(buf, &stream)?;
+            wr_u32(buf, di_pos + 8, new_off);
+            wr_u32(buf, di_pos + 12, new_size);
+            return Ok(());
+        }
 
         // Append REBASE_OPCODE_SET_TYPE_IMM(POINTER=1) + segment + sorted offsets
         stream.push(0x11); // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER (1)
@@ -2134,6 +2145,38 @@ fn cow_clone_for_mmap(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
 }
 
+/// Locate the pre-padded trailing `REBASE_OPCODE_DONE` (`0x00`) space inside
+/// `LC_DYLD_INFO` / `LC_DYLD_INFO_ONLY`'s rebase opcode stream, returning
+/// `(file_offset_of_tail, available_bytes)`.
+#[cfg(unix)]
+fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize)> {
+    let ncmds = rd_u32(buf, 16).ok()?;
+    let mut di_pos = None;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(buf, pos).ok()?;
+        let cmdsize = rd_u32(buf, pos + 4).ok()? as usize;
+        if cmd == macho::LC_DYLD_INFO || cmd == macho::LC_DYLD_INFO_ONLY {
+            di_pos = Some(pos);
+            break;
+        }
+        pos += cmdsize;
+    }
+    let di_pos = di_pos?;
+    let rebase_off = rd_u32(buf, di_pos + 8).ok()? as usize;
+    let rebase_size = rd_u32(buf, di_pos + 12).ok()? as usize;
+    if rebase_size < 64 || rebase_off + rebase_size > buf.len() {
+        return None;
+    }
+    let slice = &buf[rebase_off..rebase_off + rebase_size];
+    let mut non_zero_end = slice.len();
+    while non_zero_end > 0 && slice[non_zero_end - 1] == 0 {
+        non_zero_end -= 1;
+    }
+    let avail = slice.len() - non_zero_end;
+    (avail >= 64).then_some((rebase_off + non_zero_end, avail))
+}
+
 /// Locate the pre-allocated `page_start[0..page_count]` array inside
 /// `LC_DYLD_CHAINED_FIXUPS` for `__WHIZZLER_D` at `d_seg_idx`, returning
 /// `(file_offset_of_page_starts, page_count)` if present.
@@ -2387,7 +2430,8 @@ fn try_patch_mmap_in_place(
         }
 
         // Lay out and rebase any needed `__DATA,__const` sections into pre-reserved `__WHIZZLER_D`
-        // + pre-allocated `LC_DYLD_CHAINED_FIXUPS` `page_start` table.
+        // + either pre-allocated `LC_DYLD_CHAINED_FIXUPS` `page_start` table or pre-padded
+        // `LC_DYLD_INFO_ONLY` rebase opcode tail.
         let mut const_data_addrs: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); parsed_objs.len()];
         if any_const_data {
             let Some(d_seg_idx) = exe.segments.iter().position(|s| s.name == "__WHIZZLER_D") else {
@@ -2397,11 +2441,15 @@ fn try_patch_mmap_in_place(
             let d_vmaddr = dseg.vmaddr;
             let d_fileoff = dseg.fileoff as usize;
             let d_filesize = dseg.filesize as usize;
-            let Some((page_starts_fileoff, cf_page_count)) =
-                find_whizzler_d_chained_page_starts(mmap.as_slice(), d_seg_idx)
-            else {
-                return Ok(None);
+            let chained_info = find_whizzler_d_chained_page_starts(mmap.as_slice(), d_seg_idx);
+            let dyld_tail = if chained_info.is_none() {
+                find_dyld_info_rebase_tail(mmap.as_slice())
+            } else {
+                None
             };
+            if chained_info.is_none() && (dyld_tail.is_none() || d_seg_idx >= 16) {
+                return Ok(None);
+            }
 
             let mut data_cursor = 0usize;
             let mut const_data_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
@@ -2414,7 +2462,7 @@ fn try_patch_mmap_in_place(
                     }
                 }
             }
-            if data_cursor > d_filesize || data_cursor.div_ceil(PAGE_SIZE as usize) > cf_page_count {
+            if data_cursor > d_filesize {
                 return Ok(None);
             }
 
@@ -2455,57 +2503,78 @@ fn try_patch_mmap_in_place(
             }
             rebases.sort_by_key(|(off, _)| *off);
 
-            const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
-            let mut page_starts = vec![DYLD_CHAINED_PTR_START_NONE; cf_page_count];
-            let mut i = 0usize;
-            while i < rebases.len() {
-                let page = rebases[i].0 / (PAGE_SIZE as usize);
-                if page >= cf_page_count {
+            if let Some((page_starts_fileoff, cf_page_count)) = chained_info {
+                if data_cursor.div_ceil(PAGE_SIZE as usize) > cf_page_count {
                     return Ok(None);
                 }
-                page_starts[page] = (rebases[i].0 % (PAGE_SIZE as usize)) as u16;
-                let mut j = i;
-                while j < rebases.len() && (rebases[j].0 / (PAGE_SIZE as usize)) == page {
-                    j += 1;
-                }
-                for k in i..j {
-                    let (off, target_vmaddr) = rebases[k];
-                    if target_vmaddr < exe.text_vmaddr {
-                        return Ok(Some(PatchOutcome::Fallback(format!(
-                            "rebase target {target_vmaddr:#x} below __TEXT {:#x}",
-                            exe.text_vmaddr
-                        ))));
+                const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
+                let mut page_starts = vec![DYLD_CHAINED_PTR_START_NONE; cf_page_count];
+                let mut i = 0usize;
+                while i < rebases.len() {
+                    let page = rebases[i].0 / (PAGE_SIZE as usize);
+                    if page >= cf_page_count {
+                        return Ok(None);
                     }
-                    let target_off = target_vmaddr - exe.text_vmaddr;
-                    if target_off >= (1u64 << 36) {
-                        return Ok(Some(PatchOutcome::Fallback(format!(
-                            "rebase target offset {target_off:#x} exceeds 36-bit chained ptr"
-                        ))));
+                    page_starts[page] = (rebases[i].0 % (PAGE_SIZE as usize)) as u16;
+                    let mut j = i;
+                    while j < rebases.len() && (rebases[j].0 / (PAGE_SIZE as usize)) == page {
+                        j += 1;
                     }
-                    let next_units = if k + 1 < j {
-                        let delta = rebases[k + 1].0 - off;
-                        if (delta & 3) != 0 || (delta / 4) > 0xFFF {
+                    for k in i..j {
+                        let (off, target_vmaddr) = rebases[k];
+                        if target_vmaddr < exe.text_vmaddr {
                             return Ok(Some(PatchOutcome::Fallback(format!(
-                                "chained fixup delta {delta} out of range"
+                                "rebase target {target_vmaddr:#x} below __TEXT {:#x}",
+                                exe.text_vmaddr
                             ))));
                         }
-                        (delta / 4) as u64
-                    } else {
-                        0u64
-                    };
-                    let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
-                    wr_u64(&mut data_buf, off, word);
+                        let target_off = target_vmaddr - exe.text_vmaddr;
+                        if target_off >= (1u64 << 36) {
+                            return Ok(Some(PatchOutcome::Fallback(format!(
+                                "rebase target offset {target_off:#x} exceeds 36-bit chained ptr"
+                            ))));
+                        }
+                        let next_units = if k + 1 < j {
+                            let delta = rebases[k + 1].0 - off;
+                            if (delta & 3) != 0 || (delta / 4) > 0xFFF {
+                                return Ok(Some(PatchOutcome::Fallback(format!(
+                                    "chained fixup delta {delta} out of range"
+                                ))));
+                            }
+                            (delta / 4) as u64
+                        } else {
+                            0u64
+                        };
+                        let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
+                        wr_u64(&mut data_buf, off, word);
+                    }
+                    i = j;
                 }
-                i = j;
-            }
-            let mut page_starts_bytes = Vec::with_capacity(cf_page_count * 2);
-            for ps in page_starts {
-                page_starts_bytes.extend_from_slice(&ps.to_le_bytes());
+                let mut page_starts_bytes = Vec::with_capacity(cf_page_count * 2);
+                for ps in page_starts {
+                    page_starts_bytes.extend_from_slice(&ps.to_le_bytes());
+                }
+                chained_starts_write = Some((page_starts_fileoff, page_starts_bytes));
+            } else if let Some((tail_fileoff, tail_cap)) = dyld_tail {
+                let mut ops = Vec::with_capacity(rebases.len() * 12 + 4);
+                if !rebases.is_empty() {
+                    ops.push(0x10 | 1); // REBASE_OPCODE_SET_TYPE_IMM(REBASE_TYPE_POINTER)
+                    for &(off, target_vmaddr) in &rebases {
+                        wr_u64(&mut data_buf, off, target_vmaddr);
+                        ops.push(0x20 | (d_seg_idx as u8)); // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+                        push_uleb128(&mut ops, off as u64);
+                        ops.push(0x50 | 1); // REBASE_OPCODE_DO_REBASE_IMM_TIMES(1)
+                    }
+                }
+                ops.push(0x00); // REBASE_OPCODE_DONE
+                if ops.len() > tail_cap {
+                    return Ok(None);
+                }
+                chained_starts_write = Some((tail_fileoff, ops));
             }
             if !data_buf.is_empty() {
                 data_seg_write = Some((d_fileoff, data_buf));
             }
-            chained_starts_write = Some((page_starts_fileoff, page_starts_bytes));
         }
 
         let mut island_pool = BranchIslandPool {
