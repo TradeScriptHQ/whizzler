@@ -30,9 +30,11 @@ use crate::ObjectError;
 use crate::codesign;
 
 const PAGE_SIZE: u64 = 0x4000; // 16 KiB on Apple Silicon (arm64)
-/// Pre-reserved `__WHIZZLER_P` size (1 MiB) for `prepare_patchable_base` so
-/// subsequent edits never shift `__LINKEDIT` or change file size.
+/// Pre-reserved `__WHIZZLER_P` size (1 MiB) and `__WHIZZLER_D` size (256 KiB)
+/// for `prepare_patchable_base` so subsequent edits (including functions with
+/// `__DATA,__const` pointer tables) never shift `__LINKEDIT` or change file size.
 pub const PREPARED_PATCH_SEG_SIZE: usize = 1024 * 1024;
+pub const PREPARED_DATA_SEG_SIZE: usize = 256 * 1024;
 const ARM64_NOP: u32 = 0xD503_201F;
 const PATCH_SEGNAME: [u8; 16] = *b"__WHIZZLER_P\0\0\0\0";
 const PATCH_SECTNAME: [u8; 16] = *b"__patch\0\0\0\0\0\0\0\0\0";
@@ -1678,8 +1680,9 @@ fn apply_const_data_rebases(
     d_seg_size: u64,
     text_vmaddr: u64,
     rebases: &[(usize, u64)], // sorted (offset_in_whizzler_d, target_vmaddr)
+    preregister_empty_chained: bool,
 ) -> Result<(), String> {
-    if rebases.is_empty() {
+    if rebases.is_empty() && !preregister_empty_chained {
         return Ok(());
     }
     let ncmds = rd_u32(buf, 16)?;
@@ -1695,6 +1698,10 @@ fn apply_const_data_rebases(
             _ => {}
         }
         pos += cmdsize;
+    }
+
+    if rebases.is_empty() && chained_fixups_pos.is_none() {
+        return Ok(());
     }
 
     if let Some(di_pos) = dyld_info_pos {
@@ -2038,10 +2045,23 @@ pub fn prepare_patchable_base(src_binary: &Path, dst_prepared: &Path) -> Result<
         Ok(info) => info,
         Err(_) => return Ok(false),
     };
-    if exe.existing_patch_seg_idx.is_none()
-        && ensure_patch_segments(&mut binary, &exe, PREPARED_PATCH_SEG_SIZE, 0).is_err()
-    {
-        return Ok(false);
+    if exe.existing_patch_seg_idx.is_none() {
+        let Ok(segs) = ensure_patch_segments(&mut binary, &exe, PREPARED_PATCH_SEG_SIZE, PREPARED_DATA_SEG_SIZE) else {
+            return Ok(false);
+        };
+        if let Some((d_seg_idx, d_vmaddr, d_fileoff, d_seg_size)) = segs.data_seg {
+            let _ = apply_const_data_rebases(
+                &mut binary,
+                exe.segments.len(),
+                d_seg_idx,
+                d_vmaddr,
+                d_fileoff,
+                d_seg_size,
+                exe.text_vmaddr,
+                &[],
+                true,
+            );
+        }
     }
 
     let tmp_path = dst_prepared.with_extension(format!("preparing-{}", std::process::id()));
@@ -2114,6 +2134,56 @@ fn cow_clone_for_mmap(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
 }
 
+/// Locate the pre-allocated `page_start[0..page_count]` array inside
+/// `LC_DYLD_CHAINED_FIXUPS` for `__WHIZZLER_D` at `d_seg_idx`, returning
+/// `(file_offset_of_page_starts, page_count)` if present.
+#[cfg(unix)]
+fn find_whizzler_d_chained_page_starts(buf: &[u8], d_seg_idx: usize) -> Option<(usize, usize)> {
+    const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+    let ncmds = rd_u32(buf, 16).ok()?;
+    let mut cf_pos = None;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(buf, pos).ok()?;
+        let cmdsize = rd_u32(buf, pos + 4).ok()? as usize;
+        if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
+            cf_pos = Some(pos);
+            break;
+        }
+        pos += cmdsize;
+    }
+    let cf_pos = cf_pos?;
+    let cf_off = rd_u32(buf, cf_pos + 8).ok()? as usize;
+    let cf_size = rd_u32(buf, cf_pos + 12).ok()? as usize;
+    let cf = buf.get(cf_off..cf_off + cf_size)?;
+    if cf.len() < 28 || rd_u32(cf, 0).ok()? != 0 {
+        return None;
+    }
+    let starts_off = rd_u32(cf, 4).ok()? as usize;
+    let scount = rd_u32(cf, starts_off).ok()? as usize;
+    if d_seg_idx >= scount {
+        return None;
+    }
+    let d_rel = rd_u32(cf, starts_off + 4 + d_seg_idx * 4).ok()? as usize;
+    if d_rel == 0 {
+        return None;
+    }
+    let seg_off = starts_off + d_rel;
+    if seg_off + 22 > cf.len() {
+        return None;
+    }
+    let ptr_fmt = u16::from_le_bytes(cf[seg_off + 6..seg_off + 8].try_into().ok()?);
+    if ptr_fmt != DYLD_CHAINED_PTR_64_OFFSET {
+        return None;
+    }
+    let page_count = u16::from_le_bytes(cf[seg_off + 20..seg_off + 22].try_into().ok()?) as usize;
+    let page_starts_rel = seg_off + 22;
+    if page_starts_rel + page_count * 2 > cf.len() {
+        return None;
+    }
+    Some((cf_off + page_starts_rel, page_count))
+}
+
 #[cfg(unix)]
 fn try_patch_mmap_in_place(
     binary_path: &Path,
@@ -2122,11 +2192,6 @@ fn try_patch_mmap_in_place(
     needed_syms: &FxHashSet<&[u8]>,
     symidx_path: Option<&Path>,
 ) -> Result<Option<PatchOutcome>, ObjectError> {
-    // Any __DATA,__const rebase requires growing __LINKEDIT; let the full-buffer path handle it.
-    if parsed_objs.iter().any(|o| !o.const_data_sects.is_empty()) {
-        return Ok(None);
-    }
-
     // Read-only MAP_PRIVATE mmap of `binary_path` for zero-copy symtab/CodeDirectory parsing.
     let Ok(mmap) = MmapRo::open(binary_path) else {
         return Ok(None);
@@ -2238,8 +2303,10 @@ fn try_patch_mmap_in_place(
         })));
     }
 
-    // Prepare all __WHIZZLER_P bytes + trampolines in memory BEFORE mutating mmap!
+    // Prepare all __WHIZZLER_P (+ optional __WHIZZLER_D + chained page_starts) + trampolines in memory BEFORE mutating mmap!
     let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
+    let mut data_seg_write: Option<(usize, Vec<u8>)> = None;
+    let mut chained_starts_write: Option<(usize, Vec<u8>)> = None;
     let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut patch_segment_bytes = 0u64;
 
@@ -2256,11 +2323,16 @@ fn try_patch_mmap_in_place(
         let mut code_cursor = 0usize;
         let mut rodata_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
         let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
+        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
         for t in &placed {
             if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_rodata {
                 needed_rodata[t.obj_idx] = true;
             }
+            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_const_data {
+                needed_const_data[t.obj_idx] = true;
+            }
         }
+        let any_const_data = needed_const_data.iter().any(|&n| n);
         for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
@@ -2314,6 +2386,128 @@ fn try_patch_mmap_in_place(
             }
         }
 
+        // Lay out and rebase any needed `__DATA,__const` sections into pre-reserved `__WHIZZLER_D`
+        // + pre-allocated `LC_DYLD_CHAINED_FIXUPS` `page_start` table.
+        let mut const_data_addrs: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); parsed_objs.len()];
+        if any_const_data {
+            let Some(d_seg_idx) = exe.segments.iter().position(|s| s.name == "__WHIZZLER_D") else {
+                return Ok(None);
+            };
+            let dseg = &exe.segments[d_seg_idx];
+            let d_vmaddr = dseg.vmaddr;
+            let d_fileoff = dseg.fileoff as usize;
+            let d_filesize = dseg.filesize as usize;
+            let Some((page_starts_fileoff, cf_page_count)) =
+                find_whizzler_d_chained_page_starts(mmap.as_slice(), d_seg_idx)
+            else {
+                return Ok(None);
+            };
+
+            let mut data_cursor = 0usize;
+            let mut const_data_offsets: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); parsed_objs.len()];
+            for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+                if *needed {
+                    for csect in &parsed_objs[obj_idx].const_data_sects {
+                        data_cursor = align_up(data_cursor as u64, 16) as usize;
+                        const_data_offsets[obj_idx].insert(csect.sect_idx, data_cursor);
+                        data_cursor += csect.bytes.len();
+                    }
+                }
+            }
+            if data_cursor > d_filesize || data_cursor.div_ceil(PAGE_SIZE as usize) > cf_page_count {
+                return Ok(None);
+            }
+
+            let mut data_buf = vec![0u8; data_cursor];
+            for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+                if *needed {
+                    for csect in &parsed_objs[obj_idx].const_data_sects {
+                        let rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
+                        data_buf[rel_off..rel_off + csect.bytes.len()].copy_from_slice(&csect.bytes);
+                        const_data_addrs[obj_idx].insert(csect.sect_idx, d_vmaddr + rel_off as u64);
+                    }
+                }
+            }
+
+            let mut rebases: Vec<(usize, u64)> = Vec::new();
+            for (obj_idx, needed) in needed_const_data.iter().enumerate() {
+                if !*needed {
+                    continue;
+                }
+                for csect in &parsed_objs[obj_idx].const_data_sects {
+                    let sect_rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
+                    for dr in &csect.relocs {
+                        let target_addr = match resolve_target_addr(
+                            &dr.target,
+                            macho::ARM64_RELOC_UNSIGNED,
+                            dr.addend,
+                            &exe,
+                            &rodata_addrs[obj_idx],
+                            &const_data_addrs[obj_idx],
+                            &new_func_addrs,
+                        ) {
+                            Ok(a) => a,
+                            Err(reason) => return Ok(Some(PatchOutcome::Fallback(format!("__DATA,__const: {reason}")))),
+                        };
+                        rebases.push((sect_rel_off + dr.offset, target_addr));
+                    }
+                }
+            }
+            rebases.sort_by_key(|(off, _)| *off);
+
+            const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
+            let mut page_starts = vec![DYLD_CHAINED_PTR_START_NONE; cf_page_count];
+            let mut i = 0usize;
+            while i < rebases.len() {
+                let page = rebases[i].0 / (PAGE_SIZE as usize);
+                if page >= cf_page_count {
+                    return Ok(None);
+                }
+                page_starts[page] = (rebases[i].0 % (PAGE_SIZE as usize)) as u16;
+                let mut j = i;
+                while j < rebases.len() && (rebases[j].0 / (PAGE_SIZE as usize)) == page {
+                    j += 1;
+                }
+                for k in i..j {
+                    let (off, target_vmaddr) = rebases[k];
+                    if target_vmaddr < exe.text_vmaddr {
+                        return Ok(Some(PatchOutcome::Fallback(format!(
+                            "rebase target {target_vmaddr:#x} below __TEXT {:#x}",
+                            exe.text_vmaddr
+                        ))));
+                    }
+                    let target_off = target_vmaddr - exe.text_vmaddr;
+                    if target_off >= (1u64 << 36) {
+                        return Ok(Some(PatchOutcome::Fallback(format!(
+                            "rebase target offset {target_off:#x} exceeds 36-bit chained ptr"
+                        ))));
+                    }
+                    let next_units = if k + 1 < j {
+                        let delta = rebases[k + 1].0 - off;
+                        if (delta & 3) != 0 || (delta / 4) > 0xFFF {
+                            return Ok(Some(PatchOutcome::Fallback(format!(
+                                "chained fixup delta {delta} out of range"
+                            ))));
+                        }
+                        (delta / 4) as u64
+                    } else {
+                        0u64
+                    };
+                    let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
+                    wr_u64(&mut data_buf, off, word);
+                }
+                i = j;
+            }
+            let mut page_starts_bytes = Vec::with_capacity(cf_page_count * 2);
+            for ps in page_starts {
+                page_starts_bytes.extend_from_slice(&ps.to_le_bytes());
+            }
+            if !data_buf.is_empty() {
+                data_seg_write = Some((d_fileoff, data_buf));
+            }
+            chained_starts_write = Some((page_starts_fileoff, page_starts_bytes));
+        }
+
         let mut island_pool = BranchIslandPool {
             binary: &mut seg_buf,
             seg_fileoff: 0,
@@ -2334,7 +2528,7 @@ fn try_patch_mmap_in_place(
                 &func.relocs,
                 &exe,
                 &rodata_addrs[t.obj_idx],
-                &empty_rodata,
+                &const_data_addrs[t.obj_idx],
                 &new_func_addrs,
                 Some(&mut island_pool),
             ) {
@@ -2391,6 +2585,18 @@ fn try_patch_mmap_in_place(
             .write_all_at(&seg_bytes, seg_off as u64)
             .map_err(|e| ObjectError(format!("pwrite __WHIZZLER_P: {e}")))?;
         dirty_ranges.push((seg_off, seg_bytes.len()));
+    }
+    if let Some((d_off, d_bytes)) = data_seg_write {
+        out_file
+            .write_all_at(&d_bytes, d_off as u64)
+            .map_err(|e| ObjectError(format!("pwrite __WHIZZLER_D: {e}")))?;
+        dirty_ranges.push((d_off, d_bytes.len()));
+    }
+    if let Some((cf_off, cf_bytes)) = chained_starts_write {
+        out_file
+            .write_all_at(&cf_bytes, cf_off as u64)
+            .map_err(|e| ObjectError(format!("pwrite chained page_starts: {e}")))?;
+        dirty_ranges.push((cf_off, cf_bytes.len()));
     }
     let trampolined_count = trampolines.len();
     for (off, tramp) in trampolines {
@@ -2736,6 +2942,7 @@ pub fn patch_macho_arm64_with_roots_and_symidx(
                 d_seg_size,
                 exe.text_vmaddr,
                 &rebases,
+                false,
             ) {
                 return Ok(PatchOutcome::Fallback(reason));
             }
