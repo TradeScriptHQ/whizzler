@@ -7,16 +7,19 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The crate being compiled, and when its code generation started (µs).
-static BACKEND: Mutex<Option<(String, u64)>> = Mutex::new(None);
+/// The crate being compiled, when its code generation started (µs), and the
+/// process's optimization and code generation times then: `whizzlerd` runs
+/// many compilations, and `phase_times` counts all of them.
+static BACKEND: Mutex<Option<(String, u64, (Duration, Duration))>> = Mutex::new(None);
 
-/// The log and the wrapper's invocation id, read once: without the log,
-/// nothing is timed.
+/// The log and the wrapper's invocation id, read once per compilation
+/// (`whizzlerd` sets both for each request): without the log, nothing is timed.
+static CONFIG: crate::PerCompile<Option<(PathBuf, String)>> = crate::PerCompile::new();
+
 fn config() -> Option<&'static (PathBuf, String)> {
-    static CONFIG: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
             let path = std::env::var_os("WHIZZLER_TIMINGS_LOG").filter(|v| !v.is_empty())?;
@@ -24,6 +27,13 @@ fn config() -> Option<&'static (PathBuf, String)> {
             Some((PathBuf::from(path), inv))
         })
         .as_ref()
+}
+
+pub(crate) fn reset_state() {
+    CONFIG.reset();
+    if let Ok(mut b) = BACKEND.lock() {
+        *b = None;
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -48,18 +58,18 @@ pub(crate) fn backend_started(krate: &str) {
     }
     crate::backend::enable_phase_times();
     if let Ok(mut b) = BACKEND.lock() {
-        *b = Some((krate.to_string(), now_us()));
+        *b = Some((krate.to_string(), now_us(), crate::backend::phase_times()));
     }
 }
 
 /// `join_codegen` is done: every codegen unit is an object file.
 pub(crate) fn backend_done() {
     let Some((path, inv)) = config() else { return };
-    let Some((krate, start)) = BACKEND.lock().ok().and_then(|b| b.clone()) else { return };
+    let Some((krate, start, (opt0, codegen0))) = BACKEND.lock().ok().and_then(|b| b.clone()) else { return };
     let end = now_us();
     append(path, inv, &["phase", &krate, "backend", &start.to_string(), &end.to_string()]);
     let (opt, codegen) = crate::backend::phase_times();
-    for (name, d) in [("opt", opt), ("codegen", codegen)] {
+    for (name, d) in [("opt", opt.saturating_sub(opt0)), ("codegen", codegen.saturating_sub(codegen0))] {
         if !d.is_zero() {
             append(path, inv, &["work", &krate, name, &d.as_micros().to_string(), &end.to_string()]);
         }

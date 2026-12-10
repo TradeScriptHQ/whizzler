@@ -221,6 +221,7 @@ pub(crate) fn reset_state() {
     if let Ok(mut g) = DEFERRED.lock() {
         *g = None;
     }
+    ROLE.reset();
 }
 
 /// Lowers every CGU of an optimized crate on rustc's thread pool, before
@@ -291,9 +292,10 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
 
 /// The crate's whole-program role, computed once.
 pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> &'static crate::lto::Role {
-    static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
     ROLE.get_or_init(|| crate::lto::role(tcx))
 }
+
+static ROLE: crate::PerCompile<crate::lto::Role> = crate::PerCompile::new();
 
 /// Whether an item rustc gave `Hidden` visibility can only be referenced
 /// from this crate: rustc's own `can_be_internalized` (it makes such a

@@ -79,6 +79,47 @@ pub struct WhizzlerCodegenBackend;
 pub fn reset_daemon_state() {
     driver::reset_state();
     lto::reset_state();
+    timings::reset_state();
+}
+
+/// A value computed once per compilation. A `OnceLock` would keep the first
+/// crate's value for every later crate `whizzlerd` compiles in the same
+/// process (an rlib's LTO module written next to another crate's rlib, an
+/// executable never linked whole); this one is cleared by
+/// [`reset_daemon_state`]. Each value is leaked, one per compilation, so
+/// callers keep the `&'static` a `OnceLock` gave them.
+pub(crate) struct PerCompile<T: 'static>(std::sync::Mutex<Option<&'static T>>);
+
+impl<T: 'static> PerCompile<T> {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<&'static T>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn get(&self) -> Option<&'static T> {
+        *self.slot()
+    }
+
+    pub(crate) fn get_or_init(&self, f: impl FnOnce() -> T) -> &'static T {
+        if let Some(v) = self.get() {
+            return v;
+        }
+        // Computed outside the lock: `f` may read other per-compilation values.
+        let v = f();
+        *self.slot().get_or_insert_with(|| Box::leak(Box::new(v)))
+    }
+
+    /// Like `OnceLock::set`: the first value of the compilation stays.
+    pub(crate) fn set(&self, v: T) {
+        self.slot().get_or_insert_with(|| Box::leak(Box::new(v)));
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.slot() = None;
+    }
 }
 
 /// Enable the in-RAM per-function body cache for resident `whizzlerd` compiles so

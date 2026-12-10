@@ -680,6 +680,9 @@ pub(crate) fn reset_state() {
     if let Ok(mut g) = PREFETCH.lock() {
         *g = None;
     }
+    ARCHIVE_IDS.reset();
+    PROGRAM.reset();
+    HINT.reset();
 }
 
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
@@ -759,7 +762,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
 // The rlib's symbol table selects the sidecar generation required by this
 // rustc invocation. Keep it through prefetch, native fallback and cache hits:
 // the target directory can receive another complete sidecar in the meantime.
-static ARCHIVE_IDS: std::sync::OnceLock<rustc_hash::FxHashMap<PathBuf, String>> = std::sync::OnceLock::new();
+static ARCHIVE_IDS: crate::PerCompile<rustc_hash::FxHashMap<PathBuf, String>> = crate::PerCompile::new();
 
 fn archive_id(path: &Path) -> Option<&str> {
     ARCHIVE_IDS.get()?.get(path).map(String::as_str)
@@ -800,7 +803,7 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    let _ = ARCHIVE_IDS.set(archive_ids);
+    ARCHIVE_IDS.set(archive_ids);
     out.sort();
     out
 }
@@ -1632,8 +1635,8 @@ impl Fetch {
 }
 
 /// The executable across source edits, and its current source generation.
-static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PROGRAM: crate::PerCompile<String> = crate::PerCompile::new();
+static HINT: crate::PerCompile<String> = crate::PerCompile::new();
 
 pub(crate) fn hint() -> &'static str {
     HINT.get().map_or("none", |h| h.as_str())
@@ -1649,8 +1652,8 @@ static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mu
 /// left its result in the cache, before, and then it only scans them if
 /// they are not the ones that build read.
 pub(crate) fn prefetch(paths: &[PathBuf], hint: String, program: String) {
-    let _ = PROGRAM.set(program.clone());
-    let _ = HINT.set(hint.clone());
+    PROGRAM.set(program.clone());
+    HINT.set(hint.clone());
     let request = Request { paths: paths.to_vec(), hint, program };
     let ahead = request.clone();
     let fetch = match ir::threads::try_spawn(|| ahead.fetch()) {

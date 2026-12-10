@@ -2244,7 +2244,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // profile that does not mention LTO gets the mode too
             // (`WHIZZLER_LTO=auto`: not for test harnesses, and without a
             // warning when a dependency has no IR); one that sets
-            // `lto = false` or "off" does not. `WHIZZLER_LTO` set by the user
+            // `lto = false` or "off" does not, nor `lto = "thin"`: whizzler
+            // has no thin LTO, and the whole program is one module its
+            // backend optimizes on one thread (150s for whizzle-desktop's
+            // executable), the opposite of what "thin" asks for. Each crate
+            // is still optimized whole. `WHIZZLER_LTO` set by the user
             // decides either way (`WHIZZLER_LTO=0`: off).
             let dev_lazy = parsed.dev_lazy || std::env::var("WHIZZLER_DEV_LAZY").is_ok_and(|v| !v.is_empty() && v != "0");
             if dev_lazy {
@@ -2252,7 +2256,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             if std::env::var_os("WHIZZLER_LTO").is_none() {
                 match lto {
-                    Some("false" | "off") => {}
+                    Some("false" | "off" | "thin") => {}
                     Some(_) => {
                         cmd.env("WHIZZLER_LTO", "1");
                     }
