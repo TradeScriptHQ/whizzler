@@ -485,7 +485,8 @@ fn handle_compile(
                 && !req.changed_files.is_empty()
                 && let Some(ref rlib) = req.delta_rlib
             {
-                finalize_pruned_incr_sessions(&pruned_incr_dir(rlib));
+                let incr_dir = pruned_incr_dir(rlib);
+                let _ = std::thread::spawn(move || finalize_pruned_incr_sessions(&incr_dir));
             }
             (true, 0, elapsed_ms, delta_hit, replied_early)
         }

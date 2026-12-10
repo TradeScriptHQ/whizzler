@@ -149,6 +149,17 @@ fn main() -> ExitCode {
     {
         return child_exit_code(replay::run_worker(std::path::Path::new(job_path)));
     }
+    // Detached background base-binary preparer (`whizzler --whizzler-prepare-base <src> <dst>`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if argv.first().map(String::as_str) == Some("--whizzler-prepare-base")
+        && let (Some(src), Some(dst)) = (argv.get(1), argv.get(2))
+    {
+        let _ = whizzler_object::patch::prepare_patchable_base(
+            std::path::Path::new(src),
+            std::path::Path::new(dst),
+        );
+        return ExitCode::SUCCESS;
+    }
     // When rustc invokes us as `-Clinker=<whizzler>` for in-place Mach-O patching (M4).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if std::env::var_os("__WHIZZLER_LINKER").is_some()

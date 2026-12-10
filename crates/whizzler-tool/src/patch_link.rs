@@ -986,6 +986,21 @@ pub fn run(args: &[String]) -> i32 {
             {
                 saved = true;
                 crate::fast_edit::record_bin(&p.output, &prev_bin, &p.rlibs);
+                // Pre-prepare `.prev.prepared` + `.prepared.symidx` + rebase padding in the
+                // background so Edit #1 hits the fast mmap path immediately without a ~7s stall.
+                if let Ok(exe) = std::env::current_exe() {
+                    let prep_bin = prev_bin.with_extension("prev.prepared");
+                    let _ = Command::new(exe)
+                        .arg("--whizzler-prepare-base")
+                        .arg(&prev_bin)
+                        .arg(&prep_bin)
+                        .env_remove("__WHIZZLER_LINKER")
+                        .env_remove("__WHIZZLER_WRAPPER")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
                 if log_enabled() {
                     eprintln!(
                         "[whizzler-patch-link] full link {} in {:.1}ms (saved snapshot, {} .o, {} .rlib)",

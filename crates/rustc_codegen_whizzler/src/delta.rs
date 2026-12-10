@@ -35,11 +35,9 @@ use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-// v7: hash each HIR owner by its span-offset-independent source snippet
-// (`hir_span_with_body().source_callsite()`, falling back to `opt_hash` for
-// synthetic items) so cold and incremental builds match without `-Zincremental-ignore-spans`
-// and multi-line edits do not invalidate `#[derive(...)]` items below in the same file.
-const ABI_VERSION: &str = "whizzler-abi-v7";
+// v8: also record private non-async delta-eligible function file paths (`pfn <key> <path>`)
+// so deleting an unused/private helper function in an edited file fast-patches too.
+const ABI_VERSION: &str = "whizzler-abi-v8";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {
@@ -154,6 +152,9 @@ struct CrateAbiSnapshot {
     /// detect added/removed items inside `changed_files` without false misses
     /// from nested items dropped inside pruned untouched function bodies.
     file_owner_counts: BTreeMap<String, usize>,
+    /// Map of private, non-async delta-eligible function key -> canonical file path,
+    /// so deleting a private helper function in an edited file can fast-patch too.
+    private_fn_files: BTreeMap<String, String>,
 }
 
 impl CrateAbiSnapshot {
@@ -182,6 +183,9 @@ impl CrateAbiSnapshot {
         for (path, count) in &self.file_owner_counts {
             out.push_str(&format!("file {count} {path}\n"));
         }
+        for (key, path) in &self.private_fn_files {
+            out.push_str(&format!("pfn {key} {path}\n"));
+        }
         out
     }
 
@@ -195,6 +199,7 @@ impl CrateAbiSnapshot {
         let mut entries = BTreeMap::new();
         let mut non_fn_entries = BTreeMap::new();
         let mut file_owner_counts = BTreeMap::new();
+        let mut private_fn_files = BTreeMap::new();
         for line in lines {
             let line = line.trim();
             if line.is_empty() {
@@ -204,6 +209,11 @@ impl CrateAbiSnapshot {
                 let (cnt_str, path_str) = rest.split_once(' ')?;
                 let cnt = cnt_str.parse::<usize>().ok()?;
                 file_owner_counts.insert(path_str.to_string(), cnt);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("pfn ") {
+                let (key_str, path_str) = rest.split_once(' ')?;
+                private_fn_files.insert(key_str.to_string(), path_str.to_string());
                 continue;
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -241,6 +251,7 @@ impl CrateAbiSnapshot {
             entries,
             non_fn_entries,
             file_owner_counts,
+            private_fn_files,
         })
     }
 }
@@ -490,11 +501,13 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
     let mut entries = BTreeMap::new();
     let mut non_fn_entries = BTreeMap::new();
     let mut file_owner_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut private_fn_files: BTreeMap<String, String> = BTreeMap::new();
     let mut file_cache: FxHashMap<rustc_span::SourceFileHash, Option<String>> = FxHashMap::default();
 
     for (key, owner_id) in owners {
-        if let Some(path_str) = owner_canon_file(tcx, *owner_id, &mut file_cache) {
-            *file_owner_counts.entry(path_str).or_insert(0) += 1;
+        let canon_file = owner_canon_file(tcx, *owner_id, &mut file_cache);
+        if let Some(ref path_str) = canon_file {
+            *file_owner_counts.entry(path_str.clone()).or_insert(0) += 1;
         }
         let local_def_id = owner_id.def_id;
         let def_id = local_def_id.to_def_id();
@@ -517,6 +530,12 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
         }
 
         if eligible {
+            if async_layout.is_none()
+                && !matches!(tcx.visibility(def_id), rustc_middle::ty::Visibility::Public)
+                && let Some(path_str) = canon_file
+            {
+                private_fn_files.insert(key.clone(), path_str);
+            }
             entries.insert(
                 key.clone(),
                 Entry {
@@ -536,6 +555,7 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
         entries,
         non_fn_entries,
         file_owner_counts,
+        private_fn_files,
     })
 }
 
@@ -630,14 +650,23 @@ fn fast_diff_against_baseline(
             }
         }
 
+        let mut seen_keys: FxHashSet<&str> = FxHashSet::default();
+        for (key, _) in owners {
+            seen_keys.insert(key.as_str());
+        }
         for cf in &changed_canon {
             let expected = prev.file_owner_counts.get(cf).copied().unwrap_or(0);
             let added = new_private_fns_per_file.get(cf).copied().unwrap_or(0);
+            let deleted = prev
+                .private_fn_files
+                .iter()
+                .filter(|(k, p)| *p == cf && !seen_keys.contains(k.as_str()))
+                .count();
             let actual = seen_per_file.get(cf).copied().unwrap_or(0);
-            if actual != expected + added {
+            if actual + deleted != expected + added {
                 return Err(format!(
                     "owner count changed in {cf} ({actual} vs {})",
-                    expected + added
+                    expected + added - deleted.min(expected + added)
                 ));
             }
         }

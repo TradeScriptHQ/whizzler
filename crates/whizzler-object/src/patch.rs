@@ -685,10 +685,17 @@ fn parse_executable_needed(
         }
     }
 
-    // Parse indirect symbol table for __TEXT,__stubs and __got (S_NON_LAZY_SYMBOL_POINTERS)
+    // Parse indirect symbol table for __TEXT,__stubs and __got (S_NON_LAZY_SYMBOL_POINTERS).
+    // When `.symidx` already resolved every symbol in `needed_syms`, skip this scan completely.
     let mut stub_addrs = FxHashMap::default();
     let mut got_addrs = FxHashMap::default();
-    if nindirectsyms > 0 && indirectsymoff + nindirectsyms * 4 <= buf.len() && symoff + nsyms * 16 <= buf.len() {
+    let skip_indirect = needed_syms.is_some_and(|filter| {
+        !filter.is_empty()
+            && filter
+                .iter()
+                .all(|s| std::str::from_utf8(s).is_ok_and(|n| sym_addrs.contains_key(n)))
+    });
+    if !skip_indirect && nindirectsyms > 0 && indirectsymoff + nindirectsyms * 4 <= buf.len() && symoff + nsyms * 16 <= buf.len() {
         let sym_name_bytes = |sym_idx: usize| -> Option<&[u8]> {
             if sym_idx >= nsyms {
                 return None;
@@ -1729,14 +1736,15 @@ fn apply_const_data_rebases(
             Vec::new()
         };
         if rebases.is_empty() && preregister_empty_chained {
-            // Pre-reserve 4 KiB of trailing REBASE_OPCODE_DONE (0x00) padding so
-            // subsequent mmap patches can append __WHIZZLER_D rebase opcodes in-place
-            // without growing __LINKEDIT or re-running /usr/bin/codesign.
+            // Pre-reserve 4 KiB of zeroed space in __LINKEDIT right after the
+            // rebase stream, while keeping `LC_DYLD_INFO.rebase_size` exact
+            // (dyld rejects trailing 0x00 padding past REBASE_OPCODE_DONE).
+            stream.push(0x00); // REBASE_OPCODE_DONE
+            let exact_size = stream.len() as u32;
             stream.resize(stream.len() + 4096, 0x00);
-            let new_size = stream.len() as u32;
             let new_off = insert_linkedit_blob(buf, &stream)?;
             wr_u32(buf, di_pos + 8, new_off);
-            wr_u32(buf, di_pos + 12, new_size);
+            wr_u32(buf, di_pos + 12, exact_size);
             return Ok(());
         }
 
@@ -2145,36 +2153,92 @@ fn cow_clone_for_mmap(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
 }
 
-/// Locate the pre-padded trailing `REBASE_OPCODE_DONE` (`0x00`) space inside
-/// `LC_DYLD_INFO` / `LC_DYLD_INFO_ONLY`'s rebase opcode stream, returning
-/// `(file_offset_of_tail, available_bytes)`.
+/// Locate the `LC_DYLD_INFO` / `LC_DYLD_INFO_ONLY` rebase stream and check how
+/// much pre-reserved zeroed slack exists immediately after `rebase_off + rebase_size`
+/// in `__LINKEDIT`, returning `(di_size_field_fileoff, old_rebase_size, write_fileoff, available_bytes)`.
 #[cfg(unix)]
-fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize)> {
+fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize, usize, usize)> {
     let ncmds = rd_u32(buf, 16).ok()?;
     let mut di_pos = None;
+    let mut linkedit_end = None;
+    let mut next_blob_off = usize::MAX;
     let mut pos = 32usize;
+    let mut blob_offs: Vec<usize> = Vec::new();
     for _ in 0..ncmds {
         let cmd = rd_u32(buf, pos).ok()?;
         let cmdsize = rd_u32(buf, pos + 4).ok()? as usize;
-        if cmd == macho::LC_DYLD_INFO || cmd == macho::LC_DYLD_INFO_ONLY {
-            di_pos = Some(pos);
-            break;
+        match cmd {
+            macho::LC_SEGMENT_64 => {
+                if cstr_from_fixed(&buf[pos + 8..pos + 24]) == "__LINKEDIT" {
+                    let foff = rd_u64(buf, pos + 40).ok()? as usize;
+                    let fsz = rd_u64(buf, pos + 48).ok()? as usize;
+                    linkedit_end = Some(foff + fsz);
+                }
+            }
+            macho::LC_DYLD_INFO | macho::LC_DYLD_INFO_ONLY => {
+                di_pos = Some(pos);
+                for field in [16usize, 24, 32, 40] {
+                    let o = rd_u32(buf, pos + field).ok()? as usize;
+                    if o != 0 {
+                        blob_offs.push(o);
+                    }
+                }
+            }
+            macho::LC_SYMTAB => {
+                for field in [8usize, 16] {
+                    let o = rd_u32(buf, pos + field).ok()? as usize;
+                    if o != 0 {
+                        blob_offs.push(o);
+                    }
+                }
+            }
+            macho::LC_DYSYMTAB => {
+                let o = rd_u32(buf, pos + 56).ok()? as usize;
+                if o != 0 {
+                    blob_offs.push(o);
+                }
+            }
+            macho::LC_FUNCTION_STARTS | macho::LC_DATA_IN_CODE | macho::LC_CODE_SIGNATURE => {
+                let o = rd_u32(buf, pos + 8).ok()? as usize;
+                if o != 0 {
+                    blob_offs.push(o);
+                }
+            }
+            _ => {}
         }
         pos += cmdsize;
     }
     let di_pos = di_pos?;
     let rebase_off = rd_u32(buf, di_pos + 8).ok()? as usize;
     let rebase_size = rd_u32(buf, di_pos + 12).ok()? as usize;
-    if rebase_size < 64 || rebase_off + rebase_size > buf.len() {
+    if rebase_off == 0 || rebase_size == 0 || rebase_off + rebase_size > buf.len() {
         return None;
     }
-    let slice = &buf[rebase_off..rebase_off + rebase_size];
-    let mut non_zero_end = slice.len();
-    while non_zero_end > 0 && slice[non_zero_end - 1] == 0 {
-        non_zero_end -= 1;
+    let stream_end = rebase_off + rebase_size;
+    if let Some(le_end) = linkedit_end {
+        next_blob_off = next_blob_off.min(le_end);
     }
-    let avail = slice.len() - non_zero_end;
-    (avail >= 64).then_some((rebase_off + non_zero_end, avail))
+    for o in blob_offs {
+        if o >= stream_end {
+            next_blob_off = next_blob_off.min(o);
+        }
+    }
+    if next_blob_off <= stream_end || next_blob_off > buf.len() {
+        return None;
+    }
+    // Count how many zero bytes follow the stream (up to 4096).
+    let max_slack = (next_blob_off - stream_end).min(4096);
+    if max_slack < 64 || buf[stream_end..stream_end + max_slack].iter().any(|&b| b != 0) {
+        return None;
+    }
+    // Strip the single trailing REBASE_OPCODE_DONE (0x00) so we overwrite it.
+    let mut stripped_size = rebase_size;
+    while stripped_size > 0 && buf[rebase_off + stripped_size - 1] == 0 {
+        stripped_size -= 1;
+    }
+    let write_off = rebase_off + stripped_size;
+    let avail = (stream_end - write_off) + max_slack;
+    Some((di_pos + 12, stripped_size, write_off, avail))
 }
 
 /// Locate the pre-allocated `page_start[0..page_count]` array inside
@@ -2234,6 +2298,7 @@ fn try_patch_mmap_in_place(
     required_roots: &[&str],
     needed_syms: &FxHashSet<&[u8]>,
     symidx_path: Option<&Path>,
+    mutate_directly: bool,
 ) -> Result<Option<PatchOutcome>, ObjectError> {
     // Read-only MAP_PRIVATE mmap of `binary_path` for zero-copy symtab/CodeDirectory parsing.
     let Ok(mmap) = MmapRo::open(binary_path) else {
@@ -2346,10 +2411,11 @@ fn try_patch_mmap_in_place(
         })));
     }
 
-    // Prepare all __WHIZZLER_P (+ optional __WHIZZLER_D + chained page_starts) + trampolines in memory BEFORE mutating mmap!
+    // Prepare all __WHIZZLER_P (+ optional __WHIZZLER_D + chained page_starts / dyld_info) + trampolines in memory BEFORE mutating mmap!
     let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut data_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut chained_starts_write: Option<(usize, Vec<u8>)> = None;
+    let mut dyld_size_write: Option<(usize, [u8; 4])> = None;
     let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut patch_segment_bytes = 0u64;
 
@@ -2555,7 +2621,7 @@ fn try_patch_mmap_in_place(
                     page_starts_bytes.extend_from_slice(&ps.to_le_bytes());
                 }
                 chained_starts_write = Some((page_starts_fileoff, page_starts_bytes));
-            } else if let Some((tail_fileoff, tail_cap)) = dyld_tail {
+            } else if let Some((di_size_off, stripped_size, tail_fileoff, tail_cap)) = dyld_tail {
                 let mut ops = Vec::with_capacity(rebases.len() * 12 + 4);
                 if !rebases.is_empty() {
                     ops.push(0x10 | 1); // REBASE_OPCODE_SET_TYPE_IMM(REBASE_TYPE_POINTER)
@@ -2570,6 +2636,8 @@ fn try_patch_mmap_in_place(
                 if ops.len() > tail_cap {
                     return Ok(None);
                 }
+                let new_rebase_size = (stripped_size + ops.len()) as u32;
+                dyld_size_write = Some((di_size_off, new_rebase_size.to_le_bytes()));
                 chained_starts_write = Some((tail_fileoff, ops));
             }
             if !data_buf.is_empty() {
@@ -2617,14 +2685,11 @@ fn try_patch_mmap_in_place(
         patch_seg_write = Some((seg_fileoff, seg_buf));
     }
 
-    // All relocations & trampolines succeeded! Now APFS-clone `binary_path` to a fresh inode,
-    // pwrite ONLY the dirty byte ranges synchronously, incrementally update the dirty 4 KiB
-    // page hashes in LC_CODE_SIGNATURE, and atomically rename onto `binary_path`.
+    // All relocations & trampolines succeeded! If `mutate_directly` is true
+    // (`binary_path` is already a fresh APFS-cloned temp file owned by the caller),
+    // pwrite directly without a second redundant clone + rename; otherwise clone
+    // to a temp sibling first.
     drop(mmap);
-    let tmp_path = binary_path.with_extension(format!("whizzler-mmap-{}", std::process::id()));
-    if cow_clone_for_mmap(binary_path, &tmp_path).is_err() {
-        return Ok(None);
-    }
     struct RemoveOnDrop(std::path::PathBuf, bool);
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
@@ -2633,14 +2698,22 @@ fn try_patch_mmap_in_place(
             }
         }
     }
-    let mut guard = RemoveOnDrop(tmp_path.clone(), true);
+    let (write_path, mut guard) = if mutate_directly {
+        (binary_path.to_path_buf(), RemoveOnDrop(std::path::PathBuf::new(), false))
+    } else {
+        let tmp_path = binary_path.with_extension(format!("whizzler-mmap-{}", std::process::id()));
+        if cow_clone_for_mmap(binary_path, &tmp_path).is_err() {
+            return Ok(None);
+        }
+        (tmp_path.clone(), RemoveOnDrop(tmp_path, true))
+    };
 
     use std::os::unix::fs::FileExt;
     let out_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&tmp_path)
-        .map_err(|e| ObjectError(format!("open {}: {e}", tmp_path.display())))?;
+        .open(&write_path)
+        .map_err(|e| ObjectError(format!("open {}: {e}", write_path.display())))?;
 
     let mut dirty_ranges: Vec<(usize, usize)> = Vec::new();
     for p in &in_place_patches {
@@ -2667,6 +2740,12 @@ fn try_patch_mmap_in_place(
             .map_err(|e| ObjectError(format!("pwrite chained page_starts: {e}")))?;
         dirty_ranges.push((cf_off, cf_bytes.len()));
     }
+    if let Some((sz_off, sz_bytes)) = dyld_size_write {
+        out_file
+            .write_all_at(&sz_bytes, sz_off as u64)
+            .map_err(|e| ObjectError(format!("pwrite dyld rebase_size: {e}")))?;
+        dirty_ranges.push((sz_off, sz_bytes.len()));
+    }
     let trampolined_count = trampolines.len();
     for (off, tramp) in trampolines {
         out_file
@@ -2684,8 +2763,10 @@ fn try_patch_mmap_in_place(
     }
 
     drop(out_file);
-    std::fs::rename(&tmp_path, binary_path)
-        .map_err(|e| ObjectError(format!("rename {} -> {}: {e}", tmp_path.display(), binary_path.display())))?;
+    if !mutate_directly {
+        std::fs::rename(&write_path, binary_path)
+            .map_err(|e| ObjectError(format!("rename {} -> {}: {e}", write_path.display(), binary_path.display())))?;
+    }
     guard.1 = false;
 
     Ok(Some(PatchOutcome::Patched(PatchReport {
@@ -2718,7 +2799,7 @@ pub fn patch_macho_arm64_with_roots(
     changed_objects: &[&Path],
     required_roots: &[&str],
 ) -> Result<PatchOutcome, ObjectError> {
-    patch_macho_arm64_with_roots_and_symidx(binary_path, changed_objects, required_roots, None)
+    patch_macho_arm64_with_roots_and_symidx(binary_path, changed_objects, required_roots, None, false)
 }
 
 pub fn patch_macho_arm64_with_roots_and_symidx(
@@ -2726,6 +2807,7 @@ pub fn patch_macho_arm64_with_roots_and_symidx(
     changed_objects: &[&Path],
     required_roots: &[&str],
     symidx_path: Option<&Path>,
+    mutate_directly: bool,
 ) -> Result<PatchOutcome, ObjectError> {
     if changed_objects.is_empty() {
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
@@ -2753,7 +2835,7 @@ pub fn patch_macho_arm64_with_roots_and_symidx(
 
     // Fast path: zero-copy MAP_SHARED mmap + incremental LC_CODE_SIGNATURE SHA-256 page updates.
     #[cfg(unix)]
-    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, required_roots, &needed_syms, symidx_path)? {
+    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, required_roots, &needed_syms, symidx_path, mutate_directly)? {
         return Ok(outcome);
     }
 

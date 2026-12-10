@@ -841,7 +841,7 @@ pub fn try_fast_edit(
         let obj_refs: Vec<&Path> = delta_objs.iter().map(PathBuf::as_path).collect();
         let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
         let symidx_opt = (used_prep && symidx_path.is_file()).then_some(symidx_path.as_path());
-        let mut outcome = patch_macho_arm64_with_roots_and_symidx(&tmp_out, &obj_refs, &root_refs, symidx_opt);
+        let mut outcome = patch_macho_arm64_with_roots_and_symidx(&tmp_out, &obj_refs, &root_refs, symidx_opt, true);
         if used_prep && matches!(outcome, Ok(PatchOutcome::Fallback(_))) {
             let _ = fs::remove_file(&tmp_out);
             if cow_clone(&bin.prev_bin, &tmp_out).is_ok() {
