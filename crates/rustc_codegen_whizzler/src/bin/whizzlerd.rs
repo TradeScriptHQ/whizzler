@@ -342,9 +342,6 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
             out.push(format!("-Cincremental={}", pruned_incr.display()));
         }
     }
-    if req.delta_rlib.is_some() {
-        out.push("-Zincremental-ignore-spans=yes".to_string());
-    }
     if is_hotpatch {
         out.push("-C".to_string());
         out.push("debuginfo=0".to_string());

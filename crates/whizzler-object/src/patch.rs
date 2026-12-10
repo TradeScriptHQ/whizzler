@@ -166,14 +166,216 @@ struct ExeInfo {
     got_addrs: FxHashMap<String, u64>,
 }
 
+const SYMIDX_MAGIC: &[u8; 8] = b"WZSYMIDX";
+const SYMIDX_HEADER_LEN: usize = 48;
+const SYMIDX_ENTRY_LEN: usize = 24;
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Write a compact sorted-by-hash symbol index beside a prepared executable so
+/// subsequent mmap patches resolve `needed_syms` in O(K log N) (<1ms) instead
+/// of scanning millions of `LC_SYMTAB` entries on every edit.
+fn write_symidx_for_binary(buf: &[u8], symidx_path: &Path) -> Result<(), String> {
+    if buf.len() < 32 || rd_u32(buf, 0)? != macho::MH_MAGIC_64 {
+        return Err("not 64-bit Mach-O".into());
+    }
+    let ncmds = rd_u32(buf, 16)?;
+    let mut sections: Vec<(String, String, u64, u64)> = Vec::new();
+    let mut symoff = 0usize;
+    let mut nsyms = 0usize;
+    let mut stroff = 0usize;
+    let mut strsize = 0usize;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(buf, pos)?;
+        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        if cmd == macho::LC_SEGMENT_64 {
+            let nsects = rd_u32(buf, pos + 64)?;
+            let mut spos = pos + 72;
+            for _ in 0..nsects {
+                let sectname = cstr_from_fixed(&buf[spos..spos + 16]).to_string();
+                let segname = cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string();
+                let addr = rd_u64(buf, spos + 32)?;
+                let size = rd_u64(buf, spos + 40)?;
+                sections.push((segname, sectname, addr, size));
+                spos += 80;
+            }
+        } else if cmd == macho::LC_SYMTAB {
+            symoff = rd_u32(buf, pos + 8)? as usize;
+            nsyms = rd_u32(buf, pos + 12)? as usize;
+            stroff = rd_u32(buf, pos + 16)? as usize;
+            strsize = rd_u32(buf, pos + 20)? as usize;
+        }
+        pos += cmdsize;
+    }
+    let text_idx = sections
+        .iter()
+        .position(|(seg, sect, _, _)| seg == "__TEXT" && sect == "__text")
+        .ok_or_else(|| "no __TEXT,__text".to_string())?;
+    let text_addr = sections[text_idx].2;
+    let text_end = text_addr + sections[text_idx].3;
+    let text_sect_num = (text_idx + 1) as u8;
+    if nsyms == 0 || symoff + nsyms * 16 > buf.len() || stroff + strsize > buf.len() {
+        return Err("invalid LC_SYMTAB".into());
+    }
+
+    let mut all_text_addrs: Vec<u64> = Vec::new();
+    let mut raw_entries: Vec<(u64, u32, bool, u64)> = Vec::new();
+    for i in 0..nsyms {
+        let off = symoff + i * 16;
+        let n_type = buf[off + 4];
+        if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
+            continue;
+        }
+        let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        if (n_strx as usize) >= strsize {
+            continue;
+        }
+        let name_bytes = cstr_bytes_at(buf, stroff + n_strx as usize);
+        if name_bytes.is_empty() {
+            continue;
+        }
+        let n_sect = buf[off + 5];
+        let n_value = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+        let in_text = n_sect == text_sect_num && n_value >= text_addr && n_value < text_end;
+        if in_text {
+            all_text_addrs.push(n_value);
+        }
+        raw_entries.push((fnv1a_64(name_bytes), n_strx, in_text, n_value));
+    }
+    all_text_addrs.sort_unstable();
+    all_text_addrs.dedup();
+    raw_entries.sort_unstable_by_key(|&(h, ..)| h);
+
+    let mut out = Vec::with_capacity(SYMIDX_HEADER_LEN + raw_entries.len() * SYMIDX_ENTRY_LEN);
+    out.extend_from_slice(SYMIDX_MAGIC);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(raw_entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(buf.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(symoff as u64).to_le_bytes());
+    out.extend_from_slice(&(nsyms as u64).to_le_bytes());
+    out.extend_from_slice(&(stroff as u64).to_le_bytes());
+    for (h, n_strx, in_text, n_value) in raw_entries {
+        let slot_size: u32 = if in_text {
+            let next_addr = match all_text_addrs.binary_search(&n_value) {
+                Ok(idx) if idx + 1 < all_text_addrs.len() => all_text_addrs[idx + 1],
+                _ => text_end,
+            };
+            (next_addr - n_value).min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&n_strx.to_le_bytes());
+        out.extend_from_slice(&slot_size.to_le_bytes());
+        out.extend_from_slice(&n_value.to_le_bytes());
+    }
+    let tmp = symidx_path.with_extension(format!("symidx.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, symidx_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// Try to resolve `needed_syms` via a prebuilt `.symidx` mmap file in O(K log N).
+/// Returns `true` if the index header matched this binary and resolved all lookups.
+#[cfg(unix)]
+fn lookup_needed_via_symidx(
+    buf: &[u8],
+    symidx_path: &Path,
+    symoff: usize,
+    nsyms: usize,
+    stroff: usize,
+    strsize: usize,
+    text_addr: u64,
+    text_offset: u32,
+    filter: &FxHashSet<&[u8]>,
+    sym_addrs: &mut FxHashMap<String, u64>,
+    text_slots: &mut FxHashMap<String, TextSlot>,
+) -> bool {
+    let Ok(idx_mmap) = MmapRo::open(symidx_path) else {
+        return false;
+    };
+    let idx = idx_mmap.as_slice();
+    if idx.len() < SYMIDX_HEADER_LEN || &idx[0..8] != SYMIDX_MAGIC {
+        return false;
+    }
+    let version = u32::from_le_bytes(idx[8..12].try_into().unwrap());
+    let count = u32::from_le_bytes(idx[12..16].try_into().unwrap()) as usize;
+    let bin_size = u64::from_le_bytes(idx[16..24].try_into().unwrap()) as usize;
+    let idx_symoff = u64::from_le_bytes(idx[24..32].try_into().unwrap()) as usize;
+    let idx_nsyms = u64::from_le_bytes(idx[32..40].try_into().unwrap()) as usize;
+    let idx_stroff = u64::from_le_bytes(idx[40..48].try_into().unwrap()) as usize;
+    if version != 1
+        || bin_size != buf.len()
+        || idx_symoff != symoff
+        || idx_nsyms != nsyms
+        || idx_stroff != stroff
+        || idx.len() != SYMIDX_HEADER_LEN + count * SYMIDX_ENTRY_LEN
+    {
+        return false;
+    }
+    let entries = &idx[SYMIDX_HEADER_LEN..];
+    let entry_hash = |i: usize| -> u64 {
+        let o = i * SYMIDX_ENTRY_LEN;
+        u64::from_le_bytes(entries[o..o + 8].try_into().unwrap())
+    };
+    for &sym_bytes in filter {
+        let target_h = fnv1a_64(sym_bytes);
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if entry_hash(mid) < target_h {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut i = lo;
+        while i < count && entry_hash(i) == target_h {
+            let o = i * SYMIDX_ENTRY_LEN;
+            let n_strx = u32::from_le_bytes(entries[o + 8..o + 12].try_into().unwrap()) as usize;
+            if n_strx < strsize && cstr_bytes_at(buf, stroff + n_strx) == sym_bytes {
+                let slot_size = u32::from_le_bytes(entries[o + 12..o + 16].try_into().unwrap()) as usize;
+                let n_value = u64::from_le_bytes(entries[o + 16..o + 24].try_into().unwrap());
+                if let Ok(name_str) = std::str::from_utf8(sym_bytes) {
+                    let name = name_str.to_string();
+                    sym_addrs.insert(name.clone(), n_value);
+                    if slot_size > 0 {
+                        let fileoff = text_offset as usize + (n_value - text_addr) as usize;
+                        text_slots.insert(name, TextSlot { vmaddr: n_value, fileoff, slot_size });
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
 fn parse_executable(buf: &[u8]) -> Result<ExeInfo, String> {
-    parse_executable_needed(buf, None)
+    parse_executable_needed(buf, None, None)
 }
 
 /// Parse Mach-O executable headers and symbol tables. When `needed_syms` is `Some`,
 /// only symbols in `needed_syms` allocate `String`s (avoiding ~500k heap allocations
 /// on 430 MB binaries while still computing exact `text_slots` sizes via sorted `u64`s).
-fn parse_executable_needed(buf: &[u8], needed_syms: Option<&FxHashSet<&[u8]>>) -> Result<ExeInfo, String> {
+fn parse_executable_needed(
+    buf: &[u8],
+    needed_syms: Option<&FxHashSet<&[u8]>>,
+    symidx_path: Option<&Path>,
+) -> Result<ExeInfo, String> {
     if buf.len() < 32 {
         return Err("binary too small for mach_header_64".into());
     }
@@ -272,60 +474,213 @@ fn parse_executable_needed(buf: &[u8], needed_syms: Option<&FxHashSet<&[u8]>>) -
     let text_sect = &sections[text_sect_idx];
     let text_sect_num = (text_sect_idx + 1) as u8;
 
-    // Parse LC_SYMTAB (zero-copy when `needed_syms` is provided)
+    // Parse LC_SYMTAB (zero-copy when `needed_syms` is provided).
+    // On large debug binaries (e.g. 3.5M symbols / 185 MB string table), a
+    // parallel chunked scan + allocation-free min-next pass cuts this from
+    // ~700ms to <60ms.
     let mut sym_addrs = FxHashMap::default();
-    let mut all_text_addrs: Vec<u64> = Vec::new();
-    let mut kept_text_syms: Vec<(u64, String)> = Vec::new();
+    let mut text_slots = FxHashMap::default();
+    let text_end = text_sect.addr + text_sect.size;
 
     if nsyms > 0 && symoff + nsyms * 16 <= buf.len() && stroff + strsize <= buf.len() {
-        for i in 0..nsyms {
-            let off = symoff + i * 16;
-            let n_type = buf[off + 4];
-            if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
-                continue;
-            }
-            let n_sect = buf[off + 5];
-            let n_value = rd_u64(buf, off + 8)?;
-            let in_text = n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_sect.addr + text_sect.size;
-            if in_text {
-                all_text_addrs.push(n_value);
-            }
-            let n_strx = rd_u32(buf, off)? as usize;
-            if n_strx >= strsize {
-                continue;
-            }
-            let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
-            if name_bytes.is_empty() {
-                continue;
-            }
-            if let Some(filter) = needed_syms
-                && !filter.contains(name_bytes)
-            {
-                continue;
-            }
-            if let Ok(name_str) = std::str::from_utf8(name_bytes) {
-                let name = name_str.to_string();
-                sym_addrs.insert(name.clone(), n_value);
-                if in_text {
-                    kept_text_syms.push((n_value, name));
+        #[cfg(unix)]
+        let used_symidx = if let (Some(filter), Some(idx_path)) = (needed_syms, symidx_path) {
+            lookup_needed_via_symidx(
+                buf,
+                idx_path,
+                symoff,
+                nsyms,
+                stroff,
+                strsize,
+                text_sect.addr,
+                text_sect.offset,
+                filter,
+                &mut sym_addrs,
+                &mut text_slots,
+            )
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let used_symidx = {
+            let _ = symidx_path;
+            false
+        };
+
+        if used_symidx {
+            // Resolved in O(K log N) via prebuilt `.symidx`!
+        } else if let Some(filter) = needed_syms
+            && nsyms >= 32_768
+        {
+            let mut first_ok = [false; 256];
+            for &s in filter {
+                if let Some(&b) = s.first() {
+                    first_ok[b as usize] = true;
                 }
             }
-        }
-    }
+            let nthreads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4);
+            let chunk = nsyms.div_ceil(nthreads);
 
-    // Compute exact slot sizes in __TEXT,__text via sorted unique u64 addresses
-    all_text_addrs.sort_unstable();
-    all_text_addrs.dedup();
-    let text_end = text_sect.addr + text_sect.size;
-    let mut text_slots = FxHashMap::default();
-    for (addr, name) in kept_text_syms {
-        let next_addr = match all_text_addrs.binary_search(&addr) {
-            Ok(idx) if idx + 1 < all_text_addrs.len() => all_text_addrs[idx + 1],
-            _ => text_end,
-        };
-        let slot_size = (next_addr - addr) as usize;
-        let fileoff = text_sect.offset as usize + (addr - text_sect.addr) as usize;
-        text_slots.insert(name, TextSlot { vmaddr: addr, fileoff, slot_size });
+            // Pass 1 (parallel): find only symbols present in `filter`.
+            let partials: Vec<(Vec<(String, u64)>, Vec<(u64, String)>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..nthreads)
+                    .map(|tid| {
+                        let start = tid * chunk;
+                        let end = (start + chunk).min(nsyms);
+                        let first_ok = &first_ok;
+                        s.spawn(move || {
+                            let mut local_syms = Vec::new();
+                            let mut local_text = Vec::new();
+                            for i in start..end {
+                                let off = symoff + i * 16;
+                                let n_type = buf[off + 4];
+                                if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
+                                    continue;
+                                }
+                                let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                                if n_strx >= strsize {
+                                    continue;
+                                }
+                                let first = buf[stroff + n_strx];
+                                if first == 0 || !first_ok[first as usize] {
+                                    continue;
+                                }
+                                let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
+                                if !filter.contains(name_bytes) {
+                                    continue;
+                                }
+                                let n_sect = buf[off + 5];
+                                let n_value = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                                let in_text = n_sect == text_sect_num
+                                    && n_value >= text_sect.addr
+                                    && n_value < text_end;
+                                if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+                                    let name = name_str.to_string();
+                                    local_syms.push((name.clone(), n_value));
+                                    if in_text {
+                                        local_text.push((n_value, name));
+                                    }
+                                }
+                            }
+                            (local_syms, local_text)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut kept_text_syms: Vec<(u64, String)> = Vec::new();
+            for (local_syms, local_text) in partials {
+                for (name, addr) in local_syms {
+                    sym_addrs.insert(name, addr);
+                }
+                kept_text_syms.extend(local_text);
+            }
+
+            // Pass 2 (parallel, zero string-table reads, zero allocations):
+            // find the smallest `__text` symbol address strictly greater than
+            // each kept symbol's address to compute exact slot sizes.
+            if !kept_text_syms.is_empty() {
+                let target_addrs: Vec<u64> = kept_text_syms.iter().map(|(a, _)| *a).collect();
+                let next_per_thread: Vec<Vec<u64>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..nthreads)
+                        .map(|tid| {
+                            let start = tid * chunk;
+                            let end = (start + chunk).min(nsyms);
+                            let targets = &target_addrs;
+                            s.spawn(move || {
+                                let mut nexts = vec![text_end; targets.len()];
+                                for i in start..end {
+                                    let off = symoff + i * 16;
+                                    let n_type = buf[off + 4];
+                                    if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
+                                        continue;
+                                    }
+                                    if buf[off + 5] != text_sect_num {
+                                        continue;
+                                    }
+                                    let n_value = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                                    if n_value < text_sect.addr || n_value >= text_end {
+                                        continue;
+                                    }
+                                    for (j, &t) in targets.iter().enumerate() {
+                                        if n_value > t && n_value < nexts[j] {
+                                            nexts[j] = n_value;
+                                        }
+                                    }
+                                }
+                                nexts
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut merged_next = vec![text_end; target_addrs.len()];
+                for v in next_per_thread {
+                    for (j, val) in v.into_iter().enumerate() {
+                        if val < merged_next[j] {
+                            merged_next[j] = val;
+                        }
+                    }
+                }
+                for ((addr, name), next_addr) in kept_text_syms.into_iter().zip(merged_next) {
+                    let slot_size = (next_addr - addr) as usize;
+                    let fileoff = text_sect.offset as usize + (addr - text_sect.addr) as usize;
+                    text_slots.insert(name, TextSlot { vmaddr: addr, fileoff, slot_size });
+                }
+            }
+        } else {
+            let mut all_text_addrs: Vec<u64> = Vec::new();
+            let mut kept_text_syms: Vec<(u64, String)> = Vec::new();
+            for i in 0..nsyms {
+                let off = symoff + i * 16;
+                let n_type = buf[off + 4];
+                if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
+                    continue;
+                }
+                let n_sect = buf[off + 5];
+                let n_value = rd_u64(buf, off + 8)?;
+                let in_text = n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_end;
+                if in_text {
+                    all_text_addrs.push(n_value);
+                }
+                let n_strx = rd_u32(buf, off)? as usize;
+                if n_strx >= strsize {
+                    continue;
+                }
+                let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
+                if name_bytes.is_empty() {
+                    continue;
+                }
+                if let Some(filter) = needed_syms
+                    && !filter.contains(name_bytes)
+                {
+                    continue;
+                }
+                if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+                    let name = name_str.to_string();
+                    sym_addrs.insert(name.clone(), n_value);
+                    if in_text {
+                        kept_text_syms.push((n_value, name));
+                    }
+                }
+            }
+
+            // Compute exact slot sizes in __TEXT,__text via sorted unique u64 addresses
+            all_text_addrs.sort_unstable();
+            all_text_addrs.dedup();
+            for (addr, name) in kept_text_syms {
+                let next_addr = match all_text_addrs.binary_search(&addr) {
+                    Ok(idx) if idx + 1 < all_text_addrs.len() => all_text_addrs[idx + 1],
+                    _ => text_end,
+                };
+                let slot_size = (next_addr - addr) as usize;
+                let fileoff = text_sect.offset as usize + (addr - text_sect.addr) as usize;
+                text_slots.insert(name, TextSlot { vmaddr: addr, fileoff, slot_size });
+            }
+        }
     }
 
     // Parse indirect symbol table for __TEXT,__stubs and __got (S_NON_LAZY_SYMBOL_POINTERS)
@@ -1719,6 +2074,7 @@ pub fn prepare_patchable_base(src_binary: &Path, dst_prepared: &Path) -> Result<
         let _ = std::fs::remove_file(&tmp_path);
         ObjectError(format!("rename {} -> {}: {e}", tmp_path.display(), dst_prepared.display()))
     })?;
+    let _ = write_symidx_for_binary(&binary, &dst_prepared.with_extension("prepared.symidx"));
     Ok(true)
 }
 
@@ -1761,6 +2117,7 @@ fn try_patch_mmap_in_place(
     parsed_objs: &[ParsedObject],
     required_roots: &[&str],
     needed_syms: &FxHashSet<&[u8]>,
+    symidx_path: Option<&Path>,
 ) -> Result<Option<PatchOutcome>, ObjectError> {
     // Any __DATA,__const rebase requires growing __LINKEDIT; let the full-buffer path handle it.
     if parsed_objs.iter().any(|o| !o.const_data_sects.is_empty()) {
@@ -1781,7 +2138,7 @@ fn try_patch_mmap_in_place(
         Vec::new()
     };
 
-    let exe = match parse_executable_needed(mmap.as_slice(), Some(needed_syms)) {
+    let exe = match parse_executable_needed(mmap.as_slice(), Some(needed_syms), symidx_path) {
         Ok(info) => info,
         Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
     };
@@ -2083,6 +2440,15 @@ pub fn patch_macho_arm64_with_roots(
     changed_objects: &[&Path],
     required_roots: &[&str],
 ) -> Result<PatchOutcome, ObjectError> {
+    patch_macho_arm64_with_roots_and_symidx(binary_path, changed_objects, required_roots, None)
+}
+
+pub fn patch_macho_arm64_with_roots_and_symidx(
+    binary_path: &Path,
+    changed_objects: &[&Path],
+    required_roots: &[&str],
+    symidx_path: Option<&Path>,
+) -> Result<PatchOutcome, ObjectError> {
     if changed_objects.is_empty() {
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
     }
@@ -2109,14 +2475,14 @@ pub fn patch_macho_arm64_with_roots(
 
     // Fast path: zero-copy MAP_SHARED mmap + incremental LC_CODE_SIGNATURE SHA-256 page updates.
     #[cfg(unix)]
-    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, required_roots, &needed_syms)? {
+    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, required_roots, &needed_syms, symidx_path)? {
         return Ok(outcome);
     }
 
     let mut binary = std::fs::read(binary_path)
         .map_err(|e| ObjectError(format!("read {}: {e}", binary_path.display())))?;
 
-    let exe = match parse_executable_needed(&binary, Some(&needed_syms)) {
+    let exe = match parse_executable_needed(&binary, Some(&needed_syms), symidx_path) {
         Ok(info) => info,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };

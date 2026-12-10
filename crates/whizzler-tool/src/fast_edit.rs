@@ -20,7 +20,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
-use whizzler_object::patch::{PatchOutcome, patch_macho_arm64_with_roots, prepare_patchable_base};
+use whizzler_object::patch::{
+    PatchOutcome, patch_macho_arm64_with_roots, patch_macho_arm64_with_roots_and_symidx,
+    prepare_patchable_base,
+};
 
 fn trace(msg: &str) {
     if std::env::var_os("WHIZZLER_FAST_EDIT_TRACE").as_deref() == Some(OsStr::new("1")) {
@@ -821,7 +824,8 @@ pub fn try_fast_edit(
             continue;
         }
 
-        if !bin.prep_bin.is_file() {
+        let symidx_path = bin.prep_bin.with_extension("prepared.symidx");
+        if !bin.prep_bin.is_file() || !symidx_path.is_file() {
             let _ = prepare_patchable_base(&bin.prev_bin, &bin.prep_bin);
         }
         let used_prep = bin.prep_bin.is_file();
@@ -836,7 +840,8 @@ pub fn try_fast_edit(
         }
         let obj_refs: Vec<&Path> = delta_objs.iter().map(PathBuf::as_path).collect();
         let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-        let mut outcome = patch_macho_arm64_with_roots(&tmp_out, &obj_refs, &root_refs);
+        let symidx_opt = (used_prep && symidx_path.is_file()).then_some(symidx_path.as_path());
+        let mut outcome = patch_macho_arm64_with_roots_and_symidx(&tmp_out, &obj_refs, &root_refs, symidx_opt);
         if used_prep && matches!(outcome, Ok(PatchOutcome::Fallback(_))) {
             let _ = fs::remove_file(&tmp_out);
             if cow_clone(&bin.prev_bin, &tmp_out).is_ok() {
