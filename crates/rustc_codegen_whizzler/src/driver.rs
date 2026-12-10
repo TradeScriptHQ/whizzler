@@ -1146,6 +1146,12 @@ fn assemble_text(
         }
     }
     let triple = &module.opts.triple;
+    if triple.contains("-apple-") {
+        // Without MH_SUBSECTIONS_VIA_SYMBOLS ld64 cannot coalesce the weak
+        // wrappers that several CGUs each define, and reports duplicates.
+        // LLVM ends every Mach-O file with this too.
+        text.push_str("\t.subsections_via_symbols\n");
+    }
     // Role::Write excludes incremental builds, which restore the name `asm.o`.
     let generated = matches!(module.lto, crate::lto::Role::Write(_))
         && module.whole_crate && module.assembly_linker.is_none()
