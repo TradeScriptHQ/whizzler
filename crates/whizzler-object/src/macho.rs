@@ -676,13 +676,23 @@ pub(crate) fn write(
         let mut personality_relocs: Vec<u64> = Vec::new();
         let mut data = Vec::with_capacity(funcs.len() * 32);
         let mut relocs = Vec::with_capacity(funcs.len());
-        for (k, (_, cf)) in funcs.iter().enumerate() {
+        for (k, (id, cf)) in funcs.iter().enumerate() {
             if fcanon[k] != k as u32 {
                 continue;
             }
             let UnwindInfo::CompactUnwind(mut enc) = cf.unwind else { continue };
             let (off, len) = func_off[k];
-            relocs.push((data.len() as u64, func_sec[k], off));
+            // Mach-O section-symbol relocations store an object-wide address
+            // (section_addr + off), whereas `object` writes the addend as-is.
+            // `__text` always starts at address 0, so a section relocation
+            // works there; custom `#[link_section]` sections do not, so target
+            // the function's own symbol with addend 0 instead.
+            let (symbol, addend) = if func_sec[k] == text {
+                (text_sym, off as i64)
+            } else {
+                (func_sym(*id), 0)
+            };
+            relocs.push((data.len() as u64, symbol, addend));
             if !cf.lsda.is_empty() {
                 enc |= UNWIND_HAS_LSDA;
                 personality_relocs.push(data.len() as u64 + 16);
@@ -757,14 +767,13 @@ pub(crate) fn write(
                     .map_err(|e| ObjectError(e.to_string()))?;
             }
         }
-        for (at, sec, func_off) in relocs {
-            let symbol = if sec == text { text_sym } else { obj.section_symbol(sec) };
+        for (at, symbol, addend) in relocs {
             obj.add_relocation(
                 cu,
                 Relocation {
                     offset: at,
                     symbol,
-                    addend: func_off as i64,
+                    addend,
                     flags: RelocationFlags::Generic {
                         kind: RelocationKind::Absolute,
                         encoding: RelocationEncoding::Generic,
@@ -789,8 +798,12 @@ pub(crate) fn write(
             .iter()
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
-                let sym = if func_sec[k] == text { dbg_text } else { obj.section_symbol(func_sec[k]) };
-                Some(crate::dwarf::DebugRange { sym, addend: func_off[k].0 as i64, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                let (sym, addend) = if func_sec[k] == text {
+                    (dbg_text, func_off[k].0 as i64)
+                } else {
+                    (func_sym(f.func), 0)
+                };
+                Some(crate::dwarf::DebugRange { sym, addend, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
             })
             .collect();
         let text_ranges = ranges.iter().filter(|r| r.sym == dbg_text);
@@ -800,4 +813,108 @@ pub(crate) fn write(
     }
 
     obj.write().map_err(|e| ObjectError(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    use whizzler_ir::{DebugFunc, DebugInfo, FuncDecl, InlineHint, Signature};
+
+    fn make_func(name: &str, section: Option<&str>) -> FuncDecl {
+        FuncDecl {
+            name: name.to_string(),
+            sig: Signature::default(),
+            linkage: Linkage::Export,
+            inline: InlineHint::None,
+            cold: false,
+            noreturn: false,
+            nounwind: false,
+            drop_glue: false,
+            wasm_import: None,
+            section: section.map(str::to_string),
+        }
+    }
+
+    fn make_compiled(code: &[u8]) -> CompiledFunction {
+        CompiledFunction {
+            code: code.to_vec(),
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            ..CompiledFunction::default()
+        }
+    }
+
+    #[test]
+    fn custom_link_section_unwind_and_debug_use_function_symbols() {
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let mut decls = ModuleDecls::default();
+        decls.funcs.push(make_func("normal_fn", None));
+        decls.funcs.push(make_func("startup_first", Some("__TEXT,__text_startup")));
+        decls.funcs.push(make_func("startup_second", Some("__TEXT,__text_startup")));
+        decls.debug = Some(Box::new(DebugInfo {
+            producer: "whizzler".into(),
+            name: "test.rs".into(),
+            comp_dir: "/tmp".into(),
+            files: vec!["test.rs".into()],
+            funcs: vec![
+                DebugFunc { func: FuncId::new(0), name: "normal_fn".into(), linkage_name: "normal_fn".into(), file: 0, line: 1 },
+                DebugFunc { func: FuncId::new(1), name: "startup_first".into(), linkage_name: "startup_first".into(), file: 0, line: 2 },
+                DebugFunc { func: FuncId::new(2), name: "startup_second".into(), linkage_name: "startup_second".into(), file: 0, line: 3 },
+            ],
+        }));
+
+        let funcs = vec![
+            (FuncId::new(0), make_compiled(&[0xc0, 0x03, 0x5f, 0xd6])),
+            (FuncId::new(1), make_compiled(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6])),
+            (FuncId::new(2), make_compiled(&[0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6])),
+        ];
+        let opts = ObjectOptions { unwind_info: true, fold_identical: false };
+        let bytes = write(&triple, &decls, &funcs, &opts).unwrap();
+        let parsed = object::File::parse(&*bytes).unwrap();
+
+        let startup_sec = parsed.section_by_name("__text_startup").expect("__text_startup section");
+        assert!(startup_sec.address() > 0, "__text_startup must have non-zero section address");
+
+        // Compact unwind: custom-section functions must target their own symbol with addend 0,
+        // never a section relocation into `__text_startup`.
+        let cu = parsed.section_by_name("__compact_unwind").expect("__compact_unwind section");
+        let mut cu_syms = Vec::new();
+        for (_, rel) in cu.relocations() {
+            match rel.target() {
+                RelocationTarget::Section(sec_idx) => {
+                    assert_ne!(sec_idx, startup_sec.index(), "__compact_unwind must not use section relocation for __text_startup");
+                }
+                RelocationTarget::Symbol(sym_idx) => {
+                    let name = parsed.symbol_by_index(sym_idx).unwrap().name().unwrap().to_string();
+                    assert_eq!(rel.addend(), 0, "symbol relocation for {name} must have addend 0");
+                    cu_syms.push(name);
+                }
+                other => panic!("unexpected relocation target: {other:?}"),
+            }
+        }
+        cu_syms.sort();
+        assert_eq!(cu_syms, vec!["_startup_first", "_startup_second"]);
+
+        // DWARF debug_info and debug_line must likewise target the function symbols, not __text_startup.
+        for sec_name in ["__debug_info", "__debug_line"] {
+            let sec = parsed.section_by_name(sec_name).unwrap_or_else(|| panic!("missing {sec_name}"));
+            let mut dbg_syms = Vec::new();
+            for (_, rel) in sec.relocations() {
+                match rel.target() {
+                    RelocationTarget::Section(sec_idx) => {
+                        assert_ne!(sec_idx, startup_sec.index(), "{sec_name} must not use section relocation for __text_startup");
+                    }
+                    RelocationTarget::Symbol(sym_idx) => {
+                        let name = parsed.symbol_by_index(sym_idx).unwrap().name().unwrap().to_string();
+                        assert_eq!(rel.addend(), 0, "{sec_name} symbol relocation for {name} must have addend 0");
+                        dbg_syms.push(name);
+                    }
+                    other => panic!("unexpected relocation target in {sec_name}: {other:?}"),
+                }
+            }
+            dbg_syms.sort();
+            assert_eq!(dbg_syms, vec!["_startup_first", "_startup_second"], "{sec_name} relocations");
+        }
+    }
 }
