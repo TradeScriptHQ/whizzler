@@ -3362,6 +3362,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let stopped_workers = crate::daemon::stop_all();
     for (dest, tc, marker) in &installed {
         println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
         match &marker.toolchain {
@@ -3377,6 +3378,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     println!("whizzler      {}", bin.display());
     if let Some(d) = installed_daemon {
         println!("whizzlerd     {}", d.display());
+    }
+    if stopped_workers > 0 {
+        println!("whizzlerd     stopped {stopped_workers} stale worker(s)");
     }
     for check in [crate::doctor::whizzler_on_path(), crate::doctor::ccache()].into_iter().flatten() {
         println!("{check}");

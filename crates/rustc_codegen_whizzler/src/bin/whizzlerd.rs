@@ -632,9 +632,9 @@ fn main() {
                         continue;
                     }
                     if trimmed == "SHUTDOWN" {
+                        let _ = std::fs::remove_file(&sock_path);
                         let _ = reader.get_mut().write_all(b"{\"ok\":true}\n");
                         let _ = reader.get_mut().flush();
-                        let _ = std::fs::remove_file(&sock_path);
                         std::process::exit(0);
                     }
                     busy.store(true, Ordering::Relaxed);

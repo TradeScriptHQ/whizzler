@@ -249,6 +249,7 @@ fn is_eligible(compiler: &[String], args: &[String], extra: &[String]) -> bool {
 struct SlotLock {
     _file: File,
     sock_path: PathBuf,
+    stamp_path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -271,6 +272,7 @@ fn try_acquire_slot(dir: &Path, workers: usize) -> Option<SlotLock> {
             return Some(SlotLock {
                 _file: file,
                 sock_path: socks.join(format!("worker-{idx}.sock")),
+                stamp_path: dir.join(format!("worker-{idx}.id")),
             });
         }
     }
@@ -278,11 +280,91 @@ fn try_acquire_slot(dir: &Path, workers: usize) -> Option<SlotLock> {
 }
 
 #[cfg(unix)]
-fn connect_or_spawn(whizzlerd: &Path, sock_path: &Path) -> Option<UnixStream> {
-    if let Ok(stream) = UnixStream::connect(sock_path) {
+fn hash_file_identity(h: &mut crate::sha256::Sha256, label: &str, path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    h.field(label);
+    h.field(canon.as_os_str().as_bytes());
+    if let Ok(md) = fs::metadata(&canon) {
+        h.field(md.dev().to_string());
+        h.field(md.ino().to_string());
+        h.field(md.len().to_string());
+        h.field(format!("{}:{}", md.mtime(), md.mtime_nsec()));
+        h.field(format!("{}:{}", md.ctime(), md.ctime_nsec()));
+    }
+}
+
+/// Fingerprint of the `whizzlerd` binary and the codegen backend dylib it
+/// loads. Stored beside each worker's lockfile (`worker-<i>.id`) and checked
+/// under that slot's exclusive `flock` so a worker started before `whizzler
+/// setup` or a backend rebuild can never serve compilations for a newer
+/// backend or poison the store.
+#[cfg(unix)]
+fn worker_identity(whizzlerd: &Path) -> String {
+    let mut h = crate::sha256::Sha256::new();
+    h.field("whizzlerd-worker-v1");
+    hash_file_identity(&mut h, "bin", whizzlerd);
+    if let Ok(backend_id) = std::env::var("__WHIZZLER_BACKEND_ID")
+        && !backend_id.is_empty()
+    {
+        h.field("backend_id");
+        h.field(&backend_id);
+    }
+    let plugin_name = crate::front::plugin_file_name(std::env::consts::OS);
+    if let Some(bin_dir) = whizzlerd.parent() {
+        let sibling = bin_dir.join(plugin_name);
+        let installed = bin_dir.parent().map(|home| home.join("backend").join(plugin_name));
+        if sibling.is_file() {
+            hash_file_identity(&mut h, "daemon_backend", &sibling);
+        } else if let Some(p) = installed.filter(|p| p.is_file()) {
+            hash_file_identity(&mut h, "daemon_backend", &p);
+        }
+    }
+    if let Some(p) = std::env::var_os("__WHIZZLER_BACKEND").filter(|v| !v.is_empty()) {
+        hash_file_identity(&mut h, "env_backend", Path::new(&p));
+    }
+    h.hex()
+}
+
+/// Ask a live worker on `sock_path` to shut down and wait for it to close the
+/// connection (EOF) so it has already unlinked `sock_path` before a replacement
+/// worker binds the same path.
+#[cfg(unix)]
+fn shutdown_worker(sock_path: &Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.write_all(b"SHUTDOWN\n");
+    let _ = stream.flush();
+    let mut buf = [0u8; 64];
+    while matches!(std::io::Read::read(&mut stream, &mut buf), Ok(n) if n > 0) {}
+    true
+}
+
+#[cfg(unix)]
+fn connect_or_spawn(whizzlerd: &Path, slot: &SlotLock) -> Option<UnixStream> {
+    let expected = worker_identity(whizzlerd);
+    let stamp_matches = fs::read_to_string(&slot.stamp_path)
+        .ok()
+        .is_some_and(|s| s.trim() == expected);
+    if stamp_matches && let Ok(stream) = UnixStream::connect(&slot.sock_path) {
         return Some(stream);
     }
-    spawn_worker(whizzlerd, sock_path).map_err(|why| warn_cannot_listen(&why)).ok()
+    // Missing or stale stamp: shut down any worker still listening on this slot
+    // before spawning a fresh one so it cannot serve requests with an old dylib.
+    if !stamp_matches {
+        shutdown_worker(&slot.sock_path);
+        let _ = fs::remove_file(&slot.sock_path);
+        let _ = fs::remove_file(&slot.stamp_path);
+    }
+    let stream = spawn_worker(whizzlerd, &slot.sock_path)
+        .map_err(|why| warn_cannot_listen(&why))
+        .ok()?;
+    let _ = fs::write(&slot.stamp_path, format!("{expected}\n"));
+    Some(stream)
 }
 
 /// Starts a detached `whizzlerd` listening on `sock_path` and connects to
@@ -386,7 +468,7 @@ pub fn try_compile_streaming(
         return None;
     }
     let slot = try_acquire_slot(&dir, worker_count())?;
-    let stream = connect_or_spawn(&whizzlerd, &slot.sock_path)?;
+    let stream = connect_or_spawn(&whizzlerd, &slot)?;
 
     static REQ_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -568,7 +650,7 @@ pub fn try_compile_fast(
         return None;
     }
     let slot = try_acquire_slot(&dir, worker_count())?;
-    let stream = connect_or_spawn(&whizzlerd, &slot.sock_path)?;
+    let stream = connect_or_spawn(&whizzlerd, &slot)?;
 
     static FAST_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = FAST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -644,6 +726,47 @@ pub fn try_compile(
     None
 }
 
+/// Stop every running `whizzlerd` worker in the pool and remove its socket and
+/// identity stamp. Called by `whizzler daemon stop` and by `whizzler setup`
+/// after installing a new backend or daemon binary.
+#[cfg(unix)]
+pub(crate) fn stop_all() -> usize {
+    let dir = pool_dir();
+    let socks = sockets(&sock_dirs(&dir, &sock_roots()));
+    let mut conns = Vec::new();
+    for p in &socks {
+        if let Ok(mut s) = UnixStream::connect(p) {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = s.write_all(b"SHUTDOWN\n");
+            let _ = s.flush();
+            conns.push(s);
+        }
+    }
+    let stopped = conns.len();
+    for mut s in conns {
+        let mut buf = [0u8; 64];
+        while matches!(std::io::Read::read(&mut s, &mut buf), Ok(n) if n > 0) {}
+    }
+    for p in socks {
+        let _ = fs::remove_file(&p);
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "id") {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    stopped
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stop_all() -> usize {
+    0
+}
+
 #[cfg(unix)]
 pub fn cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -674,15 +797,7 @@ pub fn cmd(args: &[String]) -> i32 {
             0
         }
         Some("stop") => {
-            let mut stopped = 0usize;
-            for p in sockets(&sock_dirs(&pool_dir(), &sock_roots())) {
-                if let Ok(mut s) = UnixStream::connect(&p) {
-                    let _ = s.write_all(b"SHUTDOWN\n");
-                    let _ = s.flush();
-                    stopped += 1;
-                }
-                let _ = fs::remove_file(&p);
-            }
+            let stopped = stop_all();
             println!("whizzlerd: stopped {stopped} worker(s)");
             0
         }
@@ -791,5 +906,62 @@ mod tests {
         assert!(why.contains("longer than") && why.contains("not a directory private"), "{why}");
         fs::remove_dir_all(&base).unwrap();
         fs::remove_dir_all(crate::store::test_dir("sock-roots")).unwrap();
+    }
+
+    #[test]
+    fn worker_identity_changes_when_binary_or_backend_changes() {
+        let dir = crate::store::test_dir("worker-identity");
+        let bin_dir = dir.join("bin");
+        let backend_dir = dir.join("backend");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&backend_dir).unwrap();
+        let whizzlerd = bin_dir.join("whizzlerd");
+        let plugin = backend_dir.join(crate::front::plugin_file_name(std::env::consts::OS));
+        fs::write(&whizzlerd, b"daemon-v1").unwrap();
+        fs::write(&plugin, b"backend-v1").unwrap();
+
+        let id1 = worker_identity(&whizzlerd);
+        assert_eq!(id1, worker_identity(&whizzlerd));
+
+        // Replacing the backend dylib (different size/inode) changes the identity.
+        let tmp = backend_dir.join("plugin.tmp");
+        fs::write(&tmp, b"backend-v2-longer").unwrap();
+        fs::rename(&tmp, &plugin).unwrap();
+        let id2 = worker_identity(&whizzlerd);
+        assert_ne!(id1, id2, "backend dylib update must invalidate worker identity");
+
+        // Replacing the whizzlerd binary also changes the identity.
+        let tmp_bin = bin_dir.join("whizzlerd.tmp");
+        fs::write(&tmp_bin, b"daemon-v2-longer").unwrap();
+        fs::rename(&tmp_bin, &whizzlerd).unwrap();
+        let id3 = worker_identity(&whizzlerd);
+        assert_ne!(id2, id3, "whizzlerd binary update must invalidate worker identity");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_worker_sends_shutdown_and_waits_for_exit() {
+        let dir = PathBuf::from(format!("/tmp/whizzler-tool-test-{}-shutdown", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("worker-0.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_srv = sock.clone();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "SHUTDOWN");
+            let _ = fs::remove_file(&sock_srv);
+            let _ = reader.get_mut().write_all(b"{\"ok\":true}\n");
+            let _ = reader.get_mut().flush();
+        });
+
+        assert!(shutdown_worker(&sock));
+        handle.join().unwrap();
+        assert!(!sock.exists(), "worker should have unlinked socket before EOF");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
