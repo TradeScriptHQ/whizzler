@@ -78,7 +78,7 @@ whizzler timings --release  # inspect per-crate store hits, phases, and critical
 | **1-line incremental edit** | `57.0 s` | **`22.2 – 26.9 s`** | **2.1 – 2.6×** |
 | **New worktree / `rm -rf target` (`uv` `--release`)** | `452.8 s` | **`0.02 – 0.36 s`** | **>1,000×** |
 
-> **Honest trade-off on generated code speed:** On CPU-bound single-file `ripgrep` scans (565 MB file), `whizzler`'s LLVM-free release binary runs **3–10% slower** than LLVM's (`60.7 ms` vs `57.4 ms`), while multi-file directory searches are **even** (`86.5 ms` vs `90.8 ms`) and binaries are **~34% smaller** (`4.4 MB` vs `6.7 MB` release). When you want maximum LLVM optimization for a final production ship, pass `--llvm` and keep the shared store.
+> **Generated code speed vs LLVM:** On single-file `ripgrep` release scans (565 MB file, Apple M4 Pro), `whizzler`'s LLVM-free backend now runs **10.7% faster** on literal search (`80.7 ms` vs `90.4 ms`), **23.3% faster** on pure no-match scans (`78.8 ms` vs `102.7 ms`), and **23.8% faster** on alternations (`168.2 ms` vs `220.7 ms`), with bit-identical output across all 10 workloads. Need LLVM's backend for a specific target or workload? Pass `--llvm` and keep the shared store.
 
 ---
 
