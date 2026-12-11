@@ -4,6 +4,8 @@
 
 <h1>whizzler</h1>
 
+<p><em>by Whizzle</em></p>
+
 <p><strong>Compile Rust without LLVM. Sub-100&nbsp;ms dev edits. Millisecond worktree replays.</strong></p>
 
 <p>
@@ -224,4 +226,4 @@ whizzler/
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Built by the [TradeScript / Whizzle](https://github.com/TradeScriptHQ) team.
+MIT — see [LICENSE](LICENSE). Built by **Whizzle**.
