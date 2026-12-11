@@ -4,7 +4,7 @@
 
 <h1>whizzler</h1>
 
-<p><em>by Whizzle</em></p>
+<p><em>by <a href="https://whizzle.io">Whizzle</a></em></p>
 
 <p><strong>Compile Rust without LLVM. Sub-100&nbsp;ms dev edits. Millisecond worktree replays.</strong></p>
 
@@ -67,6 +67,8 @@ whizzler timings --release  # inspect per-crate store hits, phases, and critical
 | **1-line edit in `globset` (release)** | `4.59 s` | **`1.68 s`** | **2.73× faster** |
 | **1-line edit in `globset` (debug, fast-patch)** | `0.82 s` | **`0.09 s`** | **~9× faster** |
 | **`rm -rf target`, rebuild (debug or release)** | `4.60 – 9.25 s` | **`0.01 s`** | **whole-tree replay** |
+| **Release binary size (`rg`)** | `6.7 MB` | **`4.4 MB`** | **34% smaller** |
+| **Debug binary size (`rg`)** | `16.1 MB` | **`12.0 MB`** | **25% smaller** |
 
 ### Large Workspace — Whizzle Desktop (759 crates, Tauri + CEF, 430 MB binary)
 
@@ -224,4 +226,4 @@ whizzler/
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Built by **Whizzle**.
+MIT — see [LICENSE](LICENSE). Built by **[Whizzle](https://whizzle.io)** (`whizzle.io`).
