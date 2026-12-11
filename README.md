@@ -1,159 +1,138 @@
-# whizzler 
+# whizzler
 
-**Faster Rust builds without LLVM.** `whizzler` is a drop-in replacement for `cargo` that compiles Rust with an LLVM-free codegen backend (`rustc_codegen_whizzler`), keeps a resident compiler daemon pool (`whizzlerd`), shares every compiled crate in a content-addressed machine-wide store, and replays clean-tree builds across checkouts in milliseconds.
+An LLVM-free Rust compiler backend, resident build daemon, and machine-wide build cache that works as a drop-in `cargo` front-end.
 
-Your `Cargo.toml`, `Cargo.lock`, and workspace layout stay untouched.
+No `Cargo.toml`, `Cargo.lock`, or workspace changes required.
 
 ```sh
 whizzler build
 whizzler build --release
 whizzler test
 whizzler check
-whizzler timings -- -p my-app
+whizzler timings --release -- -p my-crate
 ```
 
 ---
 
-## Measured Performance
+## What It Does
 
-Measured on **9 December 2026** on an **Apple M4 Pro (14 cores, 24 GB RAM, macOS 26.6)** against Whizzle's own monorepo. Every cold build started from a fresh clone, an empty `target/` directory, and an empty `whizzler` store with no external compiler cache. Cargo used the repo's pinned toolchain (`1.99.0`); `whizzler` used its pinned nightly (`nightly-2026-11-13`).
+`whizzler` accelerates both cold builds and edit-compile-run loops by replacing LLVM code generation and eliminating redundant compiler work across crates, checkouts, and worktrees:
 
-### Whizzle Desktop (`build -p whizzle-desktop`, debug — 759 crates, Tauri + CEF, 430 MB binary)
+```mermaid
+flowchart LR
+  CLI["whizzler CLI (cli/)"]
+  FAST["Fast-Edit Bypass<br/>pruned delta + Mach-O patch"]
+  REPLAY["Whole-Build Replay<br/>clean-tree CoW restore"]
+  CARGO["Cargo + RUSTC_WRAPPER"]
+  DAEMON["whizzlerd Pool (rustc/)<br/>warm rustc_driver + RAM cache"]
+  COMP["Compiler Pipeline (compiler/)<br/>MIR → IR → Opt → AArch64 / x86_64 → Object"]
+  STORE[("Shared Build Store<br/>units · generics · native · build scripts")]
 
-| | Cold build (0 store hits) | 1-line incremental edit | Post-build wait |
-|---|---:|---:|---:|
-| **cargo (LLVM)** | `245.7 s` | `57.0 s` | `0 s` |
-| **whizzler** | **`154.7 s`** (`1.59×` faster) | **`22.2 – 26.9 s`** (`2.1 – 2.6×` faster) | **`0 s`** (async replay) |
+  CLI -- "Apple Silicon dev edit" --> FAST
+  CLI -- "clean git tree hit" --> REPLAY
+  CLI -- "miss / full build" --> CARGO
+  FAST --> DAEMON
+  CARGO --> STORE
+  CARGO --> DAEMON
+  DAEMON --> COMP
+  COMP --> STORE
+```
 
-**Where the time goes on Whizzle Desktop** (`whizzler timings` + `rustc -Z time-passes`):
-- **Backend codegen (`whizzler`):** **`0.175 s`** (`1%` of a 1-line edit; `12.2 s` cold on the 177k-LOC `whizzle_desktop_lib` crate, with a **92.2%** cross-crate generic-cache hit rate across 5,238 CGUs).
-- **Remaining edit time:** dominated by `rustc`'s frontend on the 177k-LOC library crate—`.rmeta` serialization (`6.4 s`), monomorphization walk & CGU partitioning (`5.0 s`), macro expansion (`2.5 s`), and `.rlib` archiving (`1.7 s`).
-- **Linking:** `whizzler`'s M4 in-place Mach-O ARM64 patcher skips `ld64` in **`545 ms`** (vs `5.6 – 6.5 s` `ld64`) when object code is unchanged, and parses `437/438` `.rlib` archives (`1` native-bundling archive tracked as stat-only opaque). On observable edits inside the `430 MB` binary, `__DATA,__const` dyld rebasing succeeds and fails closed cleanly to `ld64` only when a `BRANCH26` jump exceeds ARM64's `±128 MiB` range (`-161.8 MB`—pending 12-byte PC-relative branch islands).
-
-### Whizzle Sheets (`build --release -p whizzle-sheets` — 99-crate library)
-
-| | Cold build | 1-line edit | Second checkout (warm store) |
-|---|---:|---:|---:|
-| **cargo (LLVM)** | `40.0 s` | `2.78 s` | `40.0 s` |
-| **whizzler** | `41.4 s` | **`2.10 s`** (`1.32×` faster) | **`9.9 s`** (`4.0×` faster) |
-
-### Second Checkout & Worktree Replay (`uv`, `--release --bin uv`, 16 vCPU Linux x86_64)
-
-When this machine has already built a clean git commit with the same flags, toolchain, and environment, `whizzler build` restores the byte-for-byte identical artifacts directly from the store instead of invoking `rustc`:
-
-| | Cargo | `whizzler` (1st build in new worktree) | `whizzler` (repeat after `rm -rf target`) |
-|---|---:|---:|---:|
-| **`uv` (`--release --bin uv`)** | `452.8 s` | **`0.36 s`** | **`17 ms`** |
-
-Replay applies only to `whizzler build` on a clean git tree for relocatable artifacts (debug builds embed checkout paths and fall back to per-crate store hits instead). Replay recording runs in a detached background worker (`whizzler __record-replay`) using APFS `clonefile` snapshots and fail-closed cleanliness checks so builds return with zero post-build wait. Set `WHIZZLER_REPLAY=0` to disable replay or `WHIZZLER_REPLAY_SYNC=1` to record synchronously.
+- **Custom Rust codegen backend (`compiler/`, `rustc/`):** Lowers `rustc` MIR directly into a compact SSA IR (`whizzler-ir`), runs parallel SSA optimizations (`whizzler-opt`), and emits native AArch64 (`whizzler-aarch64`) or x86_64 (`whizzler-x86_64`) object files (`whizzler-object`) with whole-program LTO for release binaries.
+- **Resident compiler daemon (`whizzlerd`):** Keeps warm `librustc_driver` workers in memory with per-function `body_cache` and cross-crate `generic_cache` so repeated monomorphizations compile once.
+- **Sub-100 ms dev edits on Apple Silicon (`fast_edit` + `patch_link`):** For single-crate `.rs` body edits (both libraries and binaries, including methods inside `impl` blocks), `whizzler` bypasses Cargo, prunes untouched source files, lowers only the changed functions into a delta `.o`, and patches the Mach-O binary and its ad-hoc code signature in place.
+- **Machine-wide content-addressed store & replay:** Caches compiled Rust crates, C/C++ objects, and `build.rs` outputs across workspaces using copy-on-write clones (APFS `clonefile` / Linux reflinks). Clean-tree builds (debug and release) replay asynchronously recorded outputs in milliseconds after `rm -rf target` or in fresh git worktrees.
+- **Fail-closed everywhere:** Any unsupported target, ABI/signature change, proc-macro quirk, or patcher refusal falls back transparently to standard `rustc`, LLVM, or `ld64`/`ld`.
 
 ---
 
-## How It Works
+## Building & Installing from Source
 
-`whizzler` stacks six fail-closed layers on top of standard `cargo`:
-
-1. **LLVM-free codegen backend (`rustc_codegen_whizzler`)** — Translates `rustc` MIR directly to Whizzle IR (`whizzler-ir`), runs fast SSA optimizations (`whizzler-opt`), and lowers to native AArch64 (`whizzler-aarch64`) or x86_64 (`whizzler-x86_64`) object files (`whizzler-object`).
-2. **Resident compiler daemon pool (`whizzlerd`)** — Keeps warm compiler workers in RAM with an in-memory `.rmeta` cache, per-function `body_cache`, and cross-crate `generic_cache` (M2/M3) so repeated monomorphizations across crates are compiled once.
-3. **Content-addressed machine-wide store** — Caches compiled crates, C/C++ native objects, and build-script outputs across all workspaces and git worktrees on the machine, with hardlinked/copy-on-write materialization and fail-closed verification.
-4. **Detached async whole-build replay** — Snapshots clean-tree build artifacts asynchronously after Cargo finishes so new worktrees, CI agents, and post-`rm -rf target` rebuilds complete in milliseconds.
-5. **In-place Mach-O ARM64 binary patcher (M4)** — Intercepts dev executable links on Apple Silicon, diffs direct `.o` files and `target/` `.rlib` archive members against an immutable base snapshot, patches functions and `__DATA,__const` pointer tables (with `LC_DYLD_INFO_ONLY` and `LC_DYLD_CHAINED_FIXUPS` rebases) in-place, and refreshes the ad-hoc code signature—falling back transparently to `ld64` on any unsupported case.
-6. **Live hot-patching (`whizzler-hotpatch`)** — Experimental `MAP_JIT` direct machine-code hot-patching prototype for sub-50 ms live reloads on macOS ARM64.
-
----
-
-## Build & Install from Source
-
-`rust-toolchain.toml` pins the nightly toolchain `whizzler` requires; `rustup` installs it automatically on first build.
+Requires the pinned nightly toolchain (`nightly-2026-11-13`) with `rustc-dev`, `llvm-tools`, and `rust-src` components:
 
 ```sh
+rustup toolchain install nightly-2026-11-13 --component rustc-dev llvm-tools rust-src
+
 git clone https://github.com/TradeScriptHQ/whizzler.git
 cd whizzler
-cargo build --release -p rustc_codegen_whizzler -p whizzler-cli
+cargo +nightly-2026-11-13 build --release -p rustc_codegen_whizzler -p whizzler-cli
 target/release/whizzler setup --backend target/release/librustc_codegen_whizzler.dylib
-whizzler doctor
 ```
 
-Add `~/.whizzler/bin` to your `PATH`:
+Add `~/.whizzler/bin` to your `PATH` and verify the installation:
 
 ```sh
 export PATH="$HOME/.whizzler/bin:$PATH"
+whizzler doctor
 ```
 
 ---
 
-## Common Commands
+## CLI Reference
+
+Any Cargo subcommand works through `whizzler` (`build`, `run`, `test`, `check`, `clippy`, `doc`, `install`); unrecognized subcommands are forwarded directly to `cargo`.
 
 ```sh
-# Standard cargo workflows (any other cargo subcommand is passed through unchanged)
-whizzler build [--release] [--llvm] [--no-store] [--power auto|eco|max]
-whizzler check | test | run | clippy | doc | install
+# Cargo builds with whizzler flags
+whizzler build [--release] [--llvm] [--unwind] [--no-store] [--host-macros] [--power auto|eco|max]
 
-# Profile per-crate store hits, frontend/codegen/link phases, and critical path
-whizzler timings [--release] [--html report.html] [--json] [--top 30] -- -p my-crate
-
-# Inspect and manage the shared build store
-whizzler store status
-whizzler store gc [--older-than DAYS] [--max-size 10G] [--all]
-whizzler store verify [--dry-run]
-whizzler store path
-whizzler du [target]
-
-# Maintenance
+# Profiling & diagnostics
+whizzler timings [--release] [--html report.html] [--json] [--top N] [-- <cargo args>]
 whizzler doctor
-whizzler self-update [--check] [--nightly]
+whizzler du [target]
 whizzler --whizzler-version
+
+# Shared build store & daemon management
+whizzler store status | path | verify [--dry-run]
+whizzler store gc [--older-than DAYS] [--max-size 10G] [--all]
+whizzler store config [set [--project [DIR]] PATH | unset [--project [DIR]]]
+whizzler store serve [--addr HOST:PORT]
+whizzler daemon stop
+
+# Updates
+whizzler self-update [--version vX.Y.Z | --nightly] [--check] [--force]
 ```
 
 ### Key Environment Variables
 
-| Variable | Effect |
+| Variable | Purpose |
 |---|---|
-| `WHIZZLER_STORE` | Override shared store location (default `~/.whizzler/store`) |
-| `WHIZZLER_POWER` | CPU budget: `auto` (leaves 4 cores free, `eco` on battery), `eco`, or `max` |
-| `WHIZZLER_JOBS` / `WHIZZLER_CODEGEN_THREADS` | Override Cargo `-j` or per-`rustc` codegen thread count |
-| `WHIZZLER_REPLAY=0` / `WHIZZLER_REPLAY_SYNC=1` | Disable whole-build replay or force synchronous replay recording |
-| `WHIZZLER_PATCH_LINK=0` / `WHIZZLER_PATCH_LINK_LOG=1` | Disable M4 in-place Mach-O patching or log patcher decisions |
-| `WHIZZLER_BUILD_SCRIPT_CACHE=0` | Disable automatic `build.rs` `OUT_DIR` caching |
-| `WHIZZLER_NATIVE_CACHE=0` | Disable built-in C/C++ object cache |
-| `WHIZZLER_HOST_MACROS=1` | Compile proc-macros and host libraries with `whizzler` (falls back to LLVM if unloadable) |
+| `WHIZZLER_HOME` | Override installation/state directory (default `~/.whizzler`) |
+| `WHIZZLER_STORE` | Override shared store path (default `$WHIZZLER_HOME/store`) |
+| `WHIZZLER_POWER` | CPU budget: `auto` (leaves cores free, `eco` on battery), `eco`, or `max` |
+| `WHIZZLER_JOBS` / `WHIZZLER_THREADS` | Override Cargo `-j` or `rustc` `-Zthreads` |
+| `WHIZZLER_DAEMON=0` | Disable the resident `whizzlerd` pool |
+| `WHIZZLER_FAST_EDIT=0` / `WHIZZLER_PATCH_LINK=0` | Disable zero-Cargo delta bypass or in-place Mach-O patching |
+| `WHIZZLER_REPLAY=0` / `WHIZZLER_REPLAY_SYNC=1` | Disable whole-build replay or record synchronously |
+| `WHIZZLER_DEV_LAZY=1` | Defer unused debug `.rlib` machine codegen until link time |
+| `WHIZZLER_HOST_MACROS=1` | Compile proc-macros and host libraries with `whizzler` |
 | `WHIZZLER_BUILD_STD=1` | Compile `std` with `whizzler` once per toolchain and flag set |
 
 ---
 
-## Workspace Layout
+## Repository Structure
 
-| Path | Package | Role |
-|---|---|---|
-| `cli/` | `whizzler-cli` | `whizzler` CLI, `whizzlerd` daemon pool, shared store, replay, timings, M4 `patch_link` wrapper |
-| `rustc/` | `rustc_codegen_whizzler` | `rustc` codegen backend plugin and `whizzlerd` daemon (MIR lowering, delta compile, body pruning, LTO) |
-| `compiler/pipeline/` | `whizzler-compiler` | Top-level compiler pipeline facade and cross-crate generic cache |
-| `compiler/ir/` | `whizzler-ir` | SSA intermediate representation |
-| `compiler/opt/` | `whizzler-opt` | Fast SSA optimization passes (SROA, CSE, GVN, inlining, etc.) |
-| `compiler/codegen/` | `whizzler-codegen` | Target-independent instruction selection & register allocation infrastructure |
-| `compiler/aarch64/` | `whizzler-aarch64` | ARM64 (Apple Silicon & Linux AArch64) backend |
-| `compiler/x86_64/` | `whizzler-x86_64` | x86_64 backend |
-| `compiler/object/` | `whizzler-object` | Mach-O / ELF / COFF emitter and M4 in-place Mach-O ARM64 binary patcher |
-
----
-
-## Current Limitations
-
-- **Static native libraries:** Crates that bundle static C/C++ archives may fall back to LLVM depending on platform/target (`uv` with `aws-lc` builds and runs on Linux x86_64).
-- **M4 patch-link on `>128 MiB` binaries:** In-place patching handles functions, `.rlib` member diffs, and `__DATA,__const` dyld rebases, and fails closed to `ld64` when a `BRANCH26` jump spans more than `±128 MiB` (branch islands for `±4 GiB` range are next).
-- **Build-script wrapper edge case:** Certain `whizzler test` targets (e.g., `whizzle-sheets`) can fail when a custom build script rejects the internal build-script wrapper argument; set `WHIZZLER_BUILD_SCRIPT_CACHE=0` as a workaround.
-
----
-
-## Documentation
-
-- [docs/architecture.md](docs/architecture.md) — Compiler pipeline and backend internals
-- [docs/cli.md](docs/cli.md) — Full CLI reference, store management, and replay details
-- [docs/security.md](docs/security.md) — Trust model, store verification, and plugin checks
-- [docs/f16.md](docs/f16.md) — `f16` / `f128` lowering notes
+```text
+whizzler/
+├── cli/                    # whizzler-cli (bin: whizzler) — Cargo front-end, wrapper, store, replay, fast-edit, patch-link
+├── rustc/                  # rustc_codegen_whizzler (dylib + bin: whizzlerd) — MIR lowering, delta compile, pruning, LTO
+├── compiler/
+│   ├── pipeline/           # whizzler-compiler — top-level pipeline facade and cross-crate generic cache
+│   ├── ir/                 # whizzler-ir — SSA IR, verifier, wire format, per-function body cache
+│   ├── opt/                # whizzler-opt — inlining, SROA, CSE, DSE, LICM, stack coloring, vectorization
+│   ├── codegen/            # whizzler-codegen — TargetIsa, i128 legalization, regalloc, stack protector, line info
+│   ├── object/             # whizzler-object — Mach-O/ELF/COFF emission, DWARF, ICF, codesign, ARM64 binary patcher
+│   ├── aarch64/            # whizzler-aarch64 — Apple Silicon & Linux AArch64 backend
+│   └── x86_64/             # whizzler-x86_64 — x86_64 System V backend
+└── docs/
+    ├── architecture.md     # Backend pipeline, stack-slot lifetimes, LTO & debug flags
+    ├── cli.md              # Detailed CLI, store, and replay reference
+    ├── security.md         # Trust model, store key closure, verification
+    └── f16.md              # f16 / f128 lowering details
+```
 
 ---
 
-## License 
+## License
 
-MIT; 
+MIT — see [LICENSE](LICENSE).
