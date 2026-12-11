@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["cli", "rustc", "compiler/*"]
 
 [workspace.package]
 version = "0.1.3"
@@ -8,13 +8,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-whizzler-ir = { path = "crates/whizzler-ir" }
-whizzler-opt = { path = "crates/whizzler-opt" }
-whizzler-codegen = { path = "crates/whizzler-codegen" }
-whizzler-aarch64 = { path = "crates/whizzler-aarch64" }
-whizzler-x86_64 = { path = "crates/whizzler-x86_64" }
-whizzler-object = { path = "crates/whizzler-object" }
-whizzler = { path = "crates/whizzler" }
+whizzler-ir = { path = "compiler/ir" }
+whizzler-opt = { path = "compiler/opt" }
+whizzler-codegen = { path = "compiler/codegen" }
+whizzler-aarch64 = { path = "compiler/aarch64" }
+whizzler-x86_64 = { path = "compiler/x86_64" }
+whizzler-object = { path = "compiler/object" }
+whizzler-compiler = { path = "compiler/pipeline" }
 object = { version = "0.37", default-features = false, features = ["std", "write", "macho", "elf", "coff"] }
 rustc-hash = "2.1"
 smallvec = { version = "1.15", features = ["union", "const_generics"] }

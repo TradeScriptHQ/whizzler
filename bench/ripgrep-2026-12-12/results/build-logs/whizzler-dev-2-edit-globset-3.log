@@ -1,7 +1,0 @@
-   Compiling globset v0.4.22 (/private/tmp/claude-501/s/872772601789/scratchpad/rgbench/src/crates/globset)
-   Compiling grep-cli v0.1.13 (/private/tmp/claude-501/s/872772601789/scratchpad/rgbench/src/crates/cli)
-   Compiling ignore v0.4.35 (/private/tmp/claude-501/s/872772601789/scratchpad/rgbench/src/crates/ignore)
-   Compiling grep v0.4.2 (/private/tmp/claude-501/s/872772601789/scratchpad/rgbench/src/crates/grep)
-   Compiling ripgrep v16.0.0 (/private/tmp/claude-501/s/872772601789/scratchpad/rgbench/src)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.83s
-whizzler: 0 units from the store, 5 compiled (0 added to the store)

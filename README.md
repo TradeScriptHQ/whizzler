@@ -69,7 +69,7 @@ Replay applies only to `whizzler build` on a clean git tree for relocatable arti
 ```sh
 git clone https://github.com/TradeScriptHQ/whizzler.git
 cd whizzler
-cargo build --release -p rustc_codegen_whizzler -p whizzler-tool
+cargo build --release -p rustc_codegen_whizzler -p whizzler-cli
 target/release/whizzler setup --backend target/release/librustc_codegen_whizzler.dylib
 whizzler doctor
 ```
@@ -123,18 +123,17 @@ whizzler --whizzler-version
 
 ## Workspace Layout
 
-| Crate | Role |
-|---|---|
-| `crates/whizzler-tool` | `whizzler` CLI, `whizzlerd` daemon pool, shared store, replay, timings, M4 `patch_link` wrapper |
-| `crates/rustc_codegen_whizzler` | `rustc` codegen backend plugin (MIR lowering, generic/body caches, driver) |
-| `crates/whizzler` | Top-level compiler pipeline facade |
-| `crates/whizzler-ir` | SSA intermediate representation |
-| `crates/whizzler-opt` | Fast SSA optimization passes (SROA, CSE, GVN, inlining, etc.) |
-| `crates/whizzler-codegen` | Target-independent instruction selection & register allocation infrastructure |
-| `crates/whizzler-aarch64` | ARM64 (Apple Silicon & Linux AArch64) backend |
-| `crates/whizzler-x86_64` | x86_64 backend |
-| `crates/whizzler-object` | Mach-O / ELF / COFF emitter and M4 in-place Mach-O ARM64 binary patcher |
-| `crates/whizzler-hotpatch` | Experimental `MAP_JIT` live function hot-patching runtime |
+| Path | Package | Role |
+|---|---|---|
+| `cli/` | `whizzler-cli` | `whizzler` CLI, `whizzlerd` daemon pool, shared store, replay, timings, M4 `patch_link` wrapper |
+| `rustc/` | `rustc_codegen_whizzler` | `rustc` codegen backend plugin and `whizzlerd` daemon (MIR lowering, delta compile, body pruning, LTO) |
+| `compiler/pipeline/` | `whizzler-compiler` | Top-level compiler pipeline facade and cross-crate generic cache |
+| `compiler/ir/` | `whizzler-ir` | SSA intermediate representation |
+| `compiler/opt/` | `whizzler-opt` | Fast SSA optimization passes (SROA, CSE, GVN, inlining, etc.) |
+| `compiler/codegen/` | `whizzler-codegen` | Target-independent instruction selection & register allocation infrastructure |
+| `compiler/aarch64/` | `whizzler-aarch64` | ARM64 (Apple Silicon & Linux AArch64) backend |
+| `compiler/x86_64/` | `whizzler-x86_64` | x86_64 backend |
+| `compiler/object/` | `whizzler-object` | Mach-O / ELF / COFF emitter and M4 in-place Mach-O ARM64 binary patcher |
 
 ---
 
@@ -148,10 +147,9 @@ whizzler --whizzler-version
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Core soundness laws, caching invariants, and daemon/patcher design
 - [docs/architecture.md](docs/architecture.md) — Compiler pipeline and backend internals
 - [docs/cli.md](docs/cli.md) — Full CLI reference, store management, and replay details
-- [docs/security.md](docs/security.md) & [SECURITY.md](SECURITY.md) — Trust model, store verification, and plugin checks
+- [docs/security.md](docs/security.md) — Trust model, store verification, and plugin checks
 - [docs/f16.md](docs/f16.md) — `f16` / `f128` lowering notes
 
 ---

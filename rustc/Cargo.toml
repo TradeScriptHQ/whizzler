@@ -1,0 +1,43 @@
+[package]
+name = "rustc_codegen_whizzler"
+description = "rustc codegen backend that lowers MIR to whizzler IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["dylib", "rlib"]
+
+[[bin]]
+name = "whizzlerd"
+path = "src/bin/whizzlerd.rs"
+required-features = ["backend"]
+
+[dependencies]
+whizzler-compiler = { workspace = true, optional = true }
+whizzler-ir.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+object = { workspace = true, features = ["read_core", "archive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+blake3 = "1"
+
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+blake3 = { version = "1", features = ["pure"] }
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[features]
+default = ["backend"]
+# Link the real whizzler backend. Disable to type-check the frontend alone.
+backend = ["dep:whizzler-compiler"]
+
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))'.build-dependencies]
+object = { workspace = true, features = ["read_core", "archive", "unaligned"] }
+ar_archive_writer = "0.5"

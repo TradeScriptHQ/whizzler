@@ -1,9 +1,0 @@
-[package]
-name = "whizzler-hotpatch"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Lightweight runtime jump-table and live dylib loader for whizzler watch hot-patching."
-
-[dependencies]
-libc = "0.2"

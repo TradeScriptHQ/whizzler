@@ -211,7 +211,7 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "smallvec",
- "whizzler",
+ "whizzler-compiler",
  "whizzler-ir",
 ]
 
@@ -337,22 +337,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "whizzler"
-version = "0.1.3"
-dependencies = [
- "bincode",
- "blake3",
- "object 0.37.3",
- "rustc-hash",
- "whizzler-aarch64",
- "whizzler-codegen",
- "whizzler-ir",
- "whizzler-object",
- "whizzler-opt",
- "whizzler-x86_64",
-]
-
-[[package]]
 name = "whizzler-aarch64"
 version = "0.1.3"
 dependencies = [
@@ -361,6 +345,21 @@ dependencies = [
  "smallvec",
  "whizzler-codegen",
  "whizzler-ir",
+]
+
+[[package]]
+name = "whizzler-cli"
+version = "0.1.3"
+dependencies = [
+ "blake3",
+ "libc",
+ "lz4_flex",
+ "memchr",
+ "serde_json",
+ "toml_edit",
+ "whizzler-compiler",
+ "whizzler-object",
+ "whizzler-x86_64",
 ]
 
 [[package]]
@@ -375,10 +374,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "whizzler-hotpatch"
+name = "whizzler-compiler"
 version = "0.1.3"
 dependencies = [
- "libc",
+ "bincode",
+ "blake3",
+ "object 0.37.3",
+ "rustc-hash",
+ "whizzler-aarch64",
+ "whizzler-codegen",
+ "whizzler-ir",
+ "whizzler-object",
+ "whizzler-opt",
+ "whizzler-x86_64",
 ]
 
 [[package]]
@@ -413,21 +421,6 @@ dependencies = [
  "rustc-hash",
  "smallvec",
  "whizzler-ir",
-]
-
-[[package]]
-name = "whizzler-tool"
-version = "0.1.3"
-dependencies = [
- "blake3",
- "libc",
- "lz4_flex",
- "memchr",
- "serde_json",
- "toml_edit",
- "whizzler",
- "whizzler-object",
- "whizzler-x86_64",
 ]
 
 [[package]]

@@ -1,0 +1,27 @@
+[package]
+name = "whizzler-compiler"
+description = "whizzler compiler pipeline: IR verification, optimization, parallel codegen, and cross-crate generic cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+whizzler-ir.workspace = true
+whizzler-opt.workspace = true
+whizzler-codegen.workspace = true
+whizzler-aarch64.workspace = true
+whizzler-x86_64.workspace = true
+whizzler-object.workspace = true
+
+object = { workspace = true, features = ["read_core", "archive"] }
+rustc-hash.workspace = true
+bincode = "1.3"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+blake3 = "1"
+
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+blake3 = { version = "1", features = ["pure"] }
+
+[dev-dependencies]
+object = { workspace = true, features = ["read"] }

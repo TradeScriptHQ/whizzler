@@ -3,7 +3,7 @@
 whizzler has two halves:
 
 - **The backend.** `rustc_codegen_whizzler` is a rustc codegen backend (`-Zcodegen-backend`). It lowers MIR to whizzler IR, optimizes it, and writes native objects without LLVM. It compiles only Rust, which keeps every layer small.
-- **The front-end.** `whizzler` (crate `whizzler-tool`) is Cargo's `RUSTC_WRAPPER`. It picks the backend for each unit, looks the unit up in the shared store, and otherwise runs rustc and stores what rustc wrote.
+- **The front-end.** `whizzler` (crate `whizzler-cli` in `cli/`) is Cargo's `RUSTC_WRAPPER`. It picks the backend for each unit, looks the unit up in the shared store, and otherwise runs rustc and stores what rustc wrote.
 
 The design rationale is in [ARCHITECTURE.md](../ARCHITECTURE.md).
 
@@ -11,15 +11,15 @@ The design rationale is in [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 | Crate | Role |
 |---|---|
-| [`whizzler-ir`](../crates/whizzler-ir) | SSA IR with block parameters: flat `Vec` storage, `u32` handles, 32-byte instructions. Builder with on-the-fly SSA construction, text printer, verifier, CFG / dominator / loop analyses |
-| [`whizzler-opt`](../crates/whizzler-opt) | Target-independent optimizer: inlining, scalar, memory and loop passes, vectorizers |
-| [`whizzler-codegen`](../crates/whizzler-codegen) | Target-independent machine layer: the `TargetIsa` trait, triples, i128 legalization, register allocator, parallel moves, stack protector |
-| [`whizzler-aarch64`](../crates/whizzler-aarch64) | AArch64: instruction selection, Apple and AAPCS64 ABIs, frames, encoder |
-| [`whizzler-x86_64`](../crates/whizzler-x86_64) | x86-64: instruction selection, System V ABI, frames, encoder |
-| [`whizzler-object`](../crates/whizzler-object) | Object writers: Mach-O and ELF, plus DWARF line tables and identical-code folding |
-| [`whizzler`](../crates/whizzler) | Facade: verify, optimize, parallel code generation, object bytes. `lookup_isa(triple)` picks the backend |
-| [`rustc_codegen_whizzler`](../crates/rustc_codegen_whizzler) | The rustc plugin: MIR → whizzler IR, rustc integration, whole-program LTO |
-| [`whizzler-tool`](../crates/whizzler-tool) | The `whizzler` binary: Cargo front-end, rustc wrapper, store, built-in tools |
+| [`whizzler-ir`](../compiler/ir) | SSA IR with block parameters: flat `Vec` storage, `u32` handles, 32-byte instructions. Builder with on-the-fly SSA construction, text printer, verifier, CFG / dominator / loop analyses |
+| [`whizzler-opt`](../compiler/opt) | Target-independent optimizer: inlining, scalar, memory and loop passes, vectorizers |
+| [`whizzler-codegen`](../compiler/codegen) | Target-independent machine layer: the `TargetIsa` trait, triples, i128 legalization, register allocator, parallel moves, stack protector |
+| [`whizzler-aarch64`](../compiler/aarch64) | AArch64: instruction selection, Apple and AAPCS64 ABIs, frames, encoder |
+| [`whizzler-x86_64`](../compiler/x86_64) | x86-64: instruction selection, System V ABI, frames, encoder |
+| [`whizzler-object`](../compiler/object) | Object writers: Mach-O and ELF, plus DWARF line tables and identical-code folding |
+| [`whizzler-compiler`](../compiler/pipeline) | Pipeline facade: verify, optimize, parallel code generation, object bytes. `lookup_isa(triple)` picks the backend |
+| [`rustc_codegen_whizzler`](../rustc) | The rustc plugin & `whizzlerd`: MIR → whizzler IR, rustc integration, delta compile, whole-program LTO |
+| [`whizzler-cli`](../cli) | The `whizzler` binary: Cargo front-end, rustc wrapper, store, built-in tools |
 
 ## Compilation pipeline
 
@@ -62,7 +62,7 @@ Adding a target means writing a new `whizzler-<isa>` crate that implements `Targ
 - Deleting ends, or every marker of a slot, is always sound. A pass that cannot keep the rules (speculation, loop rotation, dead-loop removal, store-backs) does that: it drops the ends it would move, or all markers of a slot whose start it would disturb (`util::unmark_*`). `compact` and `dce` drop the markers of slots that no `stack_addr` names any more.
 - Markers do not count toward size budgets (`Function::block_size`, `size_of`).
 
-**Liveness** (`crates/whizzler-opt/src/stackcolor.rs`). Each value's pointer provenance is computed: none, one slot plus a constant offset, or several slots. Provenance flows through `iadd`/`isub`/`band`/`bor`, `nonnull`/`bitcast`, `select` and block parameters. A slot *escapes* when a pointer to it is stored, returned, passed to a call that is not `nocapture`, used by any other op, or has several possible slots. Per instruction, the pass records reads, full or partial writes, starts, ends, `stack_addr` of unmarked slots, non-null address comparisons (`icmp`), and *unknown* accesses (calls and memory operations through pointers of unknown origin). Three dataflow sets are solved over the whole CFG, with no block limit:
+**Liveness** (`compiler/opt/src/stackcolor.rs`). Each value's pointer provenance is computed: none, one slot plus a constant offset, or several slots. Provenance flows through `iadd`/`isub`/`band`/`bor`, `nonnull`/`bitcast`, `select` and block parameters. A slot *escapes* when a pointer to it is stored, returned, passed to a call that is not `nocapture`, used by any other op, or has several possible slots. Per instruction, the pass records reads, full or partial writes, starts, ends, `stack_addr` of unmarked slots, non-null address comparisons (`icmp`), and *unknown* accesses (calls and memory operations through pointers of unknown origin). Three dataflow sets are solved over the whole CFG, with no block limit:
 
 - *Open* (forward): set by a start or an unmarked `stack_addr`, cleared by an end.
 - *Written* (forward): set by a write, cleared by a start.

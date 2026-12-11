@@ -59,7 +59,7 @@ Any dependency not built through `whizzler` or modified afterward lacks a valid 
 | Non-executable stack | ELF objects emit an empty `.note.GNU-stack` section. |
 | PIE, RELRO, `/NXCOMPAT`, `/DYNAMICBASE` | Applied by `rustc`'s link step identically to LLVM. |
 | Integer overflow checks & debug assertions | Emitted in MIR by `rustc` and compiled by whizzler. |
-| `-Z stack-protector=strong` / `all` | Implemented in `crates/whizzler-codegen/src/stack_protect.rs`. |
+| `-Z stack-protector=strong` / `all` | Implemented in `compiler/codegen/src/stack_protect.rs`. |
 | `-C control-flow-guard`, `-Z cf-protection`, `-Z branch-protection`, `-Z sanitizer` | Not implemented; the backend warns for each. Use `whizzler build --llvm`. |
 
 ### Stack Protector Details
