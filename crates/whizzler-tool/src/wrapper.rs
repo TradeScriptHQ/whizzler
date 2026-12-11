@@ -583,6 +583,16 @@ impl<'a> Invocation<'a> {
         (library && self.emit.contains(&"link")).then(|| self.out_dir.join(format!("lib{}.rlib", self.output_stem())))
     }
 
+    /// The executable this unit writes, if it writes one: a binary (no other
+    /// crate type, not a test harness, not a build script) that is linked.
+    /// Note: `rustc` defaults to `bin` when `--crate-type` is omitted (`crate_types.is_empty()`).
+    fn bin_path(&self) -> Option<PathBuf> {
+        let binary = !self.is_test
+            && !self.crate_name.starts_with("build_script_")
+            && self.crate_types.iter().all(|t| *t == "bin");
+        (binary && self.emit.contains(&"link")).then(|| self.out_dir.join(self.output_stem()))
+    }
+
     /// Is this unit compiled without optimizations (cargo's dev profile)?
     /// rustc takes the last `-C opt-level`; `-O` is `opt-level=2`.
     fn unoptimized(&self) -> bool {
@@ -3954,9 +3964,25 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         let delta = delta_rlib(inv, uses_whizzler, clippy, std::env::var_os("WHIZZLER_DELTA").as_deref());
         let attempt = delta.as_deref().and_then(|rlib| try_delta(inv, compiler, rargs, &extra, sdkroot, bootstrap, rlib));
         let hit = attempt.as_ref().is_some_and(|(_, _, hit)| *hit);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let warm_delta_bin: Option<PathBuf> = (delta.is_none()
+            && uses_whizzler
+            && !clippy
+            && !inv.is_check()
+            && inv.unoptimized()
+            && std::env::var_os("WHIZZLER_DELTA").as_deref() != Some(OsStr::new("0")))
+        .then(|| inv.bin_path())
+        .flatten();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let warm_delta_bin: Option<PathBuf> = None;
+        if let Some(ref bin) = warm_delta_bin {
+            remove_delta_sidecars(bin);
+            let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+            let _ = fs::remove_file(delta_dir_for(bin).join(format!("{name}.whizzler-abi")));
+        }
         let run = match attempt {
             Some((exit, stderr, _)) => Ok((exit, stderr, Vec::new())),
-            None => run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, None, |_| {}, |_| {}),
+            None => run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, warm_delta_bin.as_deref(), None, |_| {}, |_| {}),
         };
         if !hit && let Some(rlib) = inv.rlib_path() {
             remove_delta_sidecars(&rlib);
@@ -3967,6 +3993,17 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                     let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
                     crate::fast_edit::record_crate(&rlib, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
                 }
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(ref bin) = warm_delta_bin
+            && run.as_ref().is_ok_and(|(e, ..)| e.code == Some(0))
+        {
+            let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+            let abi_file = delta_dir_for(bin).join(format!("{name}.whizzler-abi"));
+            if abi_file.is_file() {
+                let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
+                crate::fast_edit::record_crate(bin, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
             }
         }
         return match run {
@@ -4066,7 +4103,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         && !inv.is_check()
         && inv.unoptimized()
         && std::env::var_os("WHIZZLER_DELTA").as_deref() != Some(OsStr::new("0")))
-    .then(|| inv.rlib_path())
+    .then(|| inv.rlib_path().or_else(|| inv.bin_path()))
     .flatten();
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let cold_delta_rlib: Option<PathBuf> = {
@@ -4074,14 +4111,25 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         None
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(ref artifact) = cold_delta_rlib
+        && artifact.extension().and_then(|e| e.to_str()) != Some("rlib")
+    {
+        // Clear any stale binary `.whizzler-abi` before a full Cargo build so
+        // `delta.rs` refreshes the baseline and never stops early.
+        let name = artifact.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+        let _ = fs::remove_file(delta_dir_for(artifact).join(format!("{name}.whizzler-abi")));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let record_cold_fast_edit = || {
-        if let Some(ref rlib) = cold_delta_rlib {
-            save_delta_baselines(inv, rlib);
-            let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
-            let abi_file = delta_dir_for(rlib).join(format!("{name}.whizzler-abi"));
+        if let Some(ref artifact) = cold_delta_rlib {
+            if artifact.extension().and_then(|e| e.to_str()) == Some("rlib") {
+                save_delta_baselines(inv, artifact);
+            }
+            let name = artifact.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+            let abi_file = delta_dir_for(artifact).join(format!("{name}.whizzler-abi"));
             if abi_file.is_file() {
                 let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
-                crate::fast_edit::record_crate(rlib, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
+                crate::fast_edit::record_crate(artifact, &dep_info, &cwd, rargs, &extra, sdkroot, bootstrap);
             }
         }
     };

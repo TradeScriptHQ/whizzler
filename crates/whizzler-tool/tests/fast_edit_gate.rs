@@ -113,6 +113,15 @@ const GEN_RS: &str = r#"pub fn nums() -> impl Iterator<Item = u32> {
 pub fn label() -> &'static str {
     "v1"
 }
+
+pub struct Tag;
+
+impl Tag {
+    #[inline(never)]
+    pub fn name(&self) -> &'static str {
+        "tag-v1"
+    }
+}
 "#;
 
 const USER_RS: &str = r#"pub fn run() {
@@ -123,7 +132,7 @@ const USER_RS: &str = r#"pub fn run() {
             break;
         }
     }
-    println!("{} {:?} other={:?}", crate::gen::label(), out, other());
+    println!("{} {} {:?} other={:?}", crate::gen::label(), crate::gen::Tag.name(), out, other());
 }
 
 // Uses the type `nums()` is switched to below, so that type's code is already in
@@ -148,7 +157,7 @@ fn write_workspace(ws: &Path) {
             "app/Cargo.toml",
             "[package]\nname = \"gateapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngatelib = { path = \"../lib\" }\n",
         ),
-        ("app/src/main.rs", "fn main() {\n    gatelib::run();\n}\n"),
+        ("app/src/main.rs", "#[inline(never)]\nfn banner() -> &'static str {\n    \"bin-v1\"\n}\n\nfn main() {\n    print!(\"{} \", banner());\n    gatelib::run();\n}\n"),
     ];
     for (rel, content) in files {
         let p = ws.join(rel);
@@ -201,31 +210,45 @@ fn fast_edit_matches_a_full_build() {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     let gen_rs = ws.join("lib/src/gen.rs");
+    let main_rs = ws.join("app/src/main.rs");
 
     build();
-    assert_eq!(run(), "v1 [0, 1, 2] other=[7, 7, 7]", "full build");
+    assert_eq!(run(), "bin-v1 v1 tag-v1 [0, 1, 2] other=[7, 7, 7]", "full build");
 
-    // Edit #1 right after the cold build must already fast-patch in place (cold build seeded the delta baseline).
+    // Edit #1 right after the cold build: body-only edit to a method inside an `impl` block
+    // must fast-patch without invalidating the enclosing `DefKind::Impl` owner.
+    edit(&gen_rs, "\"tag-v1\"", "\"tag-v2\"");
+    let log0 = build();
+    assert!(log0.contains("fast-patched"), "first impl-method edit after cold build was not fast-patched:\n{log0}");
+    assert_eq!(run(), "bin-v1 v1 tag-v2 [0, 1, 2] other=[7, 7, 7]", "first impl-method edit");
+
+    // Binary crate edit: editing a non-generic function in `app/src/main.rs` must also fast-patch.
+    edit(&main_rs, "\"bin-v1\"", "\"bin-v2\"");
+    let log_bin = build();
+    assert!(log_bin.contains("fast-patched"), "binary-crate edit was not fast-patched:\n{log_bin}");
+    assert_eq!(run(), "bin-v2 v1 tag-v2 [0, 1, 2] other=[7, 7, 7]", "binary-crate edit:\n{log_bin}");
+
+    // Edit a free function in the library crate.
     edit(&gen_rs, "\"v1\"", "\"v2\"");
     let log1 = build();
-    assert!(log1.contains("fast-patched"), "first edit after cold build was not fast-patched:\n{log1}");
-    assert_eq!(run(), "v2 [0, 1, 2] other=[7, 7, 7]", "first edit");
+    assert!(log1.contains("fast-patched"), "free-fn edit was not fast-patched:\n{log1}");
+    assert_eq!(run(), "bin-v2 v2 tag-v2 [0, 1, 2] other=[7, 7, 7]", "free-fn edit");
     edit(&gen_rs, "\"v2\"", "\"v3\"");
     let log = build();
     assert!(log.contains("fast-patched"), "a body-only edit was not fast-patched, so this gate tests nothing:\n{log}");
-    assert_eq!(run(), "v3 [0, 1, 2] other=[7, 7, 7]", "fast-patched edit");
+    assert_eq!(run(), "bin-v2 v3 tag-v2 [0, 1, 2] other=[7, 7, 7]", "fast-patched edit");
 
     // Only the hidden type behind `-> impl Iterator` changes. Its caller in `user.rs` is compiled
     // against `Range<u32>`, so patching `nums()` alone made it print `[3, 4, 5, 6]`.
     edit(&gen_rs, "0u32..3", "std::iter::repeat(7u32).take(3)");
     let log = build();
-    assert_eq!(run(), "v3 [7, 7, 7] other=[7, 7, 7]", "edit of an `-> impl Trait` body:\n{log}");
+    assert_eq!(run(), "bin-v2 v3 tag-v2 [7, 7, 7] other=[7, 7, 7]", "edit of an `-> impl Trait` body:\n{log}");
 
     // And the fast path still works afterwards.
     edit(&gen_rs, "\"v3\"", "\"v4\"");
     let log = build();
     assert!(log.contains("fast-patched"), "body-only edit after the fallback was not fast-patched:\n{log}");
-    assert_eq!(run(), "v4 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit after the fallback");
+    assert_eq!(run(), "bin-v2 v4 tag-v2 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit after the fallback");
 
     // Adding a brand-new private helper function and calling it from an edited function
     // must also fast-patch in place (placed into `__WHIZZLER_P` alongside the edited caller).
@@ -236,5 +259,5 @@ fn fast_edit_matches_a_full_build() {
     );
     let log = build();
     assert!(log.contains("fast-patched"), "adding a new private helper fn was not fast-patched:\n{log}");
-    assert_eq!(run(), "v5-helper [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with new private helper");
+    assert_eq!(run(), "bin-v2 v5-helper tag-v2 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with new private helper");
 }

@@ -35,9 +35,11 @@ use rustc_target::spec::Arch;
 
 use crate::base::ModuleCx;
 
-// v8: also record private non-async delta-eligible function file paths (`pfn <key> <path>`)
-// so deleting an unused/private helper function in an edited file fast-patches too.
-const ABI_VERSION: &str = "whizzler-abi-v8";
+// v9: hash `DefKind::Impl` by its span-free semantic header (self type, trait
+// header, generics, predicates, and non-private/non-fn associated items) rather
+// than the full `impl { ... }` source snippet, so body-only edits to methods
+// inside an `impl` block do not invalidate the enclosing `Impl` owner.
+const ABI_VERSION: &str = "whizzler-abi-v9";
 const MAX_DELTA_ROOTS: usize = 32;
 
 fn trace(msg: &str) {
@@ -385,6 +387,51 @@ fn hash_non_eligible_owner(
                     }
                 }
             }
+        } else if let DefKind::Impl { of_trait } = kind {
+            // Hash the `impl` header semantically (span-free) rather than using
+            // `content_hash` (which spans the whole `impl { ... }` block and
+            // includes every child method body). Each child `AssocFn`/`AssocConst`/
+            // `AssocType` is its own HIR owner and is hashed independently.
+            h.write_str(&format!("{:?}", tcx.type_of(def_id).instantiate_identity()));
+            if of_trait {
+                let hdr = tcx.impl_trait_header(def_id);
+                h.write_str(&format!(
+                    "trait|{:?}|{:?}|{:?}|{:?}",
+                    hdr.trait_ref.instantiate_identity(),
+                    hdr.polarity,
+                    hdr.safety,
+                    hdr.constness,
+                ));
+            }
+            for param in &tcx.generics_of(def_id).own_params {
+                h.write_str(&format!("gp|{}|{}|{:?}", param.name, param.index, param.kind));
+            }
+            if let rustc_hir::ItemKind::Impl(imp) = tcx.hir_expect_item(owner_id.def_id).kind {
+                let wc_span = imp.generics.where_clause_span.source_callsite();
+                if let Ok(wc_snip) = tcx.sess.source_map().span_to_snippet(wc_span)
+                    && !wc_snip.is_empty()
+                {
+                    h.write_str("wc|");
+                    h.write_str(&wc_snip);
+                }
+            }
+            for item in tcx.associated_items(def_id).in_definition_order() {
+                // Skip private inherent methods so adding/deleting private helper
+                // methods inside an `impl` block remains delta-eligible (tracked
+                // by `entries` + `file_owner_counts`).
+                let is_private_fn = !of_trait
+                    && item.is_fn()
+                    && !matches!(item.visibility(tcx), rustc_middle::ty::Visibility::Public);
+                if !is_private_fn {
+                    h.write_str(&format!(
+                        "assoc|{:?}|{:?}|{:?}|{:?}",
+                        item.opt_name(),
+                        item.kind,
+                        tcx.def_path_hash(item.def_id),
+                        item.visibility(tcx),
+                    ));
+                }
+            }
         } else {
             h.write_str(content_hash);
         }
@@ -452,6 +499,24 @@ fn owner_content_hash(tcx: TyCtxt<'_>, owner_id: rustc_hir::OwnerId) -> Option<S
     {
         let mut h = Fnv64::new();
         h.write_str(&snippet);
+        return Some(h.finish_hex());
+    }
+    let kind = tcx.def_kind(owner_id.def_id.to_def_id());
+    if kind == DefKind::Use
+        && let rustc_hir::ItemKind::Use(tree) = tcx.hir_expect_item(owner_id.def_id).kind
+    {
+        let mut h = Fnv64::new();
+        h.write_str("synth-use");
+        for seg in tree.prefix.segments {
+            h.write_str(seg.ident.name.as_str());
+        }
+        return Some(h.finish_hex());
+    }
+    if kind == DefKind::ExternCrate
+        && let rustc_hir::ItemKind::ExternCrate(orig, ident) = tcx.hir_expect_item(owner_id.def_id).kind
+    {
+        let mut h = Fnv64::new();
+        h.write_str(&format!("synth-extern|{orig:?}|{}", ident.name));
         return Some(h.finish_hex());
     }
     let fp = tcx.hir_owner_nodes(owner_id).opt_hash?;
@@ -803,7 +868,8 @@ pub(crate) fn try_compile_delta(
         Ok(false)
     };
 
-    if !base_rlib_path(rlib_path).is_file() {
+    let is_rlib = rlib_path.extension().and_then(|e| e.to_str()) == Some("rlib");
+    if is_rlib && !base_rlib_path(rlib_path).is_file() {
         return save_baseline_and_continue("no baseline .whizzler-base-rlib yet");
     }
     let Ok(prev_text) = fs::read_to_string(&abi_file) else {

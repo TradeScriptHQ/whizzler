@@ -662,6 +662,7 @@ pub fn try_fast_edit(
         if let Some(bin) = BinRecord::from_file(&path)
             && bin.prev_bin.is_file()
         {
+            let bin_out_canon = fs::canonicalize(&bin.output).unwrap_or_else(|_| bin.output.clone());
             let bin_rlibs: Vec<PathBuf> = bin
                 .rlibs
                 .iter()
@@ -669,7 +670,11 @@ pub fn try_fast_edit(
                 .collect();
             let mut matched_any = false;
             for (idx, ((rec, _), canon)) in dirty.iter().zip(&dirty_canons).enumerate() {
-                if bin.rlibs.iter().any(|r| *r == rec.rlib) || bin_rlibs.iter().any(|c| c == canon) {
+                if bin.output == rec.rlib
+                    || bin_out_canon == *canon
+                    || bin.rlibs.iter().any(|r| *r == rec.rlib)
+                    || bin_rlibs.iter().any(|c| c == canon)
+                {
                     crate_covered[idx] = true;
                     matched_any = true;
                 }

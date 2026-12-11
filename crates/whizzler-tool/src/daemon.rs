@@ -993,16 +993,6 @@ mod tests {
         let dir = PathBuf::from(format!("/tmp/whizzler-tool-test-{}-cloexec", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("worker.pid");
-        let sock = dir.join("worker-0.sock");
-        let fake_whizzlerd = dir.join("fake-whizzlerd.sh");
-        fs::write(
-            &fake_whizzlerd,
-            format!("#!/bin/sh\necho $$ > '{}'\necho READY\nsleep 30\n", pid_file.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_whizzlerd, fs::Permissions::from_mode(0o700)).unwrap();
-
         // Simulate a non-CLOEXEC FD (like scheduler's `share_with_children` lock or
         // Cargo's jobserver pipe) held by the wrapper when `spawn_worker` runs.
         let mut fds = [0 as libc::c_int; 2];
@@ -1010,39 +1000,38 @@ mod tests {
         let (read_fd, write_fd) = (fds[0], fds[1]);
         assert_eq!(unsafe { libc::fcntl(write_fd, libc::F_SETFD, 0) }, 0);
 
+        let sock = dir.join("worker-0.sock");
+        let result_file = dir.join("fd-check.txt");
+        let fake_whizzlerd = dir.join("fake-whizzlerd.sh");
+        // Check `write_fd` directly inside the spawned child's own FD table so
+        // concurrent tests spawning subprocesses in this test binary cannot flake it.
+        fs::write(
+            &fake_whizzlerd,
+            format!(
+                "#!/bin/sh\nif (printf x >&{write_fd}) 2>/dev/null; then echo LEAKED > '{}'; else echo CLOSED > '{}'; fi\necho READY\n",
+                result_file.display(),
+                result_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_whizzlerd, fs::Permissions::from_mode(0o700)).unwrap();
+
         // `fake-whizzlerd.sh` prints READY without binding `sock`, so `spawn_worker`
-        // returns Err("cannot connect ...") while the detached child stays alive.
+        // returns Err("cannot connect ...") after the child has run the FD check.
         let res = spawn_worker(&fake_whizzlerd, &sock);
         assert!(res.is_err(), "fake worker does not bind sock");
 
-        struct KillGroup(Option<libc::pid_t>);
-        impl Drop for KillGroup {
-            fn drop(&mut self) {
-                if let Some(pid) = self.0 {
-                    // `spawn_worker` called `setsid()`, so `-pid` kills the whole session/group.
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                }
-            }
+        unsafe {
+            libc::close(write_fd);
+            libc::close(read_fd);
         }
-        let child_pid = fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<libc::pid_t>().ok());
-        let _kill = KillGroup(child_pid);
 
-        // Close our write end; if the detached worker inherited `write_fd`, a
-        // non-blocking read on `read_fd` returns EAGAIN instead of 0 (EOF).
-        unsafe { libc::close(write_fd) };
-        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
-        assert!(flags >= 0);
-        assert_eq!(unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
-        let mut byte = [0u8; 1];
-        let n = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(read_fd) };
-
-        assert_eq!(
-            n, 0,
-            "detached worker inherited non-CLOEXEC write_fd (read returned {n}, err={err})"
-        );
-        drop(_kill);
+        let verdict = fs::read_to_string(&result_file).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            verdict.trim(),
+            "CLOSED",
+            "detached worker inherited non-CLOEXEC fd {write_fd}"
+        );
     }
 }
