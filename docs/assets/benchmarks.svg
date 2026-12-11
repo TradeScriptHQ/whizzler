@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 270" width="760" height="270" role="img" aria-label="whizzler vs cargo cold release build benchmarks">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141519"/>
+      <stop offset="100%" stop-color="#0D0E12"/>
+    </linearGradient>
+    <linearGradient id="wz" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="cg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4B5563"/>
+      <stop offset="100%" stop-color="#374151"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="759" height="269" rx="12" fill="url(#bg)" stroke="#272A33"/>
+
+  <!-- Header -->
+  <text x="24" y="34" fill="#F9FAFB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700">Cold --release Build Time (90 of 102 Popular Rust Repos)</text>
+  <text x="24" y="54" fill="#9CA3AF" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">16 vCPU Linux x86_64 · empty target/ &amp; empty store · lower is better</text>
+
+  <!-- Legend -->
+  <rect x="556" y="22" width="10" height="10" rx="2" fill="url(#cg)"/>
+  <text x="572" y="31" fill="#D1D5DB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">cargo (LLVM)</text>
+  <rect x="662" y="22" width="10" height="10" rx="2" fill="url(#wz)"/>
+  <text x="678" y="31" fill="#F9FAFB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="600">whizzler</text>
+
+  <!-- Divider -->
+  <line x1="24" y1="68" x2="736" y2="68" stroke="#22252E"/>
+
+  <!-- Total Time Section -->
+  <text x="24" y="94" fill="#D1D5DB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="600">Total (90 repos)</text>
+
+  <text x="24" y="122" fill="#9CA3AF" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12">cargo</text>
+  <rect x="110" y="108" width="470" height="20" rx="4" fill="url(#cg)"/>
+  <text x="592" y="122" fill="#D1D5DB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12">8,906 s</text>
+
+  <text x="24" y="152" fill="#F9FAFB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="700">whizzler</text>
+  <rect x="110" y="138" width="201" height="20" rx="4" fill="url(#wz)"/>
+  <text x="323" y="152" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="700">3,804 s  (2.34x faster)</text>
+
+  <!-- Peak RAM Section -->
+  <line x1="24" y1="176" x2="736" y2="176" stroke="#22252E"/>
+  <text x="24" y="200" fill="#D1D5DB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="600">Mean Peak RAM</text>
+
+  <text x="24" y="226" fill="#9CA3AF" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12">cargo</text>
+  <rect x="110" y="213" width="360" height="18" rx="4" fill="url(#cg)"/>
+  <text x="482" y="226" fill="#D1D5DB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12">4,195 MB</text>
+
+  <text x="24" y="252" fill="#F9FAFB" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="700">whizzler</text>
+  <rect x="110" y="239" width="251" height="18" rx="4" fill="url(#wz)"/>
+  <text x="373" y="252" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" font-weight="700">2,927 MB  (-30% RAM)</text>
+</svg>

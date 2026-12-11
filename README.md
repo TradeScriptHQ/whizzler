@@ -10,7 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/rust-nightly--2026--11--13-orange.svg?style=flat-square" alt="Rust Nightly" />
+  <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
   <img src="https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Linux%20x86__64%20%7C%20Linux%20ARM64-2ea44f.svg?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/version-0.1.3-111111.svg?style=flat-square" alt="Version" />
 </p>
@@ -43,13 +43,11 @@ whizzler timings --release  # inspect per-crate store hits, phases, and critical
 ## Benchmarks
 
 ### 102 Popular Rust Repositories — Cold `--release` Builds
-> **16 vCPU Linux x86_64** · empty `target/` and empty store · same `nightly-2026-11-13` toolchain · **82 of 90** built faster with `whizzler` (**2.34×** faster overall, **30% less** peak RAM).
+> **16 vCPU Linux x86_64** · empty `target/` and empty store · same `rustc` toolchain for both · **82 of 90** built faster with `whizzler` (**2.34×** faster overall, **30% less** peak RAM).
 
-```text
-Total across 90 repos (cold --release)
-cargo     ████████████████████████████████████████████████  8,906 s   (4,195 MB mean peak RAM)
-whizzler  █████████████████████                             3,804 s   (2,927 MB mean peak RAM)  → 2.34× faster
-```
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="whizzler vs cargo cold release build benchmarks: 3,804s vs 8,906s (2.34x faster), 2,927 MB vs 4,195 MB peak RAM" width="760" />
+</p>
 
 | Repository | `cargo --release` | `whizzler --release` | Speedup |
 |---|---:|---:|---:|
@@ -60,7 +58,7 @@ whizzler  █████████████████████       
 | **`zellij`** | `517 s` | **`116 s`** | **4.5×** |
 
 ### `ripgrep 16.0.0` — Apple M4 Pro (14-core, macOS)
-> Same `nightly-2026-11-13` toolchain, `kache` disabled, fresh isolated `WHIZZLER_HOME` per round.
+> Same `rustc` toolchain for both, external compiler caches disabled, fresh isolated `WHIZZLER_HOME` per round.
 
 | Scenario | `cargo` | `whizzler` | Result |
 |---|---:|---:|---:|
@@ -122,7 +120,7 @@ flowchart TD
 
 ### 1. Prerequisites
 
-Install the pinned nightly toolchain with `rustc-dev`, `llvm-tools`, and `rust-src`:
+`whizzler` compiles regular **stable** and **nightly** Rust projects. Building the `rustc_codegen_whizzler` plugin itself from source requires the pinned Rust nightly toolchain (`nightly-2026-11-13`) with `rustc-dev`, `llvm-tools`, and `rust-src`:
 
 ```sh
 rustup toolchain install nightly-2026-11-13 --component rustc-dev llvm-tools rust-src
@@ -173,7 +171,7 @@ whizzler store serve [--addr HOST:PORT]
 whizzler daemon stop
 
 # Self-update
-whizzler self-update [--version vX.Y.Z | --nightly] [--check] [--force]
+whizzler self-update [--version vX.Y.Z] [--check] [--force]
 ```
 
 </details>
@@ -216,10 +214,10 @@ whizzler/
 │   ├── aarch64/            # whizzler-aarch64 — Apple Silicon & Linux AArch64 backend
 │   └── x86_64/             # whizzler-x86_64 — x86_64 System V backend
 └── docs/
-    ├── architecture.md     # Compiler pipeline, stack-slot lifetimes, LTO & debug flags
-    ├── cli.md              # Detailed CLI, store, and replay reference
-    ├── security.md         # Trust model, store key closure, and integrity checks
-    └── f16.md              # f16 / f128 lowering notes
+    ├── compiler-internals.md    # Pipeline, SSA IR, stack-slot lifetimes, LTO, daemon & delta patching
+    ├── usage-and-store.md       # CLI commands, power budgets, CoW store, replay & timings
+    ├── security-and-integrity.md # Trust model, store key closure, verification & stack protector
+    └── extended-floats.md       # f16 / f128 representation and lowering notes
 ```
 
 ---
