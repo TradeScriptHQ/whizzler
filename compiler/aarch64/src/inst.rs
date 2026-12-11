@@ -553,6 +553,7 @@ pub enum VecShiftOp {
     Shl,
     Ushr,
     Sshr,
+    Shrn,
 }
 
 /// An operand of [`MInst::MemInline`]: a register (an address, or the

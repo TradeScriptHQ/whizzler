@@ -143,9 +143,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         exit_slots.clear();
         need_full = f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots));
     }
+    let mut changed = elim_dead_sret_stores(f);
     if !need_full {
         if written_slots.is_empty() && exit_slots.is_empty() {
-            return merged;
+            return merged | changed;
         }
         // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
         if let Some(alias) = AliasInfo::try_shared(f, !merged) {
@@ -153,25 +154,26 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
             if !exit_hit {
                 if written_slots.iter().all(|s| alias.escaped.contains(s)) {
-                    return merged;
+                    return merged | changed;
                 }
                 let read = read_slots(f, &alias.slot_of);
                 if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
-                    return merged;
+                    return merged | changed;
                 }
             }
         } else if exit_slots.is_empty() {
             let (escaped, slot_of) = AliasInfo::slots(f);
             if written_slots.iter().all(|s| escaped.contains(s)) {
-                return merged;
+                return merged | changed;
             }
             let read = read_slots(f, &slot_of);
             if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-                return merged;
+                return merged | changed;
             }
         }
     }
-    dse(f, cx, !merged) | merged
+    changed |= dse(f, cx, !(merged | changed));
+    changed | merged
 }
 
 /// `x = load p+k; ...; store x, p+k`: the store writes what is already
@@ -555,4 +557,168 @@ fn mark_slot(slot: Result<Option<StackSlot>, ()>, read_after: &mut BitSet, nslot
             read_after.insert(i);
         }),
     }
+}
+
+/// Inter-block dead store elimination for a non-escaping, write-only
+/// `StructReturn` (`sret`) parameter (up to 64 bytes). Eliminates redundant
+/// writes (such as inlined `Option::None` stores inside loops) that are
+/// guaranteed to be overwritten on every path to `Return`.
+fn elim_dead_sret_stores(f: &mut Function) -> bool {
+    if f.sig.params.first().is_none_or(|p| p.purpose != ArgPurpose::StructReturn) {
+        return false;
+    }
+    let Some(&entry) = f.layout.first() else { return false };
+    let Some(&sret) = f.blocks[entry.index()].params.first() else { return false };
+    let resolved = crate::util::pipe_operands_resolved(f);
+    let res = |v: Value| if resolved { v } else { f.resolve(v) };
+
+    // Map derived pointer values (sret + const offset) -> byte offset from sret.
+    let mut sret_off: Vec<i64> = vec![-1; f.values.len()];
+    sret_off[sret.index()] = 0;
+
+    // First pass: check that sret never escapes and is never read, and record
+    // per-block stored byte masks (for offsets 0..64).
+    let nblocks = f.blocks.len();
+    let mut block_gen = vec![0u64; nblocks];
+    let mut store_count = 0usize;
+
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [a, k] } => {
+                    let ra = res(a);
+                    let rk = res(k);
+                    let mut derived = false;
+                    if let Some(&o) = sret_off.get(ra.index()) && o >= 0 {
+                        if let Some(InstData::Iconst { imm, .. }) = f.value_inst_data(rk) {
+                            let no = o.wrapping_add(*imm);
+                            if (0..64).contains(&no) {
+                                sret_off[f.inst_results(i).next().unwrap().index()] = no;
+                                derived = true;
+                            }
+                        }
+                        if !derived {
+                            return false;
+                        }
+                    } else if let Some(&o) = sret_off.get(rk.index()) && o >= 0 {
+                        if let Some(InstData::Iconst { imm, .. }) = f.value_inst_data(ra) {
+                            let no = o.wrapping_add(*imm);
+                            if (0..64).contains(&no) {
+                                sret_off[f.inst_results(i).next().unwrap().index()] = no;
+                                derived = true;
+                            }
+                        }
+                        if !derived {
+                            return false;
+                        }
+                    }
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    if sret_off.get(res(value).index()).copied().unwrap_or(-1) >= 0 {
+                        return false;
+                    }
+                    let base_off = sret_off.get(res(addr).index()).copied().unwrap_or(-1);
+                    if base_off >= 0 {
+                        if flags.contains(MemFlags::VOLATILE) {
+                            return false;
+                        }
+                        let off = base_off + i64::from(offset);
+                        let sz = f.value_type(value).bytes() as i64;
+                        if off < 0 || sz <= 0 || off + sz > 64 {
+                            return false;
+                        }
+                        let m = if sz == 64 { u64::MAX } else { ((1u64 << sz) - 1) << off };
+                        block_gen[b.index()] |= m;
+                        store_count += 1;
+                    }
+                }
+                _ => {
+                    let mut escaped = false;
+                    f.for_each_arg(i, |a| {
+                        if sret_off.get(res(a).index()).copied().unwrap_or(-1) >= 0 {
+                            escaped = true;
+                        }
+                    });
+                    if escaped {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if store_count < 2 {
+        return false;
+    }
+
+    // Backward must-overwrite dataflow: bit `k` in `out_kill[b]` is 1 iff byte
+    // `k` of `sret` is guaranteed to be overwritten on EVERY path from `b`'s
+    // exit to any `Return`.
+    let mut in_kill = vec![u64::MAX; nblocks];
+    let mut out_kill = vec![0u64; nblocks];
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &b in f.layout.iter().rev() {
+            let bi = b.index();
+            let term = f.block_insts(b).last().map(|&i| f.inst(i));
+            let new_out = match term {
+                Some(InstData::Return { .. }) => 0,
+                Some(InstData::Trap { .. }) => u64::MAX,
+                Some(InstData::Jump { dest }) => in_kill[dest.block.index()],
+                Some(InstData::Brif { then_dest, else_dest, .. }) => {
+                    in_kill[then_dest.block.index()] & in_kill[else_dest.block.index()]
+                }
+                Some(InstData::Switch { table, .. }) => {
+                    let sw = &f.switches[table.index()];
+                    let mut acc = in_kill[sw.default.block.index()];
+                    for (_, dest) in &sw.cases {
+                        acc &= in_kill[dest.block.index()];
+                    }
+                    acc
+                }
+                Some(InstData::Invoke { normal, unwind, .. }) => {
+                    in_kill[normal.block.index()] & in_kill[unwind.block.index()]
+                }
+                _ => 0,
+            };
+            let new_in = block_gen[bi] | new_out;
+            if new_out != out_kill[bi] || new_in != in_kill[bi] {
+                out_kill[bi] = new_out;
+                in_kill[bi] = new_in;
+                progress = true;
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut dead: SmallVec<[Inst; 8]> = SmallVec::new();
+    for &b in &f.layout {
+        let mut killed = out_kill[b.index()];
+        if killed == 0 && block_gen[b.index()] == 0 {
+            continue;
+        }
+        dead.clear();
+        for &i in f.block_insts(b).iter().rev() {
+            if let InstData::Store { value, addr, offset, .. } = *f.inst(i) {
+                let raddr = if resolved { addr } else { f.resolve(addr) };
+                let base_off = sret_off.get(raddr.index()).copied().unwrap_or(-1);
+                if base_off >= 0 {
+                    let off = base_off + i64::from(offset);
+                    let sz = f.value_type(value).bytes() as i64;
+                    let m = if sz == 64 { u64::MAX } else { ((1u64 << sz) - 1) << off };
+                    if (m & killed) == m {
+                        dead.push(i);
+                    } else {
+                        killed |= m;
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            f.blocks[b.index()].insts.retain(|i| !dead.contains(i));
+            changed = true;
+        }
+    }
+    changed
 }

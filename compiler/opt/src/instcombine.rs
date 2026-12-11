@@ -1467,6 +1467,82 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     None
 }
 
+fn is_byte_cmp_mask(c: &Cx, v: Value, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match c.value_def_data(v) {
+        Some(InstData::VIcmp { shape: VecShape::I8x16, .. }) => true,
+        Some(InstData::VBinary { op: BinaryOp::Band | BinaryOp::Bor, shape: VecShape::I8x16, args: [a, b] }) => {
+            is_byte_cmp_mask(c, a, depth + 1) && is_byte_cmp_mask(c, b, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the number of `0x00`/`0xFF` byte-comparison masks summed into `v`
+/// (up to 15), or `None` if `v` is not such a sum.
+fn byte_mask_weight(c: &Cx, v: Value, depth: u8) -> Option<u8> {
+    if depth > 6 {
+        return None;
+    }
+    if is_byte_cmp_mask(c, v, 0) {
+        return Some(1);
+    }
+    if let Some(InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I8x16, args: [a, b] }) = c.value_def_data(v) {
+        let wa = byte_mask_weight(c, a, depth + 1)?;
+        let wb = byte_mask_weight(c, b, depth + 1)?;
+        let sum = wa.checked_add(wb)?;
+        return (sum <= 15).then_some(sum);
+    }
+    None
+}
+
+/// Matches `uext(ineg.i8(vreduce.iadd.i8x16(vec)))` where `vec` is a sum of
+/// `<= 15` `0x00`/`0xFF` byte-comparison masks.
+fn match_neg_byte_mask_sum(c: &Cx, v: Value) -> Option<(Value, u8)> {
+    let Some(InstData::Unary { op: UnaryOp::Uext, arg: neg, .. }) = c.value_def_data(v) else { return None };
+    let Some(InstData::Unary { op: UnaryOp::Ineg, ty: Type::I8, arg: red }) = c.value_def_data(neg) else { return None };
+    let Some(InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I8x16, arg: vec }) = c.value_def_data(red) else {
+        return None;
+    };
+    let w = byte_mask_weight(c, vec, 0)?;
+    Some((vec, w))
+}
+
+/// Matches the AArch64 NEON movemask idiom:
+/// `band(extractlane.0(narrow_low_bytes(vushr.i16x8(v_cmp, 4))), 0x8888_8888_8888_8888)`
+/// where every byte of `v_cmp` is `0x00` or `0xFF`.
+fn match_neon_movemask(c: &Cx, x: Value, m: Value) -> Option<Value> {
+    const MASK: u128 = 0x8888_8888_8888_8888;
+    let src = if c.iconst_bits(m) == Some(MASK) {
+        x
+    } else if c.iconst_bits(x) == Some(MASK) {
+        m
+    } else {
+        return None;
+    };
+    let ext = match c.value_def_data(src) {
+        Some(InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) => arg,
+        _ => src,
+    };
+    let Some(InstData::ExtractLane { shape: VecShape::I64x2 | VecShape::F64x2, lane: 0, arg: shuf }) = c.value_def_data(ext)
+    else {
+        return None;
+    };
+    let Some(InstData::Shuffle { args: [sx, _], idx }) = c.value_def_data(shuf) else { return None };
+    if idx[..8] != [0, 2, 4, 6, 8, 10, 12, 14] {
+        return None;
+    }
+    let Some(InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I16x8, args: [v_cmp, sh] }) = c.value_def_data(sx) else {
+        return None;
+    };
+    if c.vconst_bits(sh).and_then(|bits| fold::splat_value(VecShape::I16x8, bits)) != Some(4) {
+        return None;
+    }
+    is_byte_cmp_mask(c, v_cmp, 0).then_some(v_cmp)
+}
+
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.value_type(arg);
@@ -1491,6 +1567,14 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             if ty.is_int() && c.iconst_bits(k) == Some((ty.bits() - 1) as u128) =>
         {
             Act::Rewrite(InstData::Binary { op: BinaryOp::Sshr, args: [x, k] })
+        }
+        (Popcnt, InstData::Binary { op: BinaryOp::Band, args: [x, m] }) if from == Type::I64 => {
+            if let Some(v_cmp) = match_neon_movemask(c, x, m) {
+                let red = c.emit_value(InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I8x16, arg: v_cmp }, Type::I8);
+                let neg = c.emit_value(InstData::Unary { op: UnaryOp::Ineg, ty: Type::I8, arg: red }, Type::I8);
+                return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: neg });
+            }
+            Act::Keep
         }
         (Bitcast, InstData::Unary { op: Bitcast, arg: y, .. }) if c.value_type(y) == ty => Act::Replace(y),
         (Uext, InstData::Unary { op: Uext, arg: y, .. }) | (Sext, InstData::Unary { op: Uext, arg: y, .. }) => {
@@ -1782,6 +1866,34 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Patterns on the defining instructions.
     let da = c.value_def_data(a);
     let db = c.value_def_data(b);
+    // Combine sums of negated byte-mask reductions (`-addv.16b(v0) + -addv.16b(v1)`)
+    // into a single vector addition + single `addv.16b` when total weight <= 15
+    // (15 * 16 = 240 <= 255, so unsigned byte negation cannot overflow).
+    if op == Iadd && ty.bits() >= 16 {
+        if let (Some((va, wa)), Some((vb, wb))) = (match_neg_byte_mask_sum(c, a), match_neg_byte_mask_sum(c, b))
+            && wa + wb <= 15
+        {
+            let vsum = c.emit_value(InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I8x16, args: [va, vb] }, Type::V128);
+            let red = c.emit_value(InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I8x16, arg: vsum }, Type::I8);
+            let neg = c.emit_value(InstData::Unary { op: UnaryOp::Ineg, ty: Type::I8, arg: red }, Type::I8);
+            return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: neg });
+        }
+        if let Some((vb, wb)) = match_neg_byte_mask_sum(c, b)
+            && let Some(InstData::Binary { op: Iadd, args: [x, y] }) = da
+        {
+            for (acc, term) in [(x, y), (y, x)] {
+                if let Some((va, wa)) = match_neg_byte_mask_sum(c, term)
+                    && wa + wb <= 15
+                {
+                    let vsum = c.emit_value(InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I8x16, args: [va, vb] }, Type::V128);
+                    let red = c.emit_value(InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I8x16, arg: vsum }, Type::I8);
+                    let neg = c.emit_value(InstData::Unary { op: UnaryOp::Ineg, ty: Type::I8, arg: red }, Type::I8);
+                    let combined = c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty, arg: neg }, ty);
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [acc, combined] });
+                }
+            }
+        }
+    }
     // Fields of one word put back together: `x & k1 | x & k2` is
     // `x & (k1 | k2)`, also with another field in between (`x & k1 |
     // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
@@ -1789,6 +1901,25 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         && let Some(x) = rejoined(c, a, b)
     {
         return Act::Replace(x);
+    }
+    // Combine OR of two NEON movemasks:
+    // `movemask(va) | movemask(vb)` -> `movemask(va | vb)` (one shrn + fmov + and for 2+ chunks).
+    if op == Bor
+        && ty == Type::I64
+        && let (Some(InstData::Binary { op: Band, args: [xa, ma] }), Some(InstData::Binary { op: Band, args: [xb, mb] })) =
+            (da, db)
+        && let (Some(va), Some(vb)) = (match_neon_movemask(c, xa, ma), match_neon_movemask(c, xb, mb))
+    {
+        let vor = c.emit_value(InstData::VBinary { op: Bor, shape: VecShape::I8x16, args: [va, vb] }, Type::V128);
+        let sh4 = c.emit_vconst(fold::vsplat(VecShape::I16x8, 4));
+        let shr = c.emit_value(InstData::VBinary { op: Ushr, shape: VecShape::I16x8, args: [vor, sh4] }, Type::V128);
+        let shuf = c.emit_value(
+            InstData::Shuffle { args: [shr, shr], idx: [0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14] },
+            Type::V128,
+        );
+        let ext = c.emit_value(InstData::ExtractLane { shape: VecShape::I64x2, lane: 0, arg: shuf }, Type::I64);
+        let mask_val = c.const_value(Type::I64, 0x8888_8888_8888_8888).unwrap();
+        return Act::Rewrite(InstData::Binary { op: Band, args: [ext, mask_val] });
     }
     if op == Bor {
         for (p, q) in [(a, b), (b, a)] {
@@ -3345,6 +3476,22 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                     Isub | Bxor => return Act::Replace(c.emit_vconst(0)),
                     Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
                     _ => {}
+                }
+            }
+            if op == Band
+                && let Some(cb_bits) = cb
+                && let Some(InstData::VBinary { op: Ushr, shape: s2, args: [_, sh] }) = c.value_def_data(a)
+                && let Some(sv) = c.vconst_bits(sh).and_then(|v| fold::splat_value(s2, v))
+            {
+                let shift = (sv % s2.lane_bits() as u128) as u32;
+                let kept_lane = if shift == 0 {
+                    mask(s2.lane_type(), u128::MAX)
+                } else {
+                    (1u128 << (s2.lane_bits() - shift)) - 1
+                };
+                let kept_all = fold::vsplat(s2, kept_lane);
+                if (cb_bits & kept_all) == kept_all {
+                    return Act::Replace(a);
                 }
             }
             let Some(k) = cb.and_then(|v| fold::splat_value(shape, v)) else { return Act::Keep };

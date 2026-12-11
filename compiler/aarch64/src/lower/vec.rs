@@ -304,6 +304,61 @@ impl<'a> Lower<'a> {
             self.emit(MInst::Load { op: load_op(lty), rd, mem });
             return;
         }
+        // Low 64 bits of narrowing shift: extract_lane(I64x2|F64x2, 0, narrow_shuffle(shr(x, k)))
+        // -> shrn.{8b,4h,2s} rd, x, #k (plus fmov for I64x2).
+        if lane == 0
+            && matches!(shape, VecShape::I64x2 | VecShape::F64x2)
+            && let Some(d_shuf) = self.fusable(arg, inst)
+            && let InstData::Shuffle { args: [sx, sy], idx } = *self.f.inst(d_shuf)
+        {
+            let narrow_size: Option<u8> = if idx[..8] == [0, 2, 4, 6, 8, 10, 12, 14] {
+                Some(0) // 16->8 (shrn.8b)
+            } else if idx[..8] == [0, 1, 4, 5, 8, 9, 12, 13] {
+                Some(1) // 32->16 (shrn.4h)
+            } else if idx[..8] == [0, 1, 2, 3, 8, 9, 10, 11] {
+                Some(2) // 64->32 (shrn.2s)
+            } else {
+                None
+            };
+            if let Some(nsz) = narrow_size {
+                let sx_r = self.f.resolve(sx);
+                let sy_r = self.f.resolve(sy);
+                let expected_uses = if sx_r == sy_r { 2 } else { 1 };
+                if let Some(d_shift) = self.f.value_inst(sx_r)
+                    && self.c.inst_block[d_shift.index()] == self.cur_block
+                    && !self.c.fused[d_shift.index()]
+                    && self.c.uses[sx_r.index()] == expected_uses
+                    && let InstData::VBinary {
+                        op: BinaryOp::Ushr | BinaryOp::Sshr,
+                        shape: ssh,
+                        args: [src, sh_val],
+                    } = *self.f.inst(d_shift)
+                    && ssh.lane_bits() == (16u32 << nsz)
+                    && let Some(bits) = self.vconst_bits(sh_val)
+                {
+                    let lb = ssh.lane_bits();
+                    let lane_mask = (1u128 << lb) - 1;
+                    let lane0 = bits & lane_mask;
+                    let is_splat = (0..(128 / lb)).all(|k| ((bits >> (k * lb)) & lane_mask) == lane0);
+                    let amt = (lane0 % lb as u128) as u8;
+                    let narrow_bits = 8u8 << nsz;
+                    if is_splat && amt >= 1 && amt <= narrow_bits {
+                        self.fuse(d_shuf);
+                        self.fuse(d_shift);
+                        self.consume(sh_val);
+                        let rn = self.value_reg(src);
+                        if shape == VecShape::F64x2 {
+                            self.emit(MInst::VecShiftImm { op: VecShiftOp::Shrn, size: nsz, rd, rn, amt });
+                        } else {
+                            let tmp = self.new_vreg(RegClass::Float);
+                            self.emit(MInst::VecShiftImm { op: VecShiftOp::Shrn, size: nsz, rd: tmp, rn, amt });
+                            self.emit(MInst::MovFromFpu { sz: FSize::D, rd, rn: tmp });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         let rn = self.value_reg(arg);
         if shape.is_float() {
             if lane == 0 {

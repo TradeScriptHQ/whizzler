@@ -819,6 +819,9 @@ pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) ->
         VecShiftOp::Shl => (0, 0b01010, lane_size_log2 + amt as u32),
         VecShiftOp::Ushr => (1, 0b00000, 2 * lane_size_log2 - amt as u32),
         VecShiftOp::Sshr => (0, 0b00000, 2 * lane_size_log2 - amt as u32),
+        VecShiftOp::Shrn => {
+            return 0x0F00_8400 | ((2 * lane_size_log2 - amt as u32) << 16) | (rn << 5) | rd;
+        }
     };
     0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
 }

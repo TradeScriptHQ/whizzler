@@ -104,6 +104,19 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("instcombine", f, cx);
         crate::run_pass("dce", f, cx);
     }
+    let mut scan_changed = false;
+    let mut scan_done: Vec<Block> = Vec::new();
+    for _ in 0..8 {
+        let Some(sp) = find_scan_loop(f, cx, &scan_done) else { break };
+        scan_done.push(sp.h);
+        apply_scan_unroll(f, &sp);
+        scan_changed = true;
+    }
+    if scan_changed {
+        crate::run_pass("instcombine", f, cx);
+        crate::run_pass("dce", f, cx);
+        changed = true;
+    }
     changed
 }
 
@@ -553,4 +566,326 @@ fn apply(f: &mut Function, p: &Plan) {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, u);
     f.layout.insert(pos, d);
+}
+
+struct ScanPlan {
+    h: Block,
+    b: Block,
+    latch: Block,
+    iv: usize,
+    step: u64,
+    end: Value,
+    hit: Value,
+    hit_zero_continues: bool,
+    factor: usize,
+    loop_blocks: Vec<Block>,
+}
+
+/// Finds a side-effect-free SIMD scan loop of the shape:
+/// ```text
+/// H(p, s...):  brif (p <= end), B, Exit
+/// B:           ... pure + notrap loads (contains V128) ...
+///              brif hit, Verify, Latch      (or jump C(hit); C: brif hit, Verify, Latch)
+/// Latch:       p' = p + step; jump H(p', s'...)
+/// ```
+fn find_scan_loop(f: &Function, cx: &PassCtx, done: &[Block]) -> Option<ScanPlan> {
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, li) = (&ana.cfg, ana.loop_info());
+    'l: for l in li.loops.iter().rev() {
+        let h = l.header;
+        if done.contains(&h) || f.blocks[h.index()].cold {
+            continue;
+        }
+        let hparams = f.block_params(h);
+        if hparams.is_empty() || hparams.len() > 8 {
+            continue;
+        }
+        let Some(ht) = f.terminator(h) else { continue };
+        let InstData::Brif { cond: hc, then_dest, else_dest } = *f.inst(ht) else { continue };
+        // Identify body block B (in loop) and Exit (outside loop).
+        let then_in = l.blocks.contains(&then_dest.block);
+        let else_in = l.blocks.contains(&else_dest.block);
+        if !(then_in ^ else_in) {
+            continue;
+        }
+        let (b, stay_then) = if then_in { (then_dest.block, true) } else { (else_dest.block, false) };
+        if b == h || f.blocks[b.index()].cold || cfg.preds(b).len() != 1 {
+            continue;
+        }
+        if !(if stay_then { then_dest.args.is_empty() } else { else_dest.args.is_empty() }) {
+            continue;
+        }
+        // Header must only contain pure instructions (e.g. `iconst` + `icmp` + `brif`)
+        // computing the unsigned upper-bound check `p <= end` (or `end >= p`).
+        let h_insts = f.block_insts(h);
+        if h_insts.len() > 6 || !h_insts[..h_insts.len() - 1].iter().all(|&i| f.inst(i).is_pure()) {
+            continue;
+        }
+        let hc_r = f.resolve(hc);
+        let Some(InstData::Icmp { cc, args: [lhs, rhs] }) = f.value_inst_data(hc_r).copied() else { continue };
+        let eff_cc = if stay_then { cc } else { cc.inverse() };
+        let (iv_val, end_val) = match eff_cc {
+            IntCC::Ule => (f.resolve(lhs), f.resolve(rhs)),
+            IntCC::Uge => (f.resolve(rhs), f.resolve(lhs)),
+            _ => continue,
+        };
+        let Some(iv) = hparams.iter().position(|&p| p == iv_val) else { continue };
+        if f.value_type(iv_val) != Type::I64 {
+            continue;
+        }
+        // `end` must be loop-invariant (not defined in any block of `l`).
+        if let Some(ei) = f.value_inst(end_val) {
+            if l.blocks.iter().any(|&lb| f.block_insts(lb).contains(&ei)) {
+                continue;
+            }
+        } else if l.blocks.iter().any(|&lb| f.block_params(lb).contains(&end_val)) {
+            continue;
+        }
+        // Inspect B: must be side-effect-free (pure + notrap non-volatile loads
+        // + pure single-instruction raw NEON calls), contain at least one V128 op,
+        // and have <= 55 instructions.
+        let b_insts = f.block_insts(b);
+        if b_insts.len() < 4 || b_insts.len() > 55 {
+            continue;
+        }
+        let mut has_v128 = false;
+        for &i in &b_insts[..b_insts.len() - 1] {
+            let d = f.inst(i);
+            let ok = match *d {
+                InstData::Load { flags, ty, .. } => {
+                    if ty == Type::V128 {
+                        has_v128 = true;
+                    }
+                    flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
+                }
+                InstData::Call { callee, .. } => {
+                    let is_raw_neon = callee.index() < cx.decls.funcs.len()
+                        && cx.decls.func(callee).name.starts_with("__whizzler_a64_raw_");
+                    if is_raw_neon {
+                        has_v128 = true;
+                    }
+                    is_raw_neon
+                }
+                _ => {
+                    if f.inst_results(i).any(|v| f.value_type(v) == Type::V128) {
+                        has_v128 = true;
+                    }
+                    d.is_pure()
+                }
+            };
+            if !ok {
+                continue 'l;
+            }
+        }
+        if !has_v128 {
+            continue;
+        }
+        // Extract (hit_val, hit_zero_continues, latch) from B's terminator.
+        let bt = *b_insts.last().unwrap();
+        let (hit_val, hit_zero_continues, latch) = match *f.inst(bt) {
+            InstData::Brif { cond, then_dest: td, else_dest: ed } => {
+                // One side must be a simple latch (empty args, jumps to H).
+                let t_latch = l.blocks.contains(&td.block) && td.args.is_empty() && is_simple_latch(f, td.block, h);
+                let e_latch = l.blocks.contains(&ed.block) && ed.args.is_empty() && is_simple_latch(f, ed.block, h);
+                if !(t_latch ^ e_latch) {
+                    continue;
+                }
+                let (latch, zero_cont) = if e_latch { (ed.block, true) } else { (td.block, false) };
+                let c_r = f.resolve(cond);
+                // If `cond` is `icmp eq/ne x, 0`, unwrap to `x` so we can OR `x` directly.
+                if let Some(InstData::Icmp { cc: icc @ (IntCC::Eq | IntCC::Ne), args: [a, b2] }) = f.value_inst_data(c_r).copied() {
+                    let ra = f.resolve(a);
+                    let rb = f.resolve(b2);
+                    if iconst_of(f, rb).is_some_and(|(_, k)| k == 0) {
+                        (ra, if icc == IntCC::Ne { zero_cont } else { !zero_cont }, latch)
+                    } else if iconst_of(f, ra).is_some_and(|(_, k)| k == 0) {
+                        (rb, if icc == IntCC::Ne { zero_cont } else { !zero_cont }, latch)
+                    } else {
+                        (c_r, zero_cont, latch)
+                    }
+                } else {
+                    (c_r, zero_cont, latch)
+                }
+            }
+            InstData::Jump { dest } => {
+                // 1-instruction Brif block C(m): `brif m, Verify, Latch`.
+                let cblk = dest.block;
+                let cparams = f.block_params(cblk);
+                let cinsts = f.block_insts(cblk);
+                if cparams.len() != 1 || cinsts.len() != 1 || dest.args.len != 1 {
+                    continue;
+                }
+                let InstData::Brif { cond, then_dest: td, else_dest: ed } = *f.inst(cinsts[0]) else { continue };
+                if f.resolve(cond) != cparams[0] {
+                    continue;
+                }
+                let t_latch = l.blocks.contains(&td.block) && td.args.is_empty() && is_simple_latch(f, td.block, h);
+                let e_latch = l.blocks.contains(&ed.block) && ed.args.is_empty() && is_simple_latch(f, ed.block, h);
+                if !(t_latch ^ e_latch) {
+                    continue;
+                }
+                let (latch, zero_cont) = if e_latch { (ed.block, true) } else { (td.block, false) };
+                (f.resolve(f.list(dest.args)[0]), zero_cont, latch)
+            }
+            _ => continue,
+        };
+        if !hit_zero_continues {
+            continue;
+        }
+        // Verify Latch advances `iv` by a constant step (1..=64).
+        let lt = f.terminator(latch).unwrap();
+        let InstData::Jump { dest: ldest } = *f.inst(lt) else { continue };
+        let back_iv = f.resolve(f.list(ldest.args)[iv]);
+        let Some(InstData::Binary { op: BinaryOp::Iadd, args: [ia, ib] }) = f.value_inst_data(back_iv).copied() else {
+            continue;
+        };
+        let step = if f.resolve(ia) == iv_val {
+            iconst_of(f, ib).map(|(_, k)| k)
+        } else if f.resolve(ib) == iv_val {
+            iconst_of(f, ia).map(|(_, k)| k)
+        } else {
+            None
+        };
+        let Some(step) = step.and_then(|k| u64::try_from(k).ok()).filter(|&k| (1..=64).contains(&k)) else {
+            continue;
+        };
+        let factor = if b_insts.len() <= 16 { 4 } else { 2 };
+        return Some(ScanPlan {
+            h,
+            b,
+            latch,
+            iv,
+            step,
+            end: end_val,
+            hit: hit_val,
+            hit_zero_continues,
+            factor,
+            loop_blocks: l.blocks.clone(),
+        });
+    }
+    None
+}
+
+fn is_simple_latch(f: &Function, blk: Block, h: Block) -> bool {
+    let insts = f.block_insts(blk);
+    if insts.is_empty() || insts.len() > 8 {
+        return false;
+    }
+    let Some(InstData::Jump { dest }) = insts.last().map(|&i| f.inst(i)) else { return false };
+    if dest.block != h {
+        return false;
+    }
+    insts[..insts.len() - 1].iter().all(|&i| f.inst(i).is_pure())
+}
+
+fn apply_scan_unroll(f: &mut Function, p: &ScanPlan) {
+    let h = p.h;
+    let hparams: SmallVec<[Value; 8]> = f.block_params(h).iter().copied().collect();
+    let h_body: Vec<Inst> = {
+        let ins = f.block_insts(h);
+        ins[..ins.len() - 1].to_vec()
+    };
+    let b_body: Vec<Inst> = {
+        let ins = f.block_insts(p.b);
+        ins[..ins.len() - 1].to_vec()
+    };
+    let l_body: Vec<Inst> = {
+        let ins = f.block_insts(p.latch);
+        ins[..ins.len() - 1].to_vec()
+    };
+    let lt = f.terminator(p.latch).unwrap();
+    let InstData::Jump { dest: ldest } = *f.inst(lt) else { unreachable!() };
+    let back: SmallVec<[Value; 8]> = f.list(ldest.args).iter().copied().collect();
+
+    let pre = f.create_block();
+    let uh = f.create_block();
+    let ub = f.create_block();
+
+    let mut pre_params: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut uh_params: SmallVec<[Value; 8]> = SmallVec::new();
+    for &hp in &hparams {
+        let t = f.value_type(hp);
+        pre_params.push(f.append_block_param(pre, t));
+        uh_params.push(f.append_block_param(uh, t));
+    }
+
+    // Pre: check `end >= (K - 1) * step` so `limit = end - (K - 1) * step` cannot underflow.
+    let span = (p.factor as u64 - 1) * p.step;
+    let (si, sv) = make_const(f, Type::I64, span as u128).unwrap();
+    f.append_inst(pre, si);
+    let (oki, okv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Uge, args: [p.end, sv] }, Type::I8);
+    f.append_inst(pre, oki);
+    let (limi, limv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Isub, args: [p.end, sv] }, Type::I64);
+    f.append_inst(pre, limi);
+    let to_uh = f.block_call(uh, &pre_params);
+    let to_h_pre = f.block_call(h, &pre_params);
+    let pre_br = f.make_inst(InstData::Brif { cond: okv, then_dest: to_uh, else_dest: to_h_pre }, &[]);
+    f.append_inst(pre, pre_br);
+
+    // U_H(uh_params...): if `p <= limit`, enter U_B; else finish in original H.
+    let (ci, cv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ule, args: [uh_params[p.iv], limv] }, Type::I8);
+    f.append_inst(uh, ci);
+    let to_ub = f.block_call(ub, &[]);
+    let to_h_uh = f.block_call(h, &uh_params);
+    let uh_br = f.make_inst(InstData::Brif { cond: cv, then_dest: to_ub, else_dest: to_h_uh }, &[]);
+    f.append_inst(uh, uh_br);
+
+    // U_B: clone B + Latch K times, OR-ing all `hit` values together.
+    let mut cur: SmallVec<[Value; 8]> = uh_params.clone();
+    let mut hits: SmallVec<[Value; 4]> = SmallVec::new();
+    for _ in 0..p.factor {
+        let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
+        for (&hp, &c) in hparams.iter().zip(&cur) {
+            vmap.insert(hp, c);
+        }
+        for &i in h_body.iter().chain(b_body.iter()).chain(l_body.iter()) {
+            let dd = *f.inst(i);
+            let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+            let ni = f.make_inst(dd, &tys);
+            f.copy_loc(i, ni);
+            let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
+            for (k, o) in olds.iter().enumerate() {
+                vmap.insert(*o, f.result(ni, k));
+            }
+            remap_inst(f, ni, &vmap);
+            f.append_inst(ub, ni);
+        }
+        hits.push(crate::unroll::remap_value(f, &vmap, p.hit));
+        cur = back.iter().map(|&v| crate::unroll::remap_value(f, &vmap, v)).collect();
+    }
+
+    let mut any_hit = hits[0];
+    let hit_ty = f.value_type(any_hit);
+    for &hj in &hits[1..] {
+        let (oi, ov) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Bor, args: [any_hit, hj] }, hit_ty);
+        f.append_inst(ub, oi);
+        any_hit = ov;
+    }
+    let _ = p.hit_zero_continues;
+    let to_h_hit = f.block_call(h, &uh_params);
+    let to_uh_next = f.block_call(uh, &cur);
+    let ub_br = f.make_inst(InstData::Brif { cond: any_hit, then_dest: to_h_hit, else_dest: to_uh_next }, &[]);
+    f.append_inst(ub, ub_br);
+
+    // Redirect all external entry edges to H -> Pre.
+    for &blk in &f.layout.clone() {
+        if p.loop_blocks.contains(&blk) || blk == pre || blk == uh || blk == ub {
+            continue;
+        }
+        let Some(t) = f.terminator(blk) else { continue };
+        for e in 0..num_edges(f, t) {
+            let bc = edge(f, t, e);
+            if bc.block == h {
+                let args: SmallVec<[Value; 8]> = f.list(bc.args).iter().copied().collect();
+                let nb = f.block_call(pre, &args);
+                *edge_mut(f, t, e) = nb;
+            }
+        }
+    }
+
+    // Place Pre, U_H, U_B directly before H.
+    let pos = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.insert(pos, ub);
+    f.layout.insert(pos, uh);
+    f.layout.insert(pos, pre);
 }
