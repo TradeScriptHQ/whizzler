@@ -34,7 +34,7 @@ enum State {
 /// Adds the facts; returns the number of parameters that gained one.
 pub fn run(m: &mut Module) -> usize {
     let nf = m.decls.funcs.len();
-    let ptr_ty = m.decls.ptr_ty();
+    let ptr_ty = m.decls.pointer_type();
     m.bodies.resize_with(nf, || None);
     // Candidate parameters: pointers of local functions whose address is
     // never taken, that the body never lets go.

@@ -39,7 +39,7 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     if let Some(r) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return r.clone();
     }
-    let r = run_assembler(triple, text).and_then(|o| extract(&o)).map(Arc::new);
+    let r = run_assembler(triple, text).and_then(|o| extract_assembled_text(&o)).map(Arc::new);
     CACHE.get_or_init(Default::default).lock().unwrap().insert(key, r.clone());
     r
 }
@@ -89,7 +89,7 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
     let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
     std::fs::write(&src, text).map_err(|_| "cannot write temporary assembly file")?;
-    let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
+    let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_c_compiler(triple, |v| std::env::var_os(v)));
     cmd.arg("-c").arg(&src).arg("-o").arg(&out);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let ok = cmd.status().map_err(|_| "no system assembler")?.success();
@@ -101,7 +101,7 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 /// One non-empty text section, no data, no symbol definitions, relocations only against undefined symbols.
-fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
+fn extract_assembled_text(obj: &[u8]) -> Result<Assembled, &'static str> {
     use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind, SymbolKind};
     let file = object::File::parse(obj).map_err(|_| "unreadable assembler output")?;
     let mut text = None;
@@ -163,7 +163,7 @@ fn names_register(body: &str, regs: &[&str]) -> bool {
     statements(body).iter().any(|s| tokens(s).any(|t| regs.contains(&t.trim_start_matches('$'))))
 }
 
-fn keyword(t: &str) -> bool {
+fn is_asm_keyword_or_reg(t: &str) -> bool {
     let t = t.trim_start_matches('$');
     let numbered = |p: &str, max: u32| t.strip_prefix(p).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < max);
     let gpr = |n: &str| n.strip_prefix('r').and_then(|n| n.trim_end_matches(['d', 'w', 'b']).parse::<u32>().ok()).is_some_and(|n| (8..16).contains(&n));
@@ -173,10 +173,10 @@ fn keyword(t: &str) -> bool {
 }
 
 /// An operand naming a symbol or local label (`sym`, `1f`, `.Lx`), as opposed to registers and numbers.
-fn symbolic(t: &str) -> bool {
+fn is_symbolic_operand(t: &str) -> bool {
     let t = t.trim_start_matches('$');
     let label = t.len() > 1 && t[..t.len() - 1].bytes().all(|b| b.is_ascii_digit()) && t.ends_with(['f', 'b']);
-    label || (t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') && t != "." && !keyword(t))
+    label || (t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') && t != "." && !is_asm_keyword_or_reg(t))
 }
 
 /// Strip leading `label:` prefixes from a trimmed assembly statement.
@@ -197,12 +197,12 @@ pub(super) fn reads_frame(body: &str) -> bool {
     names_register(body, &FRAME_POINTER) || names_register(body, &STACK_POINTER)
         || statements(body).iter().any(|s| {
             let s = strip_labels(s);
-            let rest: Vec<&str> = tokens(s).skip_while(|t| keyword(t)).skip(1).collect();
-            rest.iter().any(|t| matches!(*t, "rip" | "eip")) && !rest.iter().any(|t| symbolic(t))
+            let rest: Vec<&str> = tokens(s).skip_while(|t| is_asm_keyword_or_reg(t)).skip(1).collect();
+            rest.iter().any(|t| matches!(*t, "rip" | "eip")) && !rest.iter().any(|t| is_symbolic_operand(t))
         })
 }
 
-fn hex(code: &[u8]) -> String {
+fn encode_bytes_hex(code: &[u8]) -> String {
     code.iter().fold(String::with_capacity(code.len() * 2), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
@@ -251,7 +251,7 @@ pub(super) fn codegen<'tcx>(
             referenced.push(k);
         }
     }
-    let mut desc = format!("{PREFIX}{}", hex(&asm.code));
+    let mut desc = format!("{PREFIX}{}", encode_bytes_hex(&asm.code));
     let (mut params, mut args, mut rets, mut outs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, op) in operands.iter().enumerate() {
         let Op::Reg(r) = ops[i] else { continue };

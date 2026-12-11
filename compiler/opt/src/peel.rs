@@ -87,7 +87,7 @@ fn strip(f: &Function, v: Value) -> Value {
 /// load address in the loop).
 fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, usize, usize)> {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, _dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     analyze_in(f, cx, h, cfg, li)
 }
 
@@ -200,7 +200,7 @@ fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> 
 
 fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, _dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     let h = li.loops.iter().rev().map(|l| l.header).find(|&h| !tried.contains(&h) && analyze_in(f, cx, h, cfg, li).is_some())?;
     tried.push(h);
     let backup = f.clone();
@@ -248,7 +248,7 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
             crate::run_pass("dce", f, cx);
             ch |= crate::run_pass("cfg_simplify", f, cx);
             let ana = crate::util::analyses_dom(f);
-            let (cfg, dt) = (&ana.cfg, ana.dt());
+            let (cfg, dt) = (&ana.cfg, ana.dom_tree());
             if !dt.is_reachable(h) {
                 return Some(true);
             }

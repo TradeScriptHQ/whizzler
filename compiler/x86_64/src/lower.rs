@@ -166,19 +166,19 @@ fn unsupported<T>(s: impl Into<String>) -> R<T> {
 
 /// Operation size for values of type `ty` (32-bit for narrow types).
 #[inline]
-fn op_sz(ty: Type) -> Sz {
-    Sz::op(ty.bits())
+fn alu_size(ty: Type) -> Sz {
+    Sz::min_op_size(ty.bits())
 }
 /// Native size of `ty` (compares, tests, rotates, memory).
 #[inline]
-fn nat_sz(ty: Type) -> Sz {
+fn native_size(ty: Type) -> Sz {
     Sz::from_bits(ty.bits())
 }
-fn fsz(ty: Type) -> FSz {
+fn float_size(ty: Type) -> FSz {
     if ty == Type::F32 { FSz::S } else { FSz::D }
 }
 
-fn int_cc(cc: IntCC) -> Cc {
+fn int_cond_code(cc: IntCC) -> Cc {
     match cc {
         IntCC::Eq => Cc::E,
         IntCC::Ne => Cc::Ne,
@@ -596,12 +596,12 @@ impl<'a> Lower<'a> {
     }
 
     #[inline]
-    fn ty(&self, v: Value) -> Type {
+    fn value_type(&self, v: Value) -> Type {
         self.f.value_type(v)
     }
 
     /// The canonical virtual register of `v` (follows trunc aliases).
-    fn vreg(&mut self, v: Value) -> Reg {
+    fn value_vreg(&mut self, v: Value) -> Reg {
         let mut v = self.f.resolve(v);
         while self.c.alias[v.index()] != NONE {
             v = Value(self.c.alias[v.index()]);
@@ -610,7 +610,7 @@ impl<'a> Lower<'a> {
         if e != NONE {
             return Reg::vreg(VReg(e));
         }
-        let r = self.new_vreg(class_of(self.ty(v)));
+        let r = self.new_vreg(class_of(self.value_type(v)));
         self.c.vreg_of[v.index()] = r.as_vreg().unwrap().0;
         r
     }
@@ -618,7 +618,7 @@ impl<'a> Lower<'a> {
     /// Integer constant value of `v` (bit pattern masked to its type).
     fn iconst(&self, v: Value) -> Option<u64> {
         let v = self.f.resolve(v);
-        let ty = self.ty(v);
+        let ty = self.value_type(v);
         match self.f.value_inst_data(v)? {
             InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
             InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
@@ -629,9 +629,9 @@ impl<'a> Lower<'a> {
     /// `v` as a 32-bit immediate of an instruction working on `v`'s type:
     /// sign-extended for 64-bit operations, the (zero-extended) bit pattern
     /// for narrower ones.
-    fn imm(&self, v: Value) -> Option<i32> {
+    fn imm32_const(&self, v: Value) -> Option<i32> {
         let c = self.iconst(v)?;
-        let bits = self.ty(v).bits();
+        let bits = self.value_type(v).bits();
         if bits == 64 {
             let s = c as i64;
             (s == s as i32 as i64).then_some(s as i32)
@@ -652,22 +652,22 @@ impl<'a> Lower<'a> {
     }
 
     /// `v` in a register at the current point.
-    fn reg(&mut self, v: Value) -> Reg {
+    fn value_reg(&mut self, v: Value) -> Reg {
         let v = self.f.resolve(v);
         if self.is_cheap_const(v)
             && !self.is_hoisted(v)
             && self.f.value_inst(v).is_some_and(|d| self.c.inst_block[d.index()] == self.cur_block)
         {
             self.consume(v);
-            let ty = self.ty(v);
+            let ty = self.value_type(v);
             if ty.is_float() {
                 let Some(InstData::Fconst { bits, .. }) = self.f.value_inst_data(v).copied() else { unreachable!() };
                 let r = self.new_float();
-                self.emit(MInst::FConst { sz: fsz(ty), rd: r, bits });
+                self.emit(MInst::FConst { sz: float_size(ty), rd: r, bits });
                 return r;
             }
             let c = self.iconst(v).unwrap();
-            return self.load_const(op_sz(ty), c);
+            return self.load_const(alu_size(ty), c);
         }
         if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v) {
             self.consume(v);
@@ -675,7 +675,7 @@ impl<'a> Lower<'a> {
             self.stack_addr(r, slot, offset);
             return r;
         }
-        self.vreg(v)
+        self.value_vreg(v)
     }
 
     /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized
@@ -734,7 +734,7 @@ impl<'a> Lower<'a> {
     /// True if the 64-bit register of `v` is known to hold the zero-extended value.
     fn known_zext(&self, v: Value) -> bool {
         let v = self.f.resolve(v);
-        let ty = self.ty(v);
+        let ty = self.value_type(v);
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
@@ -757,30 +757,30 @@ impl<'a> Lower<'a> {
     }
 
     /// `v` (an int) zero- or sign-extended to 32 bits (`wide`: 64 bits).
-    fn ext(&mut self, v: Value, signed: bool, wide: bool) -> Reg {
-        let ty = self.ty(v);
+    fn extend_int(&mut self, v: Value, signed: bool, wide: bool) -> Reg {
+        let ty = self.value_type(v);
         let bits = ty.bits();
         let target = if wide { 64 } else { 32 };
         if bits >= target || (!signed && self.known_zext(v)) {
-            return self.reg(v);
+            return self.value_reg(v);
         }
         if let Some(c) = self.iconst(v) {
             let val = if signed { sext_bits(c, bits) as u64 } else { c };
             self.consume(v);
             return self.load_const(if wide { Sz::Q } else { Sz::L }, val);
         }
-        let rn = self.reg(v);
+        let rn = self.value_reg(v);
         let rd = self.new_int();
-        self.emit(MInst::Ext { signed, from: nat_sz(ty), to: if wide && signed { Sz::Q } else { Sz::L }, rd, rn });
+        self.emit(MInst::Ext { signed, from: native_size(ty), to: if wide && signed { Sz::Q } else { Sz::L }, rd, rn });
         rd
     }
     #[inline]
-    fn ext32(&mut self, v: Value, signed: bool) -> Reg {
-        self.ext(v, signed, false)
+    fn extend_to_32(&mut self, v: Value, signed: bool) -> Reg {
+        self.extend_int(v, signed, false)
     }
     #[inline]
-    fn ext64(&mut self, v: Value, signed: bool) -> Reg {
-        self.ext(v, signed, true)
+    fn extend_to_64(&mut self, v: Value, signed: bool) -> Reg {
+        self.extend_int(v, signed, true)
     }
 
     fn load_const(&mut self, sz: Sz, value: u64) -> Reg {
@@ -806,10 +806,10 @@ impl<'a> Lower<'a> {
     /// the real block when no edge block is needed, otherwise a new edge
     /// block holding the argument passing.
     fn edge_target(&mut self, bc: BlockCall) -> u32 {
-        self.edge_target_ex(bc, false)
+        self.edge_target_with_force(bc, false)
     }
 
-    fn edge_target_ex(&mut self, bc: BlockCall, force: bool) -> u32 {
+    fn edge_target_with_force(&mut self, bc: BlockCall, force: bool) -> u32 {
         if !force && bc.args.is_empty() && self.c.in_edges[bc.block.index()] == 1 {
             return self.mblock(bc.block);
         }
@@ -819,17 +819,17 @@ impl<'a> Lower<'a> {
         let a0 = self.c.args_pool.len() as u32;
         for k in 0..bc.args.len() {
             let a = self.f.list(bc.args)[k];
-            let r = self.reg(a);
+            let r = self.value_reg(a);
             self.c.args_pool.push(r.as_vreg().unwrap());
         }
         let a1 = self.c.args_pool.len() as u32;
         self.emit(MInst::Jump { target });
-        self.push_aux(id, (a0, a1));
+        self.finish_aux_block(id, (a0, a1));
         self.c.cur = saved;
         id
     }
 
-    fn dup_args(&mut self, bc: BlockCall) {
+    fn bump_edge_arg_uses(&mut self, bc: BlockCall) {
         for k in 0..bc.args.len() {
             let a = self.f.resolve(self.f.list(bc.args)[k]);
             self.c.uses[a.index()] += 1;
@@ -837,7 +837,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Finishes an auxiliary block whose code is in `cur`.
-    fn push_aux(&mut self, id: u32, args: (u32, u32)) {
+    fn finish_aux_block(&mut self, id: u32, args: (u32, u32)) {
         let start = self.c.aux_insts.len() as u32;
         let cur = std::mem::take(&mut self.c.cur);
         self.c.aux_insts.extend_from_slice(&cur);
@@ -954,7 +954,7 @@ impl<'a> Lower<'a> {
         if !is_entry {
             for k in 0..f.block_params(b).len() {
                 let p = f.block_params(b)[k];
-                let r = self.vreg(p);
+                let r = self.value_vreg(p);
                 self.c.params_pool.push(r.as_vreg().unwrap());
             }
         }
@@ -988,7 +988,7 @@ impl<'a> Lower<'a> {
         let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
         if win64 && let Some(count) = f.sig.variadic_from {
             for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
-                self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: preg_to_reg(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
         }
         let entry = f.entry_block().unwrap();
@@ -1009,11 +1009,11 @@ impl<'a> Lower<'a> {
                 if !used && sret.is_none() {
                     continue;
                 }
-                let ty = self.ty(p);
-                let rd = if used { self.vreg(p) } else { sret.unwrap() };
+                let ty = self.value_type(p);
+                let rd = if used { self.value_vreg(p) } else { sret.unwrap() };
                 if win64 && ty == Type::V128 {
                     let ptr = match l {
-                        ArgLoc::Reg(p) => rr(p),
+                        ArgLoc::Reg(p) => preg_to_reg(p),
                         ArgLoc::Stack(off) => {
                             let ptr = self.new_int();
                             self.emit(MInst::Load { op: LoadOp::Q64, rd: ptr, mem: AMode::InArg { off: off as i32 } });
@@ -1072,7 +1072,7 @@ impl<'a> Lower<'a> {
                 let a0 = self.c.args_pool.len() as u32;
                 for k in 0..dest.args.len() {
                     let a = f.list(dest.args)[k];
-                    let r = self.reg(a);
+                    let r = self.value_reg(a);
                     self.c.args_pool.push(r.as_vreg().unwrap());
                 }
                 let a1 = self.c.args_pool.len() as u32;
@@ -1145,12 +1145,12 @@ impl<'a> Lower<'a> {
                 let a0 = self.c.args_pool.len() as u32;
                 for k in 0..normal.args.len() {
                     let a = f.list(normal.args)[k];
-                    let r = self.reg(a);
+                    let r = self.value_reg(a);
                     self.c.args_pool.push(r.as_vreg().unwrap());
                 }
                 let a1 = self.c.args_pool.len() as u32;
                 self.emit(MInst::Jump { target });
-                self.push_aux(id, (a0, a1));
+                self.finish_aux_block(id, (a0, a1));
                 self.c.cur = saved;
                 self.c.invoke_call = Some(call);
                 // The normal edge of a call that only unwinds leads to
@@ -1181,18 +1181,18 @@ impl<'a> Lower<'a> {
                 let arg = vals[vi];
                 vi += 1;
                 let ty = match arg {
-                    RetArg::Value(v) => self.ty(v),
+                    RetArg::Value(v) => self.value_type(v),
                     RetArg::Reg(_, ty) => ty,
                 };
                 let ext = f.sig.returns[k].ext;
                 let narrow = ty.is_int() && ty.bits() < 32 && ext != ArgExt::None;
                 let signed = ext == ArgExt::Sext;
                 let r = match arg {
-                    RetArg::Value(v) if narrow => self.ext32(v, signed),
-                    RetArg::Value(v) => self.reg(v),
+                    RetArg::Value(v) if narrow => self.extend_to_32(v, signed),
+                    RetArg::Value(v) => self.value_reg(v),
                     RetArg::Reg(rn, _) if narrow => {
                         let rd = self.new_int();
-                        self.emit(MInst::Ext { signed, from: nat_sz(ty), to: Sz::L, rd, rn });
+                        self.emit(MInst::Ext { signed, from: native_size(ty), to: Sz::L, rd, rn });
                         rd
                     }
                     RetArg::Reg(r, _) => r,
@@ -1204,13 +1204,13 @@ impl<'a> Lower<'a> {
         if let Some(s) = self.c.sret
             && !uses.contains(RAX)
         {
-            moves.push((rr(RAX), s, Type::I64));
+            moves.push((preg_to_reg(RAX), s, Type::I64));
             uses.insert(RAX);
         }
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
-        let info = self.add_info(CallInfo { uses, ..Default::default() });
+        let info = self.push_call_info(CallInfo { uses, ..Default::default() });
         self.emit(MInst::Ret { info });
         Ok(())
     }
@@ -1289,7 +1289,7 @@ impl<'a> Lower<'a> {
         (abi.stack_size == home_size && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
     }
 
-    fn add_info(&mut self, ci: CallInfo) -> u32 {
+    fn push_call_info(&mut self, ci: CallInfo) -> u32 {
         self.c.call_infos.push(ci);
         if !self.f.locs.is_empty() {
             self.c.call_locs.resize(self.c.call_infos.len(), 0);
@@ -1339,14 +1339,14 @@ impl<'a> Lower<'a> {
     /// BT's imm8 even when the mask itself would need a MOVABS.
     fn masked_nonzero(&mut self, args: [Value; 2], mask: Inst, at: Inst) -> Cc {
         let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
-        let ty = self.ty(x);
+        let ty = self.value_type(x);
         if let Some(bits) = self.iconst(m) {
             let test = if bits <= 255 {
                 Some((Sz::B, bits as i32))
             } else if bits <= u64::from(u32::MAX) && ty.bits() >= 32 {
                 Some((Sz::L, bits as i32))
             } else {
-                self.imm(m).map(|imm| (nat_sz(ty), imm))
+                self.imm32_const(m).map(|imm| (native_size(ty), imm))
             };
             if let Some((sz, imm)) = test
                 && self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
@@ -1358,7 +1358,7 @@ impl<'a> Lower<'a> {
             }
             if bits.is_power_of_two() && bits > 255 {
                 self.consume(m);
-                let rn = self.reg(x);
+                let rn = self.value_reg(x);
                 let bit = bits.trailing_zeros() as u8;
                 if matches!(bit, 15 | 31 | 63) {
                     self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
@@ -1369,7 +1369,7 @@ impl<'a> Lower<'a> {
             }
             if let Some((sz, imm)) = test {
                 self.consume(m);
-                let rn = self.reg(x);
+                let rn = self.value_reg(x);
                 self.emit(MInst::TestImm { sz, rn, imm });
                 return Cc::Ne;
             }
@@ -1378,16 +1378,16 @@ impl<'a> Lower<'a> {
         if self.c.inst_color[mask.index()] == self.c.inst_color[at.index()] {
             for (reg, loaded) in [(x, m), (m, x)] {
                 if self.fusable(loaded, mask).is_some_and(|d| matches!(self.f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
-                    let rn = self.reg(reg);
+                    let rn = self.value_reg(reg);
                     let mem = self.mem_operand(loaded, mask, ty).unwrap();
-                    self.emit(MInst::TestMem { sz: nat_sz(ty), rn, mem });
+                    self.emit(MInst::TestMem { sz: native_size(ty), rn, mem });
                     return Cc::Ne;
                 }
             }
         }
-        let rn = self.reg(x);
-        let rm = self.reg(m);
-        self.emit(MInst::Test { sz: nat_sz(ty), rn, rm });
+        let rn = self.value_reg(x);
+        let rm = self.value_reg(m);
+        self.emit(MInst::Test { sz: native_size(ty), rn, rm });
         Cc::Ne
     }
 
@@ -1401,12 +1401,12 @@ impl<'a> Lower<'a> {
         if self.c.uses[old.index()] != 1 || self.c.fused[d.index()] {
             return None;
         }
-        let imm = self.imm(value)?;
+        let imm = self.imm32_const(value)?;
         let k = self.iconst(rhs)?;
         let sign = 1u64 << (ty.bits() - 1);
         let (op, flags) = match op {
             // old - k is zero exactly when old == k.
-            AtomicRmwOp::Sub if k == self.iconst(value)? && matches!(cc, IntCC::Eq | IntCC::Ne) => (AluOp::Sub, int_cc(cc)),
+            AtomicRmwOp::Sub if k == self.iconst(value)? && matches!(cc, IntCC::Eq | IntCC::Ne) => (AluOp::Sub, int_cond_code(cc)),
             // INC's signed LE means old + 1 <= 0. SF xor OF makes this
             // true exactly for negative old values, including wraparound.
             AtomicRmwOp::Add if imm == 1 => (AluOp::Add, match (cc, k) {
@@ -1427,7 +1427,7 @@ impl<'a> Lower<'a> {
         self.consume(rhs);
         self.consume(value);
         let mem = self.amode(addr, 0, d);
-        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: true });
+        self.emit(MInst::AluMemImm { sz: native_size(ty), op, mem, imm, locked: true });
         Some(flags)
     }
 
@@ -1436,7 +1436,7 @@ impl<'a> Lower<'a> {
     /// `x <s 0`, `x <=u MAX` and `x <u MIN` are `x >=s 0`. Returns the
     /// condition to read after `test x, x`.
     fn sign_bit_test(&self, cc: IntCC, bound: Value) -> Option<Cc> {
-        let bits = self.ty(bound).bits();
+        let bits = self.value_type(bound).bits();
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return None;
         }
@@ -1455,8 +1455,8 @@ impl<'a> Lower<'a> {
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
-        let ty = self.ty(a);
-        let sz = nat_sz(ty);
+        let ty = self.value_type(a);
+        let sz = native_size(ty);
         let (mut a, mut b, mut cc) = (a, b, cc);
         if self.iconst(a).is_some() && self.iconst(b).is_none() {
             std::mem::swap(&mut a, &mut b);
@@ -1477,7 +1477,7 @@ impl<'a> Lower<'a> {
             let set = self.masked_nonzero(args, d, at);
             return if cc == IntCC::Eq { set.invert() } else { set };
         }
-        if let Some(imm) = self.imm(b) {
+        if let Some(imm) = self.imm32_const(b) {
             self.consume(b);
             // cmp [mem], imm
             if let Some(u) = user
@@ -1489,15 +1489,15 @@ impl<'a> Lower<'a> {
                 self.fuse(d);
                 let mem = self.amode(addr, offset as i64, d);
                 self.emit(MInst::CmpMemImm { sz, mem, imm });
-                return int_cc(cc);
+                return int_cond_code(cc);
             }
-            let rn = self.reg(a);
+            let rn = self.value_reg(a);
             if imm == 0 {
                 self.emit(MInst::Test { sz, rn, rm: rn });
                 return match cc {
                     IntCC::Slt => Cc::S,
                     IntCC::Sge => Cc::Ns,
-                    _ => int_cc(cc),
+                    _ => int_cond_code(cc),
                 };
             }
             if let Some(sign) = self.sign_bit_test(cc, b) {
@@ -1505,13 +1505,13 @@ impl<'a> Lower<'a> {
                 return sign;
             }
             self.emit(MInst::CmpImm { sz, rn, imm });
-            return int_cc(cc);
+            return int_cond_code(cc);
         }
         // A 64-bit bound next to the sign bit has no immediate form:
         // `movabs r, i64::MAX; cmp x, r; ja` is `test x, x; js`.
         if let Some(sign) = self.sign_bit_test(cc, b) {
             self.consume(b);
-            let rn = self.reg(a);
+            let rn = self.value_reg(a);
             self.emit(MInst::Test { sz, rn, rm: rn });
             return sign;
         }
@@ -1524,25 +1524,25 @@ impl<'a> Lower<'a> {
                     && lty == ty
                     && same_color(self, d)
                 {
-                    let rn = self.reg(reg);
+                    let rn = self.value_reg(reg);
                     self.fuse(d);
                     let mem = self.amode(addr, offset as i64, d);
                     self.emit(MInst::CmpMem { sz, rn, mem });
-                    return int_cc(condition);
+                    return int_cond_code(condition);
                 }
             }
         }
-        let rn = self.reg(a);
-        let rm = self.reg(b);
+        let rn = self.value_reg(a);
+        let rm = self.value_reg(b);
         self.emit(MInst::Cmp { sz, rn, rm });
-        int_cc(cc)
+        int_cond_code(cc)
     }
 
     /// `ucomis` for `a cc b`; returns the condition.
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cc {
-        let sz = fsz(self.ty(a));
-        let ra = self.reg(a);
-        let rb = self.reg(b);
+        let sz = float_size(self.value_type(a));
+        let ra = self.value_reg(a);
+        let rb = self.value_reg(b);
         let (rn, rm, c) = match cc {
             FloatCC::Eq => (ra, rb, Cc::FEq),
             FloatCC::Ne => (ra, rb, Cc::FNe),
@@ -1585,7 +1585,7 @@ impl<'a> Lower<'a> {
             && !self.c.fused[d.index()]
         {
             match *self.f.inst(d) {
-                InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
+                InstData::Icmp { cc, args } if self.value_type(args[0]).bits() <= 64 => {
                     for a in args {
                         let a = self.f.resolve(a);
                         self.c.uses[a.index()] += 1;
@@ -1604,8 +1604,8 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
-        let sz = nat_sz(self.ty(cond));
-        let r = self.reg(cond);
+        let sz = native_size(self.value_type(cond));
+        let r = self.value_reg(cond);
         self.emit(MInst::Test { sz, rn: r, rm: r });
         Cc::Ne
     }

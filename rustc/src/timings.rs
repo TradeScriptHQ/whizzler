@@ -40,7 +40,7 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
-pub(crate) fn now_us() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
 }
 
@@ -58,7 +58,7 @@ pub(crate) fn backend_started(krate: &str) {
     }
     crate::backend::enable_phase_times();
     if let Ok(mut b) = BACKEND.lock() {
-        *b = Some((krate.to_string(), now_us(), crate::backend::phase_times()));
+        *b = Some((krate.to_string(), now_micros(), crate::backend::phase_times()));
     }
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn backend_started(krate: &str) {
 pub(crate) fn backend_done() {
     let Some((path, inv)) = config() else { return };
     let Some((krate, start, (opt0, codegen0))) = BACKEND.lock().ok().and_then(|b| b.clone()) else { return };
-    let end = now_us();
+    let end = now_micros();
     append(path, inv, &["phase", &krate, "backend", &start.to_string(), &end.to_string()]);
     let (opt, codegen) = crate::backend::phase_times();
     for (name, d) in [("opt", opt.saturating_sub(opt0)), ("codegen", codegen.saturating_sub(codegen0))] {
@@ -79,6 +79,6 @@ pub(crate) fn backend_done() {
 /// The link of `krate` ran from `start` until now.
 pub(crate) fn linked(krate: &str, start: u64) {
     if let Some((path, inv)) = config() {
-        append(path, inv, &["phase", krate, "link", &start.to_string(), &now_us().to_string()]);
+        append(path, inv, &["phase", krate, "link", &start.to_string(), &now_micros().to_string()]);
     }
 }

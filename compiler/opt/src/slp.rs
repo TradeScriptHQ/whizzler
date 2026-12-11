@@ -230,7 +230,7 @@ impl<'a> Graph<'a> {
         id
     }
 
-    fn own(&mut self, i: Inst, v: Value, id: u32, lane: u8) {
+    fn claim_inst_lane(&mut self, i: Inst, v: Value, id: u32, lane: u8) {
         self.owner.insert(i, id);
         self.lane_of.insert(v, (id, lane));
         self.log.push((None, Some(i), Some(v)));
@@ -340,7 +340,7 @@ impl<'a> Graph<'a> {
                         return None;
                     }
                     for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
-                        self.own(i, v, inner, k as u8);
+                        self.claim_inst_lane(i, v, inner, k as u8);
                     }
                     self.memo.insert(lanes.clone(), inner);
                     self.log.push((Some(lanes.clone()), None, None));
@@ -389,7 +389,7 @@ impl<'a> Graph<'a> {
                     let (va, vb) = (f.resolve(arg), f.resolve(arg1));
                     let id = self.leaf(lanes.clone(), NK::PairAdd(va, vb), ty);
                     for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
-                        self.own(i, v, id, k as u8);
+                        self.claim_inst_lane(i, v, id, k as u8);
                     }
                     Some(id)
                 }
@@ -416,7 +416,7 @@ impl<'a> Graph<'a> {
                     let flags = common.widened();
                     let id = self.leaf(lanes.clone(), NK::Load { flags, addr: f.resolve(addr), offset }, ty);
                     for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
-                        self.own(i, v, id, k as u8);
+                        self.claim_inst_lane(i, v, id, k as u8);
                     }
                     Some(id)
                 }
@@ -435,7 +435,7 @@ impl<'a> Graph<'a> {
             Node { nk: NK::Op(d0), lanes: lanes.clone(), ty, ops: ops.iter().copied().collect(), at: 0, hoist: false },
         );
         for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
-            self.own(i, v, id, k as u8);
+            self.claim_inst_lane(i, v, id, k as u8);
         }
         id
     }
@@ -821,25 +821,25 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                 v
             }
             NK::Splat(x) => {
-                let (i, v) = make1(f, InstData::Splat { shape, arg: *x }, Type::V128);
+                let (i, v) = make_single_result_inst(f, InstData::Splat { shape, arg: *x }, Type::V128);
                 put(&mut ins, &mut hoisted, n.at, n.hoist, i);
                 v
             }
             NK::Gather => {
-                let (i, mut v) = make1(f, InstData::Splat { shape, arg: n.lanes[0] }, Type::V128);
+                let (i, mut v) = make_single_result_inst(f, InstData::Splat { shape, arg: n.lanes[0] }, Type::V128);
                 put(&mut ins, &mut hoisted, n.at, n.hoist, i);
                 for (k, &x) in n.lanes.iter().enumerate().skip(1) {
                     if x == n.lanes[0] {
                         continue;
                     }
-                    let (i, nv) = make1(f, InstData::InsertLane { shape, lane: k as u8, args: [v, x] }, Type::V128);
+                    let (i, nv) = make_single_result_inst(f, InstData::InsertLane { shape, lane: k as u8, args: [v, x] }, Type::V128);
                     put(&mut ins, &mut hoisted, n.at, n.hoist, i);
                     v = nv;
                 }
                 v
             }
             NK::Load { flags, addr, offset } => {
-                let (i, v) = make1(f, InstData::Load { ty: Type::V128, flags: *flags, addr: *addr, offset: *offset }, Type::V128);
+                let (i, v) = make_single_result_inst(f, InstData::Load { ty: Type::V128, flags: *flags, addr: *addr, offset: *offset }, Type::V128);
                 put(&mut ins, &mut hoisted, n.at, false, i);
                 v
             }
@@ -848,9 +848,9 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                 // three into one pairwise add where they have one.
                 let lo: [u8; 16] = std::array::from_fn(|k| if k < 8 { k as u8 } else { 8 + k as u8 });
                 let hi: [u8; 16] = std::array::from_fn(|k| if k < 8 { 8 + k as u8 } else { 16 + k as u8 });
-                let (i0, z1) = make1(f, InstData::Shuffle { args: [*a, *b], idx: lo }, Type::V128);
-                let (i1, z2) = make1(f, InstData::Shuffle { args: [*a, *b], idx: hi }, Type::V128);
-                let (i2, v) = make1(f, InstData::VBinary { op: BinaryOp::Fadd, shape, args: [z1, z2] }, Type::V128);
+                let (i0, z1) = make_single_result_inst(f, InstData::Shuffle { args: [*a, *b], idx: lo }, Type::V128);
+                let (i1, z2) = make_single_result_inst(f, InstData::Shuffle { args: [*a, *b], idx: hi }, Type::V128);
+                let (i2, v) = make_single_result_inst(f, InstData::VBinary { op: BinaryOp::Fadd, shape, args: [z1, z2] }, Type::V128);
                 for i in [i0, i1, i2] {
                     put(&mut ins, &mut hoisted, n.at, false, i);
                 }
@@ -863,7 +863,7 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                     InstData::Unary { op, ty: rt, .. } => InstData::VUnary { op, shape: VecShape::from_lane(rt).unwrap(), arg: a(0) },
                     _ => unreachable!(),
                 };
-                let (i, v) = make1(f, d, Type::V128);
+                let (i, v) = make_single_result_inst(f, d, Type::V128);
                 put(&mut ins, &mut hoisted, n.at, false, i);
                 v
             }
@@ -888,7 +888,7 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
             Root::Horizontal { inst, op, node } => {
                 let n = &nodes[node as usize];
                 let shape = VecShape::from_lane(n.ty).unwrap();
-                let (ri, rv) = make1(f, InstData::VReduce { op, shape, arg: vecs[node as usize] }, n.ty);
+                let (ri, rv) = make_single_result_inst(f, InstData::VReduce { op, shape, arg: vecs[node as usize] }, n.ty);
                 let at = g.pos[&inst];
                 put(&mut ins, &mut hoisted, at, false, ri);
                 let r = f.first_result(inst);
@@ -904,7 +904,7 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
         let (id, lane) = g.lane_of[v];
         let ty = f.value_type(*v);
         let shape = VecShape::from_lane(ty).unwrap();
-        let (ei, ev) = make1(f, InstData::ExtractLane { shape, lane, arg: vecs[id as usize] }, ty);
+        let (ei, ev) = make_single_result_inst(f, InstData::ExtractLane { shape, lane, arg: vecs[id as usize] }, ty);
         match place {
             ExtractAt::Node => put(&mut ins, &mut hoisted, nodes[id as usize].at, false, ei),
             ExtractAt::Header => head_ins.push(ei),
@@ -1025,7 +1025,7 @@ fn slp_stores(f: &mut Function) -> bool {
                 if base == Base::Unknown {
                     continue;
                 }
-                let key = (base, VecShape::from_lane(ty).unwrap().as_int().lane_ty());
+                let key = (base, VecShape::from_lane(ty).unwrap().as_int().lane_type());
                 let k = *gidx.entry(key).or_insert_with(|| {
                     groups.push((key, Vec::new()));
                     groups.len() - 1
@@ -1735,12 +1735,12 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
             let shape = VecShape::from_lane(ty).unwrap();
             let x0 = f.resolve(init[bd[0]]);
             let x0 = as_type(f, &mut new_insts, x0, ty);
-            let (i0, mut v) = make1(f, InstData::Splat { shape, arg: x0 }, Type::V128);
+            let (i0, mut v) = make_single_result_inst(f, InstData::Splat { shape, arg: x0 }, Type::V128);
             new_insts.push(i0);
             for (j, &pi) in bd.iter().enumerate().skip(1) {
                 let x = f.resolve(init[pi]);
                 let x = as_type(f, &mut new_insts, x, ty);
-                let (ii, nv) = make1(f, InstData::InsertLane { shape, lane: j as u8, args: [v, x] }, Type::V128);
+                let (ii, nv) = make_single_result_inst(f, InstData::InsertLane { shape, lane: j as u8, args: [v, x] }, Type::V128);
                 new_insts.push(ii);
                 v = nv;
             }
@@ -1765,7 +1765,7 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
     if f.value_type(v) == ty {
         return v;
     }
-    let (i, r) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
+    let (i, r) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
     out.push(i);
     r
 }

@@ -283,7 +283,7 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     let mut order: Vec<_> = cgus.iter().collect();
     order.sort_by_key(|cgu| std::cmp::Reverse(cgu.size_estimate()));
     let names: Vec<Symbol> = order.iter().map(|cgu| cgu.name()).collect();
-    let lowered: Vec<(Symbol, IntoDynSyncSend<WhizzlerModule>)> = par_map(names, |name| (name, IntoDynSyncSend(codegen_cgu(tcx, name))));
+    let lowered: Vec<(Symbol, IntoDynSyncSend<WhizzlerModule>)> = par_map(names, |name| (name, IntoDynSyncSend(codegen_unit(tcx, name))));
     if crate::env_flag("WHIZZLER_TIME") {
         eprintln!("[whizzler] lowered {} CGUs ahead in {:?}", lowered.len(), t0.elapsed());
     }
@@ -482,7 +482,7 @@ pub(crate) fn linkage_for(linkage: RLinkage, visibility: Visibility, is_compiler
     }
 }
 
-fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> WhizzlerModule {
+fn codegen_unit(tcx: TyCtxt<'_>, cgu_name: Symbol) -> WhizzlerModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
     let mut mcx = ModuleCx::new(tcx);
@@ -605,7 +605,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> WhizzlerModule {
 /// so per-function `body_cache` snapshots remain findable across edits that
 /// change the crate hash. Soundness is preserved because every restored
 /// function is verified against its full cryptographic `blake3` key.
-fn body_cache_cgu_name(name: &str) -> std::borrow::Cow<'_, str> {
+fn body_cache_unit_name(name: &str) -> std::borrow::Cow<'_, str> {
     if let Some((prefix, rest)) = name.split_once('.')
         && let Some((hash, suffix)) = rest.split_once('-')
         && hash.len() == 16
@@ -627,7 +627,7 @@ fn level_number(l: crate::backend::OptLevel) -> u8 {
 
 /// Whether a library's module is written for the whole-program mode before
 /// the optimizer runs (see `whole_program`).
-fn lto_raw(module: &WhizzlerModule) -> bool {
+fn emit_unoptimized_for_lto(module: &WhizzlerModule) -> bool {
     matches!(module.opts.opt_level, crate::backend::OptLevel::O0) || crate::env_flag("WHIZZLER_LTO_RAW")
 }
 
@@ -649,7 +649,7 @@ fn whole_program_cache(module: &WhizzlerModule, name: &str) -> Option<(PathBuf, 
     let id = std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?;
     let lto = std::env::var_os("WHIZZLER_LTO").unwrap_or_default();
     let key = whole_program_key(module, name, id.as_encoded_bytes(), lto.as_encoded_bytes())?;
-    let found = crate::lto::cache_paths(&deps, &key, crate::lto::hint());
+    let found = crate::lto::cache_paths(&deps, &key, crate::lto::cache_generation_hint());
     if crate::env_flag("WHIZZLER_TIME") {
         eprintln!("[whizzler] {name}: whole-program key in {:?}", t.elapsed());
     }
@@ -698,7 +698,7 @@ struct MergedModules {
 static MERGED: std::sync::Mutex<MergedModules> = std::sync::Mutex::new(MergedModules { paths: Vec::new(), helpers: Vec::new() });
 
 /// The modules (`.whizzler-lto` paths) of [`MERGED`].
-pub(crate) fn merged() -> Vec<PathBuf> {
+pub(crate) fn merged_lto_module_paths() -> Vec<PathBuf> {
     MERGED.lock().unwrap().paths.clone()
 }
 
@@ -834,8 +834,8 @@ fn whole_program(module: &mut WhizzlerModule, name: &str, cache: &mut Option<(Pa
         // run, or (`WHIZZLER_LTO_RAW=1`) to compare with the executable doing
         // all of the work.
         crate::lto::Role::Write(path) => {
-            if lto_raw(module) {
-                crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
+            if emit_unoptimized_for_lto(module) {
+                crate::lto::write_sidecar_module(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
                 if crate::env_flag("WHIZZLER_TIME") {
                     eprintln!("[whizzler] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
                 }
@@ -1025,7 +1025,7 @@ fn is_cross(triple: &str) -> bool {
 /// The C compiler configured for `triple`, in the order of the `cc` crate:
 /// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
 /// then `CC`.
-pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+pub(crate) fn target_c_compiler(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
     var(&format!("CC_{triple}"))
         .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
         .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
@@ -1058,7 +1058,7 @@ fn cross_assembler(triple: &str) -> Option<(OsString, bool)> {
 
 /// The CGUs of the crate linked into one module (rustc's local ThinLTO,
 /// `-C lto`), named after the first CGU in name order.
-fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, WhizzlerModule)>) -> (String, WhizzlerModule) {
+fn link_codegen_units(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, WhizzlerModule)>) -> (String, WhizzlerModule) {
     let t0 = Instant::now();
     let mut parts = Vec::new();
     let mut opts = None;
@@ -1161,7 +1161,7 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu(extension, name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = assembler_command(triple, target_cc(triple, |v| std::env::var_os(v)));
+    let mut cmd = assembler_command(triple, target_c_compiler(triple, |v| std::env::var_os(v)));
     let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
         .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
     if !out.status.success() {
@@ -1282,8 +1282,8 @@ fn emit_module(
     let asm_object = assemble_text(output_filenames, &name, &module)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
-    let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
-    let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
+    let stub = crate::lto::deferred_stub_marker().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
+    let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !emit_unoptimized_for_lto(&module);
     let mut library = match module.lto {
         crate::lto::Role::Write(path) if hooked && !module.dump_ir => {
             crate::lto::library::Entry::for_module(
@@ -1330,7 +1330,7 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
-        let cache_cgu = body_cache_cgu_name(&name);
+        let cache_cgu = body_cache_unit_name(&name);
         let body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
             let mut key = crate::lto::Key::new();
             key.field(std::env::var_os("__WHIZZLER_LTO_CACHE_ID")?.as_encoded_bytes());
@@ -1428,7 +1428,7 @@ impl ExtraBackendMethods for WhizzlerDriver {
             tcx,
             || {
                 let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
-                let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
+                let m = ahead.unwrap_or_else(|| codegen_unit(tcx, cgu_name));
                 ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
             },
             Some(rustc_middle::dep_graph::hash_result),
@@ -1453,7 +1453,7 @@ fn run_thin_lto_impl(
         };
         (name, buf.0.into_inner().unwrap().expect("module taken twice"))
     }).collect();
-    let (name, fm) = link_cgus(dcx, inputs);
+    let (name, fm) = link_codegen_units(dcx, inputs);
     let merged = WhizzlerBuffer(std::sync::Mutex::new(Some(fm)));
     let name = std::ffi::CString::new(name).unwrap();
     let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
@@ -1496,7 +1496,7 @@ impl WriteBackendMethods for WhizzlerDriver {
             FatLtoInput::InMemory(m) => (m.name, m.module_llvm),
             FatLtoInput::Serialized { .. } => dcx.fatal("rustc_codegen_whizzler: cached LTO modules are not supported"),
         }).collect();
-        let (name, module) = link_cgus(dcx, inputs);
+        let (name, module) = link_codegen_units(dcx, inputs);
         emit_module(&cgcx.output_filenames, cgcx.save_temps, &sess.prof, module, ModuleKind::Regular, name)
             .unwrap_or_else(|err| dcx.fatal(err))
     }

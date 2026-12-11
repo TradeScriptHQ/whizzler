@@ -43,7 +43,7 @@ fn lanes<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Lanes<'tcx> {
     let ir = match layout.backend_repr {
         BackendRepr::Scalar(_) if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
             && matches!(lane_ty.kind(), ty::Float(ty::FloatTy::F16)) => Type::I16,
-        BackendRepr::Scalar(s) => fx.scalar_ty(s),
+        BackendRepr::Scalar(s) => fx.scalar_type(s),
         _ => panic!("non-scalar SIMD lane"),
     };
     Lanes { count, layout, ty: ir }
@@ -63,7 +63,7 @@ fn write_lane(fx: &mut FunctionCx<'_, '_, '_>, base: Pointer, l: &Lanes<'_>, i: 
     p.store(fx, v, MemFlags::default())
 }
 
-fn mem<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Pointer {
+fn value_stack_pointer<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Pointer {
     v.force_stack(fx).0
 }
 
@@ -74,7 +74,7 @@ struct Dest<'tcx> {
     ptr: Pointer,
 }
 
-fn dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>) -> Dest<'tcx> {
+fn prepare_simd_dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>) -> Dest<'tcx> {
     match ret.try_to_ptr() {
         Some(ptr) => Dest { ret, tmp: None, ptr },
         None => {
@@ -84,7 +84,7 @@ fn dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>) -> Dest<'tcx
     }
 }
 
-fn finish_dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: Dest<'tcx>) {
+fn commit_simd_dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: Dest<'tcx>) {
     if let Some(tmp) = d.tmp {
         let v = tmp.to_cvalue(fx);
         d.ret.write_cvalue(fx, v);
@@ -191,7 +191,7 @@ struct VecTy {
     signed: bool,
 }
 
-fn vec_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+fn simd_v128_type<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
     if !ty.is_simd() {
         return None;
     }
@@ -205,12 +205,12 @@ fn vec_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
         return None;
     }
     let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
-    let shape = VecShape::from_lane(fx.scalar_ty(s))?;
+    let shape = VecShape::from_lane(fx.scalar_type(s))?;
     Some(VecTy { shape, count, bytes, signed: is_signed(lane_ty) })
 }
 
 /// The vector as a `v128` (8-byte vectors are duplicated into both halves).
-fn load_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, vt: VecTy) -> Value {
+fn load_simd_v128<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, vt: VecTy) -> Value {
     let s = v.load_scalar(fx);
     if vt.bytes == 16 {
         return s;
@@ -219,7 +219,7 @@ fn load_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, vt: VecTy) -
     fx.bcx.splat(VecShape::F64x2, d)
 }
 
-fn store_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value, vt: VecTy) {
+fn store_simd_v128<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value, vt: VecTy) {
     let s = if vt.bytes == 16 { v } else { fx.bcx.extract_lane(VecShape::F64x2, v, 0) };
     ret.write_cvalue(fx, CValue::by_val(s, ret.layout()));
 }
@@ -252,7 +252,7 @@ fn log_emulated<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, name: &str, args: &[Spanned
 /// A SIMD type of several times 16 bytes (AVX2, AVX-512 and wide portable
 /// vectors, up to 64 chunks) whose 16-byte chunks each map onto a `v128`:
 /// the type of a chunk and the number of chunks.
-fn wide_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, u64)> {
+fn wide_simd_chunk_type<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, u64)> {
     if !ty.is_simd() {
         return None;
     }
@@ -266,23 +266,23 @@ fn wide_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, 
         return None;
     }
     let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
-    let shape = VecShape::from_lane(fx.scalar_ty(s))?;
+    let shape = VecShape::from_lane(fx.scalar_type(s))?;
     let chunks = bytes / 16;
     Some((VecTy { shape, count: count / chunks, bytes: 16, signed: is_signed(lane_ty) }, chunks))
 }
 
 /// The 16-byte chunks of a wide vector, each as a `v128`.
 fn load_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, chunks: u64) -> Vec<Value> {
-    let p = mem(fx, v);
+    let p = value_stack_pointer(fx, v);
     (0..chunks).map(|h| p.offset_i64(fx, 16 * h as i64).load(fx, Type::V128, MemFlags::default())).collect()
 }
 
 fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals: &[Value]) {
-    let d = dest(fx, ret);
+    let d = prepare_simd_dest(fx, ret);
     for (h, &v) in vals.iter().enumerate() {
         d.ptr.offset_i64(fx, 16 * h as i64).store(fx, v, MemFlags::default());
     }
-    finish_dest(fx, d);
+    commit_simd_dest(fx, d);
 }
 
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -340,7 +340,7 @@ fn saturating_ops(bcx: &mut whizzler_ir::builder::FunctionBuilder<'_>, shape: Ve
             let zero = bcx.vconst(0);
             let of = bcx.vicmp(IntCC::Slt, shape, of, zero);
             let negative = bcx.vicmp(IntCC::Slt, shape, r, zero);
-            let lane = shape.lane_ty();
+            let lane = shape.lane_type();
             let min = bcx.iconst(lane, 1i64 << (lane.bits() - 1));
             let min = bcx.splat(shape, min);
             let sat = bcx.vbinary(Bxor, shape, negative, min);
@@ -416,7 +416,7 @@ fn try_wide_vector_intrinsic<'tcx>(
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
-            let (Some((vt, k)), Some((rt, rk))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, ret_ty)) else { return false };
+            let (Some((vt, k)), Some((rt, rk))) = (wide_simd_chunk_type(fx, arg_ty(fx, 0)), wide_simd_chunk_type(fx, ret_ty)) else { return false };
             if rk != k || rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
                 return false;
             }
@@ -458,8 +458,8 @@ fn try_wide_vector_intrinsic<'tcx>(
             store_chunks(fx, ret, &m);
         }
         "simd_add" | "simd_sub" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
-            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
-            if wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k)) || wide_ty(fx, ret_ty) != Some((vt, k)) {
+            let Some((vt, k)) = wide_simd_chunk_type(fx, arg_ty(fx, 0)) else { return false };
+            if wide_simd_chunk_type(fx, arg_ty(fx, 1)) != Some((vt, k)) || wide_simd_chunk_type(fx, ret_ty) != Some((vt, k)) {
                 return false;
             }
             let bop = match (n, vt.shape.is_float()) {
@@ -493,7 +493,7 @@ fn try_wide_vector_intrinsic<'tcx>(
             store_chunks(fx, ret, &v);
         }
         "simd_saturating_add" | "simd_saturating_sub" => {
-            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some((vt, k)) = wide_simd_chunk_type(fx, arg_ty(fx, 0)) else { return false };
             let Some(sat) = saturating(fx, n, vt) else { return false };
             let (x, y) = (op(fx, 0), op(fx, 1));
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
@@ -501,7 +501,7 @@ fn try_wide_vector_intrinsic<'tcx>(
             store_chunks(fx, ret, &v);
         }
         "simd_fma" => {
-            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some((vt, k)) = wide_simd_chunk_type(fx, arg_ty(fx, 0)) else { return false };
             if !vt.shape.is_float() || !is_aarch64(fx) {
                 return false;
             }
@@ -516,7 +516,7 @@ fn try_wide_vector_intrinsic<'tcx>(
             // (`_mm256_alignr_epi8`, `_mm256_permute2x128_si256`, wide
             // portable-SIMD swizzles).
             let chunks = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
-                wide_ty(fx, ty).or_else(|| vec_ty(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
+                wide_simd_chunk_type(fx, ty).or_else(|| simd_v128_type(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
             };
             let (Some((vt, k)), Some((rt, rk))) = (chunks(fx, arg_ty(fx, 0)), chunks(fx, ret_ty)) else { return false };
             if (k < 2 && rk < 2) || rt.shape != vt.shape || chunks(fx, arg_ty(fx, 1)) != Some((vt, k)) {
@@ -561,7 +561,7 @@ fn try_wide_vector_intrinsic<'tcx>(
             store_chunks(fx, ret, &v);
         }
         "simd_splat" => {
-            let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
+            let Some((rt, k)) = wide_simd_chunk_type(fx, ret_ty) else { return false };
             let x = op(fx, 0);
             let e = x.load_scalar(fx);
             let v = fx.bcx.splat(rt.shape, e);
@@ -569,9 +569,9 @@ fn try_wide_vector_intrinsic<'tcx>(
         }
         "simd_bitmask" => {
             // The chunks' masks, each above the one before.
-            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some((vt, k)) = wide_simd_chunk_type(fx, arg_ty(fx, 0)) else { return false };
             let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
-            let rty = fx.scalar_ty(s);
+            let rty = fx.scalar_type(s);
             if !rty.is_int() || (rty.bits() as u64) < vt.count * k {
                 return false;
             }
@@ -633,12 +633,12 @@ fn try_vector_intrinsic<'tcx>(
     };
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
-            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            let (Some(vt), Some(rt)) = (simd_v128_type(fx, arg_ty(fx, 0)), simd_v128_type(fx, ret_ty)) else { return false };
             if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
                 return false;
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let m = if vt.shape.is_float() {
                 let cc = match n {
                     "simd_eq" => FloatCC::Eq,
@@ -664,56 +664,56 @@ fn try_vector_intrinsic<'tcx>(
                 };
                 fx.bcx.vicmp(cc, vt.shape, a, b)
             };
-            store_v(fx, ret, m, rt);
+            store_simd_v128(fx, ret, m, rt);
         }
         "simd_bitmask" => {
             // A full 16-byte vector and an integer result: one `vbitmask`
             // (`pmovmskb`, `movmskps`, `movmskpd` on x86-64).
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
-            let rty = fx.scalar_ty(s);
+            let rty = fx.scalar_type(s);
             if vt.bytes != 16 || !rty.is_int() {
                 return false;
             }
             let x = op(fx, 0);
-            let v = load_v(fx, x, vt);
+            let v = load_simd_v128(fx, x, vt);
             let m = fx.bcx.vbitmask(vt.shape, v);
             let m = fx.bcx.int_cast(m, rty, false);
             ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
         }
         "simd_saturating_add" | "simd_saturating_sub" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let Some(sat) = saturating(fx, n, vt) else { return false };
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let v = sat(fx, a, b);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_fma" if is_aarch64(fx) => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             if !vt.shape.is_float() {
                 return false;
             }
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-            let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
+            let (a, b, c) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt), load_simd_v128(fx, z, vt));
             let v = fused_multiply_add(fx, vt.shape, a, b, c);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_relaxed_fma" => {
             // Fusing is optional for the relaxed form; mul + add is a valid result.
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             if !vt.shape.is_float() {
                 return false;
             }
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-            let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
+            let (a, b, c) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt), load_simd_v128(fx, z, vt));
             let m = fx.bcx.vbinary(BinaryOp::Fmul, vt.shape, a, b);
             let v = fx.bcx.vbinary(BinaryOp::Fadd, vt.shape, m, c);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_shl" | "simd_shr" | "simd_and" | "simd_or"
         | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let bop = if vt.shape.is_float() {
                 match n {
                     "simd_add" => BinaryOp::Fadd,
@@ -739,13 +739,13 @@ fn try_vector_intrinsic<'tcx>(
                 }
             };
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let v = fx.bcx.vbinary(bop, vt.shape, a, b);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_round" | "simd_trunc"
         | "simd_round_ties_even" | "simd_ctpop" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let uop = match (n, vt.shape.is_float()) {
                 ("simd_neg", true) => UnaryOp::Fneg,
                 ("simd_neg", false) => UnaryOp::Ineg,
@@ -760,12 +760,12 @@ fn try_vector_intrinsic<'tcx>(
                 _ => return false,
             };
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let v = fx.bcx.vunary(uop, vt.shape, a);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_cast" | "simd_as" => {
-            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            let (Some(vt), Some(rt)) = (simd_v128_type(fx, arg_ty(fx, 0)), simd_v128_type(fx, ret_ty)) else { return false };
             if rt.count == vt.count
                 && !vt.shape.is_float()
                 && !rt.shape.is_float()
@@ -782,9 +782,9 @@ fn try_vector_intrinsic<'tcx>(
                     idx[i as usize] = (lane * sb + byte) % 16 + if i >= 8 { 16 } else { 0 };
                 }
                 let x = op(fx, 0);
-                let a = load_v(fx, x, vt);
+                let a = load_simd_v128(fx, x, vt);
                 let v = fx.bcx.shuffle(a, a, idx);
-                store_v(fx, ret, v, rt);
+                store_simd_v128(fx, ret, v, rt);
                 return true;
             }
             if rt.count == vt.count
@@ -804,17 +804,17 @@ fn try_vector_intrinsic<'tcx>(
                     idx[i as usize] = if byte < lb { lane * lb + byte } else { 16 + lane * lb + byte - lb };
                 }
                 let x = op(fx, 0);
-                let a = load_v(fx, x, vt);
+                let a = load_simd_v128(fx, x, vt);
                 let v = if vt.signed {
                     let d = fx.bcx.shuffle(a, a, idx);
-                    let k = fx.bcx.iconst(rt.shape.lane_ty(), vt.shape.lane_bits() as i64);
+                    let k = fx.bcx.iconst(rt.shape.lane_type(), vt.shape.lane_bits() as i64);
                     let k = fx.bcx.splat(rt.shape, k);
                     fx.bcx.vbinary(BinaryOp::Sshr, rt.shape, d, k)
                 } else {
                     let z = fx.bcx.vconst(0);
                     fx.bcx.shuffle(a, z, idx)
                 };
-                store_v(fx, ret, v, rt);
+                store_simd_v128(fx, ret, v, rt);
                 return true;
             }
             if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() {
@@ -832,50 +832,50 @@ fn try_vector_intrinsic<'tcx>(
                 }
             };
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let v = match conv {
                 Some(u) => fx.bcx.vunary(u, rt.shape, a),
                 None => a,
             };
-            store_v(fx, ret, v, rt);
+            store_simd_v128(fx, ret, v, rt);
         }
         "simd_extract" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let v = fx.bcx.extract_lane(vt.shape, a, lane);
             ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
         }
         "simd_insert" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
             let (x, e) = (op(fx, 0), op(fx, 2));
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let e = e.load_scalar(fx);
             let v = fx.bcx.insert_lane(vt.shape, a, lane, e);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_splat" => {
-            let Some(rt) = vec_ty(fx, ret_ty) else { return false };
+            let Some(rt) = simd_v128_type(fx, ret_ty) else { return false };
             let x = op(fx, 0);
             let e = x.load_scalar(fx);
             let v = fx.bcx.splat(rt.shape, e);
-            store_v(fx, ret, v, rt);
+            store_simd_v128(fx, ret, v, rt);
         }
         "simd_select" => {
-            let (Some(mt), Some(vt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, arg_ty(fx, 1))) else { return false };
+            let (Some(mt), Some(vt)) = (simd_v128_type(fx, arg_ty(fx, 0)), simd_v128_type(fx, arg_ty(fx, 1))) else { return false };
             if mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() {
                 return false;
             }
             // Mask lanes are all ones or all zeros (UB otherwise), so a bitwise select is exact.
             let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
-            let (m, a, b) = (load_v(fx, m, mt), load_v(fx, x, vt), load_v(fx, y, vt));
+            let (m, a, b) = (load_simd_v128(fx, m, mt), load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let v = fx.bcx.vselect(m, a, b);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         "simd_shuffle" => {
-            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            let (Some(vt), Some(rt)) = (simd_v128_type(fx, arg_ty(fx, 0)), simd_v128_type(fx, ret_ty)) else { return false };
             if rt.shape != vt.shape {
                 return false;
             }
@@ -896,13 +896,13 @@ fn try_vector_intrinsic<'tcx>(
                 hi.copy_from_slice(lo);
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let v = fx.bcx.shuffle(a, b, idx);
-            store_v(fx, ret, v, rt);
+            store_simd_v128(fx, ret, v, rt);
         }
         "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max"
         | "simd_reduce_any" | "simd_reduce_all" => {
-            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
             // The high half of an 8-byte vector is a copy of the low half:
             // neutral for min/max/any/all, not for add.
             let float = vt.shape.is_float();
@@ -936,14 +936,14 @@ fn try_vector_intrinsic<'tcx>(
                 _ => return false,
             };
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let mut r = fx.bcx.vreduce(rop, shape, a);
             if n == "simd_reduce_add_ordered" {
                 let init = op(fx, 1).load_scalar(fx);
                 r = fx.bcx.binary(BinaryOp::Iadd, init, r);
             }
             if n == "simd_reduce_any" || n == "simd_reduce_all" {
-                let z = fx.bcx.iconst(shape.lane_ty(), 0);
+                let z = fx.bcx.iconst(shape.lane_type(), 0);
                 r = fx.bcx.icmp(IntCC::Ne, r, z);
             }
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
@@ -982,10 +982,10 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let input = CPlace::new_stack_slot(fx, x.layout());
                 input.write_cvalue(fx, x);
                 let src = input.to_ptr().get_addr(fx);
-                let d = dest(fx, ret);
+                let d = prepare_simd_dest(fx, ret);
                 let dst = d.ptr.get_addr(fx);
                 crate::asm::x86_f16_convert(fx, half_in, from.simd_size_and_type(fx.tcx).0, 0, src, dst);
-                finish_dest(fx, d);
+                commit_simd_dest(fx, d);
                 return;
             }
             if n != "simd_shuffle" {
@@ -1004,8 +1004,8 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let signed = is_signed(l.layout.ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let b = read_lane(fx, py, &l, i);
@@ -1037,7 +1037,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let m = bool_to_mask(fx, c, rl.ty);
                 write_lane(fx, d.ptr, &rl, i, m);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_rem" | "simd_shl" | "simd_shr" | "simd_and"
         | "simd_or" | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz"
@@ -1045,8 +1045,8 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let signed = is_signed(l.layout.ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let b = read_lane(fx, py, &l, i);
@@ -1088,14 +1088,14 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 };
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_round" | "simd_trunc"
         | "simd_round_ties_even" | "simd_bswap" | "simd_bitreverse" | "simd_ctlz" | "simd_cttz" | "simd_ctpop" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
-            let px = mem(fx, x);
-            let d = dest(fx, ret);
+            let px = value_stack_pointer(fx, x);
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let uop = match n {
@@ -1122,13 +1122,13 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let v = if uop == UnaryOp::Bswap && l.ty == Type::I8 { a } else { fx.bcx.unary(uop, l.ty, a) };
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_fma" | "simd_relaxed_fma" => {
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let l = lanes(fx, x.layout().ty);
-            let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
-            let d = dest(fx, ret);
+            let (px, py, pz) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y), value_stack_pointer(fx, z));
+            let d = prepare_simd_dest(fx, ret);
             let name = if l.ty == Type::F32 { "fmaf" } else { "fma" };
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
@@ -1137,31 +1137,31 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let v = fx.lib_call(name, &[l.ty; 3], &[l.ty], &[a, b, c])[0];
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_cast" | "simd_as" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (fs, ts) = (is_signed(l.layout.ty), is_signed(rl.layout.ty));
-            let px = mem(fx, x);
-            let d = dest(fx, ret);
+            let px = value_stack_pointer(fx, x);
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let v = crate::num::int_or_float_cast(fx, a, fs, rl.ty, ts);
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_extract" | "simd_extract_dyn" => {
             let (v, idx) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, v.layout().ty);
-            let pv = mem(fx, v);
+            let pv = value_stack_pointer(fx, v);
             let idx = idx.load_scalar(fx);
             let lane = if let Some(c) = const_int_operand(&fx.bcx.func, idx) {
                 read_lane(fx, pv, &l, c as u64 & 0xffff_ffff)
             } else {
-                let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
+                let i = fx.bcx.int_cast(idx, fx.pointer_type(), false);
                 let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
                 pv.offset_value(fx, off).load(fx, l.ty, MemFlags::default())
             };
@@ -1170,35 +1170,35 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
         "simd_insert" | "simd_insert_dyn" => {
             let (v, idx, val) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let l = lanes(fx, v.layout().ty);
-            let d = dest(fx, ret);
-            d_copy(fx, &d, v);
+            let d = prepare_simd_dest(fx, ret);
+            write_value_to_dest(fx, &d, v);
             let idx = idx.load_scalar(fx);
             let x = val.load_scalar(fx);
             if let Some(c) = const_int_operand(&fx.bcx.func, idx) {
                 write_lane(fx, d.ptr, &l, c as u64 & 0xffff_ffff, x);
             } else {
-                let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
+                let i = fx.bcx.int_cast(idx, fx.pointer_type(), false);
                 let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
                 d.ptr.offset_value(fx, off).store(fx, x, MemFlags::default());
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_splat" => {
             let x = op(fx, 0);
             let rl = lanes(fx, ret.layout().ty);
             let v = x.load_scalar(fx);
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..rl.count {
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_select" => {
             let (m, a, b) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let ml = lanes(fx, m.layout().ty);
             let l = lanes(fx, a.layout().ty);
-            let (pm, pa, pb) = (mem(fx, m), mem(fx, a), mem(fx, b));
-            let d = dest(fx, ret);
+            let (pm, pa, pb) = (value_stack_pointer(fx, m), value_stack_pointer(fx, a), value_stack_pointer(fx, b));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let mv = read_lane(fx, pm, &ml, i);
                 let mv = fx.bitcast_to(mv, ml.ty.as_int());
@@ -1209,7 +1209,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let v = fx.bcx.select(c, av, bv);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Funnel shifts: lane i of `a` and of `b` side by side (a is the high half), shifted by lane i of the third
         // operand, which is less than the lane width. shl keeps the high half of the result, shr the low half.
@@ -1217,8 +1217,8 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let left = n == "simd_funnel_shl";
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let l = lanes(fx, x.layout().ty);
-            let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
-            let d = dest(fx, ret);
+            let (px, py, pz) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y), value_stack_pointer(fx, z));
+            let d = prepare_simd_dest(fx, ret);
             let bits = l.ty.bits() as i64;
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
@@ -1251,7 +1251,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 let v = fx.bcx.int_cast(v, l.ty, false);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Loads and stores under a mask, and through a vector of pointers. A lane whose mask is zero must not touch
         // memory at all (the address may not be mapped), so each lane is a branch around its own access.
@@ -1263,15 +1263,15 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let (m, p, v) = if through_pointers { (op(fx, 2), op(fx, 1), op(fx, 0)) } else { (op(fx, 0), op(fx, 1), op(fx, 2)) };
             let ml = lanes(fx, m.layout().ty);
             let l = lanes(fx, v.layout().ty);
-            let (pm, pv) = (mem(fx, m), mem(fx, v));
+            let (pm, pv) = (value_stack_pointer(fx, m), value_stack_pointer(fx, v));
             // One address for the masked forms (lane i is at ptr + i * size), a vector of addresses otherwise.
             let (base, pointers) = if through_pointers {
                 let pl = lanes(fx, p.layout().ty);
-                (None, Some((mem(fx, p), pl)))
+                (None, Some((value_stack_pointer(fx, p), pl)))
             } else {
                 (Some(Pointer::new(p.load_scalar(fx))), None)
             };
-            let d = load.then(|| dest(fx, ret));
+            let d = load.then(|| prepare_simd_dest(fx, ret));
             if let Some(d) = &d {
                 for i in 0..l.count {
                     let keep = read_lane(fx, pv, &l, i);
@@ -1308,17 +1308,17 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(next);
             }
             if let Some(d) = d {
-                finish_dest(fx, d);
+                commit_simd_dest(fx, d);
             }
         }
         "simd_select_bitmask" => {
             let (m, a, b) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let l = lanes(fx, a.layout().ty);
-            let (pa, pb) = (mem(fx, a), mem(fx, b));
-            let d = dest(fx, ret);
+            let (pa, pb) = (value_stack_pointer(fx, a), value_stack_pointer(fx, b));
+            let d = prepare_simd_dest(fx, ret);
             if matches!(m.layout().backend_repr, BackendRepr::Scalar(_)) {
                 let mv = m.load_scalar(fx);
-                let mt = fx.bcx.ty(mv);
+                let mt = fx.bcx.value_type(mv);
                 let one = fx.bcx.iconst(mt, 1);
                 for i in 0..l.count {
                     let sh = fx.bcx.iconst(mt, i as i64);
@@ -1330,7 +1330,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     write_lane(fx, d.ptr, &l, i, v);
                 }
             } else {
-                let pm = mem(fx, m);
+                let pm = value_stack_pointer(fx, m);
                 let one = fx.bcx.iconst(Type::I8, 1);
                 let mut byte = fx.bcx.iconst(Type::I8, 0);
                 for i in 0..l.count {
@@ -1346,16 +1346,16 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     write_lane(fx, d.ptr, &l, i, v);
                 }
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_bitmask" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
-            let px = mem(fx, x);
+            let px = value_stack_pointer(fx, x);
             let it = l.ty.as_int();
             let sh = fx.bcx.iconst(it, (l.ty.bits() - 1) as i64);
             if let BackendRepr::Scalar(s) = ret.layout().backend_repr {
-                let rty = fx.scalar_ty(s);
+                let rty = fx.scalar_type(s);
                 let mut acc = fx.bcx.iconst(rty, 0);
                 for i in 0..l.count {
                     let a = read_lane(fx, px, &l, i);
@@ -1368,7 +1368,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 }
                 ret.write_cvalue(fx, CValue::by_val(acc, ret.layout()));
             } else {
-                let d = dest(fx, ret);
+                let d = prepare_simd_dest(fx, ret);
                 let nbytes = ret.layout().size.bytes();
                 for byte_idx in 0..nbytes {
                     let mut acc = fx.bcx.iconst(Type::I8, 0);
@@ -1391,14 +1391,14 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     }
                     d.ptr.offset_i64(fx, byte_idx as i64).store(fx, acc, MemFlags::default());
                 }
-                finish_dest(fx, d);
+                commit_simd_dest(fx, d);
             }
         }
         _ if n.starts_with("simd_reduce_") => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
             let signed = is_signed(l.layout.ty);
-            let px = mem(fx, x);
+            let px = value_stack_pointer(fx, x);
             let kind = n.trim_start_matches("simd_reduce_");
             let mut acc = read_lane(fx, px, &l, 0);
             let (start, has_init) = match kind {
@@ -1458,21 +1458,21 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let bytes = const_operand_bytes(fx, &args[2].node, rl.count * 4);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..rl.count {
                 let idx = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).unwrap() as u64;
                 let v = if idx < l.count { read_lane(fx, px, &l, idx) } else { read_lane(fx, py, &l, idx - l.count) };
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_masked_load" => {
             let (mask, ptr, default) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, ret.layout().ty);
-            let (pm, pd) = (mem(fx, mask), mem(fx, default));
+            let (pm, pd) = (value_stack_pointer(fx, mask), value_stack_pointer(fx, default));
             let flags = simd_align_flags(generic_args, 3);
             let elem_size = l.layout.size.bytes();
             // Read every mask and default lane before touching `ret` (which may alias inputs).
@@ -1499,18 +1499,18 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(next);
                 results.push(lane_val);
             }
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             for (i, v) in results.into_iter().enumerate() {
                 write_lane(fx, d.ptr, &l, i as u64, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         "simd_masked_store" => {
             let (mask, ptr, val) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, val.layout().ty);
-            let (pm, pv) = (mem(fx, mask), mem(fx, val));
+            let (pm, pv) = (value_stack_pointer(fx, mask), value_stack_pointer(fx, val));
             let flags = simd_align_flags(generic_args, 3);
             let elem_size = l.layout.size.bytes();
             // Read every mask and value lane before writing to `ptr` (which may alias inputs).
@@ -1539,7 +1539,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     }
 }
 
-fn d_copy<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: &Dest<'tcx>, v: CValue<'tcx>) {
+fn write_value_to_dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: &Dest<'tcx>, v: CValue<'tcx>) {
     let place = CPlace::for_ptr(d.ptr, v.layout());
     place.write_cvalue(fx, v);
 }
@@ -1600,7 +1600,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let kind = if name.contains("addcarry") { whizzler_ir::OverflowOp::Uadd } else { whizzler_ir::OverflowOp::Usub };
             let c_in = op(fx, 0).load_scalar(fx);
             let (a, b) = (op(fx, 1).load_scalar(fx), op(fx, 2).load_scalar(fx));
-            let ty = fx.bcx.ty(a);
+            let ty = fx.bcx.value_type(a);
             let c_in = fx.bcx.icmp_imm(IntCC::Ne, c_in, 0);
             let c_in = fx.bcx.int_cast(c_in, ty, false);
             let (partial, first) = fx.bcx.overflow(kind, a, b);
@@ -1623,31 +1623,31 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     // and `nearbyint` are the same in the default rounding mode).
     if ["llvm.roundeven.v", "llvm.rint.v", "llvm.nearbyint.v"].iter().any(|p| name.starts_with(p)) {
         let at = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
-        if let (Some(vt), Some(rt)) = (vec_ty(fx, at), vec_ty(fx, ret.layout().ty))
+        if let (Some(vt), Some(rt)) = (simd_v128_type(fx, at), simd_v128_type(fx, ret.layout().ty))
             && vt.shape.is_float()
             && vt == rt
         {
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let v = fx.bcx.vunary(UnaryOp::Nearest, rt.shape, a);
-            store_v(fx, ret, v, rt);
+            store_simd_v128(fx, ret, v, rt);
             return;
         }
     }
     // Saturating float -> integer conversions of whole vectors (`vcvtq_u32_f32`).
     if name.starts_with("llvm.fptoui.sat.v") || name.starts_with("llvm.fptosi.sat.v") {
         let at = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
-        if let (Some(vt), Some(rt)) = (vec_ty(fx, at), vec_ty(fx, ret.layout().ty))
+        if let (Some(vt), Some(rt)) = (simd_v128_type(fx, at), simd_v128_type(fx, ret.layout().ty))
             && vt.shape.is_float()
             && matches!(rt.shape, VecShape::I32x4 | VecShape::I64x2)
             && rt.count == vt.count
             && rt.shape.lane_bits() == vt.shape.lane_bits()
         {
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let conv = if name.starts_with("llvm.fptoui") { UnaryOp::FToUSat } else { UnaryOp::FToSSat };
             let v = fx.bcx.vunary(conv, rt.shape, a);
-            store_v(fx, ret, v, rt);
+            store_simd_v128(fx, ret, v, rt);
             return;
         }
     }
@@ -1655,7 +1655,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_whizzler"));
     };
     let base = rest.trim_start_matches("neon.").trim_start_matches("crypto.").split('.').next().unwrap_or("");
-    if try_native_a64(fx, base, args, ret) || try_native_neon(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
+    if try_native_aarch64_intrinsic(fx, base, args, ret) || try_native_neon(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
         return;
     }
     log_emulated(fx, name, args);
@@ -1700,7 +1700,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             for field in 0..n {
                 let v = op(fx, field);
                 let l = lanes(fx, v.layout().ty);
-                let src = mem(fx, v);
+                let src = value_stack_pointer(fx, v);
                 for i in 0..l.count {
                     let value = read_lane(fx, src, &l, i);
                     values.push((l.layout.size.bytes(), i * n as u64 + field as u64, value));
@@ -1719,9 +1719,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             for i in 0..n {
                 let v = op(fx, i);
                 let size = v.layout().size.bytes() as i64;
-                let src = mem(fx, v).get_addr(fx);
+                let src = value_stack_pointer(fx, v).get_addr(fx);
                 let dst = fx.bcx.iadd_imm(addr, offset);
-                let len = fx.bcx.iconst(fx.ptr_ty(), size);
+                let len = fx.bcx.iconst(fx.pointer_type(), size);
                 fx.bcx.memop(whizzler_ir::MemOpKind::Copy, dst, src, len);
                 offset += size;
             }
@@ -1730,8 +1730,8 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "fmaxp" | "fminp" | "faddp" | "fmaxnmp" | "fminnmp" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let half = l.count / 2;
             for i in 0..l.count {
                 let (src, j) = if i < half { (px, 2 * i) } else { (py, 2 * (i - half)) };
@@ -1740,16 +1740,16 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 let v = lane_binop(fx, base.trim_end_matches('p'), l.ty, a, b, span);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Across-lane reductions to a scalar (result may be wider, e.g. i32 for u8 lanes).
         "umaxv" | "smaxv" | "uminv" | "sminv" | "uaddv" | "saddv" | "fmaxv" | "fminv" | "fmaxnmv" | "fminnmv"
         | "faddv" | "uaddlv" | "saddlv" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
-            let px = mem(fx, x);
+            let px = value_stack_pointer(fx, x);
             let rty = match ret.layout().backend_repr {
-                BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                BackendRepr::Scalar(s) => fx.scalar_type(s),
                 _ => fx.tcx.dcx().span_fatal(span, format!("unexpected result of `{name}`")),
             };
             let widen = base.ends_with("lv") || (l.ty.is_int() && rty.bits() > l.ty.bits());
@@ -1777,14 +1777,14 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let x = op(fx, usize::from(acc));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let px = mem(fx, x);
+            let px = value_stack_pointer(fx, x);
             let pa = if acc {
                 let a = op(fx, 0);
-                Some(mem(fx, a))
+                Some(value_stack_pointer(fx, a))
             } else {
                 None
             };
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             let signed = base.starts_with('s');
             for i in 0..rl.count {
                 let a = read_lane(fx, px, &l, 2 * i);
@@ -1798,15 +1798,15 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 }
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Widening multiply: result[i] = ext(x[i]) * ext(y[i]).
         "umull" | "smull" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let signed = base.starts_with('s');
             for i in 0..rl.count {
                 let a = read_lane(fx, px, &l, i);
@@ -1816,14 +1816,14 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 let v = fx.bcx.imul(a, b);
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Absolute difference: max(x, y) - min(x, y) per lane.
         "uabd" | "sabd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let (mx, mn) = if base.starts_with('s') { ("smax", "smin") } else { ("umax", "umin") };
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
@@ -1833,7 +1833,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 let v = fx.bcx.isub(hi, lo);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Saturating (rounding) doubling multiply returning high half:
         // sat((2*a*b [+ 2^(n-1)]) >> n) per lane (i16/i32 lanes).
@@ -1842,8 +1842,8 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let l = lanes(fx, x.layout().ty);
             let n = l.ty.bits();
             let wide = Type::int(n * 2).unwrap_or(Type::I64);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let min = fx.iconst_bits(l.ty, 1u128 << (n - 1));
             let max = fx.iconst_bits(l.ty, (1u128 << (n - 1)) - 1);
             for i in 0..l.count {
@@ -1865,7 +1865,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 let v = fx.bcx.select(both, max, hi);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Table lookup in 1..=4 16-byte tables: `tblN` returns 0 for
         // out-of-range indices; `tbxN` keeps the corresponding lane of the
@@ -1876,22 +1876,22 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let start = usize::from(ext);
             let pdef = if ext {
                 let def = op(fx, 0);
-                Some(mem(fx, def))
+                Some(value_stack_pointer(fx, def))
             } else {
                 None
             };
             let mut tables = Vec::with_capacity(n);
             for k in 0..n {
                 let t = op(fx, start + k);
-                tables.push(mem(fx, t).get_addr(fx));
+                tables.push(value_stack_pointer(fx, t).get_addr(fx));
             }
             let idx = op(fx, start + n);
             let il = lanes(fx, idx.layout().ty);
-            let pi = mem(fx, idx);
-            let d = dest(fx, ret);
+            let pi = value_stack_pointer(fx, idx);
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..il.count {
                 let k = read_lane(fx, pi, &il, i);
-                let k64 = fx.bcx.int_cast(k, fx.ptr_ty(), false);
+                let k64 = fx.bcx.int_cast(k, fx.pointer_type(), false);
                 let mut v = match pdef {
                     Some(pd) => read_lane(fx, pd, &il, i),
                     None => fx.bcx.iconst(Type::I8, 0),
@@ -1906,7 +1906,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 }
                 write_lane(fx, d.ptr, &il, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_whizzler yet")),
     }
@@ -1918,7 +1918,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
 /// aarch64 backend replaces by the instruction; the optimizer sees an
 /// opaque external call. Returns false (having emitted nothing) for other
 /// intrinsics or unexpected operand types.
-fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+fn try_native_aarch64_intrinsic<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
     const V: Type = Type::V128;
     // `eor3s.v16i8` / `eor3u.v2i64`, `bcaxs` / `bcaxu`: one instruction each.
     let base = match base {
@@ -1938,15 +1938,15 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         "fjcvtzs" => (&[Type::F64], Type::I32),
         _ => return false,
     };
-    let scalar_ty = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {
-        BackendRepr::Scalar(s) => Some(fx.scalar_ty(s)),
+    let scalar_type = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {
+        BackendRepr::Scalar(s) => Some(fx.scalar_type(s)),
         BackendRepr::SimdVector { .. } if layout.size.bytes() == 16 => Some(V),
         _ => None,
     };
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
     if args.len() != params.len()
-        || (0..args.len()).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(params[i]))
-        || scalar_ty(fx, ret.layout()) != Some(result)
+        || (0..args.len()).any(|i| scalar_type(fx, arg_ty(fx, i)) != Some(params[i]))
+        || scalar_type(fx, ret.layout()) != Some(result)
     {
         return false;
     }
@@ -1979,12 +1979,12 @@ fn try_native_shift_insert<'tcx>(
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
     let (at0, at1, rty) = (arg_ty(fx, 0), arg_ty(fx, 1), ret.layout().ty);
     let is_scalar_i64 = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
-        !ty.is_simd() && matches!(fx.layout_of(ty).backend_repr, BackendRepr::Scalar(s) if fx.scalar_ty(s) == Type::I64)
+        !ty.is_simd() && matches!(fx.layout_of(ty).backend_repr, BackendRepr::Scalar(s) if fx.scalar_type(s) == Type::I64)
     };
     let (lane, bytes, scalar_i64, vec_tys) = if is_scalar_i64(fx, rty) && is_scalar_i64(fx, at0) && is_scalar_i64(fx, at1) {
         (64u32, 8u64, true, None)
     } else {
-        let (Some(rt), Some(t0), Some(t1)) = (vec_ty(fx, rty), vec_ty(fx, at0), vec_ty(fx, at1)) else {
+        let (Some(rt), Some(t0), Some(t1)) = (simd_v128_type(fx, rty), simd_v128_type(fx, at0), simd_v128_type(fx, at1)) else {
             return false;
         };
         let lane = rt.shape.lane_bits();
@@ -2027,11 +2027,11 @@ fn try_native_shift_insert<'tcx>(
         let (rt, t0, t1) = vec_tys.unwrap();
         let a = codegen_operand(fx, &args[0].node);
         let b = codegen_operand(fx, &args[1].node);
-        let dst = load_v(fx, a, t0);
-        let src = load_v(fx, b, t1);
+        let dst = load_simd_v128(fx, a, t0);
+        let src = load_simd_v128(fx, b, t1);
         let name = format!("__whizzler_a64_raw_{word:08x}_Dnt_v128v128v128");
         let r = fx.lib_call(&name, &[Type::V128; 2], &[Type::V128], &[src, dst])[0];
-        store_v(fx, ret, r, rt);
+        store_simd_v128(fx, ret, r, rt);
     }
     true
 }
@@ -2142,7 +2142,7 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     if args.len() != nargs {
         return false;
     }
-    let Some(rt) = vec_ty(fx, ret.layout().ty) else { return false };
+    let Some(rt) = simd_v128_type(fx, ret.layout().ty) else { return false };
     // The shift amount of a narrowing shift must be a constant.
     let mut amount = 0;
     let args = if kind == Kind::NarrowShift {
@@ -2159,7 +2159,7 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     };
     let mut ats = Vec::new();
     for a in args {
-        let Some(vt) = vec_ty(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx))) else { return false };
+        let Some(vt) = simd_v128_type(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx))) else { return false };
         ats.push(vt);
     }
     // Lane width of the operands.
@@ -2201,7 +2201,7 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     };
     let vals: Vec<Value> = args.iter().zip(&ats).map(|(a, &vt)| {
         let v = codegen_operand(fx, &a.node);
-        load_v(fx, v, vt)
+        load_simd_v128(fx, v, vt)
     }).collect();
     let mut vals = vals;
     let (fields, types) = match (kind, vals.len()) {
@@ -2216,7 +2216,7 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     let name = format!("__whizzler_a64_raw_{word:08x}_{fields}_{types}");
     let params = vec![Type::V128; vals.len()];
     let r = fx.lib_call(&name, &params, &[Type::V128], &vals)[0];
-    store_v(fx, ret, r, rt);
+    store_simd_v128(fx, ret, r, rt);
     true
 }
 
@@ -2227,7 +2227,7 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         return false;
     }
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
-    let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+    let Some(vt) = simd_v128_type(fx, arg_ty(fx, 0)) else { return false };
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let float = vt.shape.is_float();
     let bop = |kind: &str| -> Option<BinaryOp> {
@@ -2255,11 +2255,11 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
                 odd[i as usize] = (2 * lane + 1) * lb + byte;
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let e = fx.bcx.shuffle(a, b, even);
             let o2 = fx.bcx.shuffle(a, b, odd);
             let v = fx.bcx.vbinary(o, vt.shape, e, o2);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         // Across-lane min/max (duplicated high half of 8-byte vectors is neutral)
         // and 16-byte add; the result may be a wider integer.
@@ -2273,13 +2273,13 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             }
             let Some(o) = bop(kind) else { return false };
             let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
-            let rty = fx.scalar_ty(s);
-            let lane = vt.shape.lane_ty();
+            let rty = fx.scalar_type(s);
+            let lane = vt.shape.lane_type();
             if rty.is_float() != float || rty.bits() < lane.bits() {
                 return false;
             }
             let x = op(fx, 0);
-            let a = load_v(fx, x, vt);
+            let a = load_simd_v128(fx, x, vt);
             let mut r = fx.bcx.vreduce(o, vt.shape, a);
             if rty != lane {
                 r = fx.bcx.int_cast(r, rty, base.starts_with('s'));
@@ -2289,9 +2289,9 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         "sqdmulh" | "sqrdmulh" if matches!(vt.shape, VecShape::I16x8 | VecShape::I32x4) => {
             let o = if base == "sqdmulh" { BinaryOp::Sqdmulh } else { BinaryOp::Sqrdmulh };
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
             let v = fx.bcx.vbinary(o, vt.shape, a, b);
-            store_v(fx, ret, v, vt);
+            store_simd_v128(fx, ret, v, vt);
         }
         // Table lookup in 1..=4 16-byte tables: `tblN` zeros out-of-range
         // indices; `tbxN` preserves the first operand's lane. Because
@@ -2305,8 +2305,8 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             if args.len() != start + n + 1 {
                 return false;
             }
-            let Some(it) = vec_ty(fx, arg_ty(fx, start + n)) else { return false };
-            let Some(rt) = vec_ty(fx, ret.layout().ty) else { return false };
+            let Some(it) = simd_v128_type(fx, arg_ty(fx, start + n)) else { return false };
+            let Some(rt) = simd_v128_type(fx, ret.layout().ty) else { return false };
             if it.shape != VecShape::I8x16 || rt.shape != VecShape::I8x16 || it.bytes != rt.bytes {
                 return false;
             }
@@ -2315,7 +2315,7 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             }
             let mut tts = Vec::with_capacity(n);
             for k in 0..n {
-                let Some(tt) = vec_ty(fx, arg_ty(fx, start + k)) else { return false };
+                let Some(tt) = simd_v128_type(fx, arg_ty(fx, start + k)) else { return false };
                 if tt.shape != VecShape::I8x16 || tt.bytes != 16 {
                     return false;
                 }
@@ -2323,16 +2323,16 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             }
             let def = if ext {
                 let d = op(fx, 0);
-                Some(load_v(fx, d, vt))
+                Some(load_simd_v128(fx, d, vt))
             } else {
                 None
             };
             let tables: Vec<Value> = tts.into_iter().enumerate().map(|(k, tt)| {
                 let t = op(fx, start + k);
-                load_v(fx, t, tt)
+                load_simd_v128(fx, t, tt)
             }).collect();
             let idx_op = op(fx, start + n);
-            let idx = load_v(fx, idx_op, it);
+            let idx = load_simd_v128(fx, idx_op, it);
             let mut acc = fx.bcx.vbinary(BinaryOp::Swizzle, VecShape::I8x16, tables[0], idx);
             for (k, &table) in tables.iter().enumerate().skip(1) {
                 let off = fx.bcx.iconst(Type::I8, (16 * k) as i64);
@@ -2349,7 +2349,7 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             } else {
                 acc
             };
-            store_v(fx, ret, v, it);
+            store_simd_v128(fx, ret, v, it);
         }
         _ => return false,
     }
@@ -2454,7 +2454,7 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
 /// Calls an assembled one-instruction helper `__whizzler_sys_<name>` so the real
 /// instruction (with its side effects) runs. `ops` is Intel syntax; `{p}` is
 /// the first argument register of the host ABI. Results come back in `rax`.
-fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[Value], returns: &[Type]) -> Option<Value> {
+fn emit_x86_asm_helper_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[Value], returns: &[Type]) -> Option<Value> {
     let sym = format!("__whizzler_sys_{name}");
     if !fx.mcx.asm.iter().any(|(n, _)| *n == sym) {
         let win64 = crate::is_win64(&fx.tcx.sess.target);
@@ -2546,14 +2546,14 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     let Some(mask) = mask else { return false };
     let raw = codegen_operand(fx, &args[0].node).load_scalar(fx);
     if let Some(k) = const_int_operand(&fx.bcx.func, raw) {
-        let bit = if fx.bcx.ty(raw) == Type::I8 { u64::from(k as u8) } else { u64::from(k as u32) };
+        let bit = if fx.bcx.value_type(raw) == Type::I8 { u64::from(k as u8) } else { u64::from(k as u32) };
         if bit >= 128 || (mask & (1u128 << bit)) == 0 {
             finish_false(fx);
             return true;
         }
         return false;
     }
-    let bit32 = if fx.bcx.ty(raw) == Type::I32 { raw } else { fx.bcx.int_cast(raw, Type::I32, false) };
+    let bit32 = if fx.bcx.value_type(raw) == Type::I32 { raw } else { fx.bcx.int_cast(raw, Type::I32, false) };
     let in_lo = fx.bcx.icmp_imm(IntCC::Ult, bit32, 64);
     let in_hi_lo = fx.bcx.icmp_imm(IntCC::Uge, bit32, 64);
     let in_hi_hi = fx.bcx.icmp_imm(IntCC::Ult, bit32, 128);
@@ -2626,7 +2626,7 @@ fn aes_table(fx: &mut FunctionCx<'_, '_, '_>, inverse: bool) -> Value {
 }
 
 fn aes_sub_byte(fx: &mut FunctionCx<'_, '_, '_>, table: Value, b: Value) -> Value {
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     let idx = fx.bcx.int_cast(b, ptr, false);
     let addr = fx.bcx.iadd(table, idx);
     fx.bcx.load(Type::I8, MemFlags::NOTRAP, addr, 0)
@@ -2692,9 +2692,9 @@ fn codegen_x86_aes<'tcx>(
     ret: CPlace<'tcx>,
 ) {
     let x = codegen_operand(fx, &args[0].node);
-    let px = mem(fx, x);
+    let px = value_stack_pointer(fx, x);
     let size = ret.layout().size.bytes() as i64;
-    let d = dest(fx, ret);
+    let d = prepare_simd_dest(fx, ret);
     if base == "aeskeygenassist" {
         // [SubWord(X1), RotWord(SubWord(X1)) ^ rcon, SubWord(X3), RotWord(SubWord(X3)) ^ rcon]
         // where X1 and X3 are dwords 1 and 3 and RotWord rotates right by 8 bits.
@@ -2709,7 +2709,7 @@ fn codegen_x86_aes<'tcx>(
             d.ptr.offset_i64(fx, dst).store(fx, sub, MemFlags::default());
             d.ptr.offset_i64(fx, dst + 4).store(fx, rot, MemFlags::default());
         }
-        finish_dest(fx, d);
+        commit_simd_dest(fx, d);
         return;
     }
     let inverse = matches!(base, "aesdec" | "aesdeclast" | "aesimc");
@@ -2718,7 +2718,7 @@ fn codegen_x86_aes<'tcx>(
         None
     } else {
         let k = codegen_operand(fx, &args[1].node);
-        Some(mem(fx, k))
+        Some(value_stack_pointer(fx, k))
     };
     let table = if base == "aesimc" { None } else { Some(aes_table(fx, inverse)) };
     for block in (0..size).step_by(16) {
@@ -2756,7 +2756,7 @@ fn codegen_x86_aes<'tcx>(
             d.ptr.offset_i64(fx, block + 4 * col as i64).store(fx, w, MemFlags::default());
         }
     }
-    finish_dest(fx, d);
+    commit_simd_dest(fx, d);
 }
 
 fn sha_rotl(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
@@ -2813,7 +2813,7 @@ fn codegen_x86_sha<'tcx>(
 ) {
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
     let l = lanes(fx, x.layout().ty);
-    let (px, py) = (mem(fx, x), mem(fx, y));
+    let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
     let a: Vec<Value> = (0..4).map(|i| read_lane(fx, px, &l, i)).collect();
     let b: Vec<Value> = (0..4).map(|i| read_lane(fx, py, &l, i)).collect();
     let mut r = [a[0]; 4];
@@ -2911,7 +2911,7 @@ fn codegen_x86_sha<'tcx>(
         // down; the result is the new (A, B, E, F).
         "sha256rnds2" => {
             let z = codegen_operand(fx, &args[2].node);
-            let pz = mem(fx, z);
+            let pz = value_stack_pointer(fx, z);
             let wk: Vec<Value> = (0..2).map(|i| read_lane(fx, pz, &l, i)).collect();
             let (mut sa, mut sb, mut sc, mut sd) = (b[3], b[2], a[3], a[2]);
             let (mut se, mut sf, mut sg, mut sh) = (b[1], b[0], a[1], a[0]);
@@ -2933,11 +2933,11 @@ fn codegen_x86_sha<'tcx>(
         }
         _ => unreachable!(),
     }
-    let d = dest(fx, ret);
+    let d = prepare_simd_dest(fx, ret);
     for (i, v) in r.into_iter().enumerate() {
         write_lane(fx, d.ptr, &l, i as u64, v);
     }
-    finish_dest(fx, d);
+    commit_simd_dest(fx, d);
 }
 
 /// `llvm.x86.*` intrinsics called by `core::arch`. whizzler's x86-64 target has
@@ -2948,7 +2948,7 @@ fn codegen_x86_sha<'tcx>(
 /// The low `n` bits of `v` (all of `v` when `n` is at least its width).
 /// IR shifts take the amount modulo the width, so the wide case is a select.
 fn low_bits(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: Value) -> Value {
-    let ty = fx.bcx.ty(v);
+    let ty = fx.bcx.value_type(v);
     let one = fx.bcx.iconst(ty, 1);
     let bit = fx.bcx.ishl(one, n);
     let mask = fx.bcx.isub(bit, one);
@@ -2977,8 +2977,8 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
     };
     let negate = matches!(p, 4 | 5 | 6 | 9 | 10 | 12 | 15);
     let l = lanes(fx, x.layout().ty);
-    let (px, py) = (mem(fx, x), mem(fx, y));
-    let d = dest(fx, ret);
+    let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+    let d = prepare_simd_dest(fx, ret);
     for i in 0..l.count {
         if scalar && i > 0 {
             let v = read_lane(fx, px, &l, i);
@@ -3004,7 +3004,7 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
         let mask = bool_to_mask(fx, hit, l.ty);
         write_lane(fx, d.ptr, &l, i, mask);
     }
-    finish_dest(fx, d);
+    commit_simd_dest(fx, d);
 }
 
 fn codegen_x86_intrinsic_call<'tcx>(
@@ -3030,7 +3030,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let imm = const_int_operand(&fx.bcx.func, control);
         let name = format!("__whizzler_x86_pclmulqdq_{}", imm.unwrap_or(0) & 0x11);
         let (x, y) = (op(fx, 0), op(fx, 1));
-        let (mut px, mut py) = (mem(fx, x), mem(fx, y));
+        let (mut px, mut py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
         if imm.is_none() {
             // MIR can keep the const-generic control in a local. Select the
             // corresponding qword of each operand and use immediate zero.
@@ -3043,7 +3043,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
             px = px.offset_value(fx, ax);
             py = py.offset_value(fx, by);
         }
-        let d = dest(fx, ret);
+        let d = prepare_simd_dest(fx, ret);
         for offset in (0..ret.layout().size.bytes() as i64).step_by(16) {
             let mut input = |ptr: Pointer| {
                 let p = ptr.offset_i64(fx, offset);
@@ -3058,7 +3058,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
             d.ptr.offset_i64(fx, offset).store(fx, r, MemFlags::default());
         }
-        finish_dest(fx, d);
+        commit_simd_dest(fx, d);
         return;
     }
     if matches!(rest, "vcvtps2ph.128" | "vcvtps2ph.256") {
@@ -3071,15 +3071,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let input = CPlace::new_stack_slot(fx, x.layout());
         input.write_cvalue(fx, x);
         let src = input.to_ptr().get_addr(fx);
-        let d = dest(fx, ret);
+        let d = prepare_simd_dest(fx, ret);
         let dst = d.ptr.get_addr(fx);
         // The 128-bit form returns four half lanes and clears the upper
         // four lanes of its i16x8 result.
         let z = fx.bcx.iconst(Type::I8, 0);
-        let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
+        let len = fx.bcx.iconst(fx.pointer_type(), ret.layout().size.bytes() as i64);
         fx.bcx.memop(whizzler_ir::MemOpKind::Set, dst, z, len);
         crate::asm::x86_f16_convert(fx, false, count, round, src, dst);
-        finish_dest(fx, d);
+        commit_simd_dest(fx, d);
         return;
     }
     if matches!(rest, "sse2.psll.w" | "sse2.psll.d" | "sse2.psll.q"
@@ -3088,23 +3088,23 @@ fn codegen_x86_intrinsic_call<'tcx>(
         | "avx2.psrl.w" | "avx2.psrl.d" | "avx2.psrl.q" | "avx2.psra.w" | "avx2.psra.d")
     {
         let (x, count) = (op(fx, 0), op(fx, 1));
-        let ct = vec_ty(fx, count.layout().ty).unwrap();
+        let ct = simd_v128_type(fx, count.layout().ty).unwrap();
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{}", instruction.replace('.', ""));
         if ret.layout().size.bytes() == 32 {
             // The AVX2 forms shift both 128-bit halves by the same count
             // (the low 64 bits of the 128-bit count operand).
-            let (a, b) = (load_chunks(fx, x, 2), load_v(fx, count, ct));
+            let (a, b) = (load_chunks(fx, x, 2), load_simd_v128(fx, count, ct));
             let v: Vec<_> = a.into_iter().map(|a| {
                 fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0]
             }).collect();
             store_chunks(fx, ret, &v);
             return;
         }
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
-        let (a, b) = (load_v(fx, x, vt), load_v(fx, count, ct));
+        let vt = simd_v128_type(fx, x.layout().ty).unwrap();
+        let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, count, ct));
         let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
-        store_v(fx, ret, r, vt);
+        store_simd_v128(fx, ret, r, vt);
         return;
     }
     if matches!(rest, "sse.cmp.ps" | "sse.cmp.ss" | "sse2.cmp.pd" | "sse2.cmp.sd" | "avx.cmp.ps.256" | "avx.cmp.pd.256") {
@@ -3120,15 +3120,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
             return;
         }
         let (x, y) = (op(fx, 0), op(fx, 1));
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
-        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let vt = simd_v128_type(fx, x.layout().ty).unwrap();
+        let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
         let Some(predicate) = predicate.filter(|&p| (0..8).contains(&p)) else {
             fx.tcx.dcx().span_fatal(span, "legacy SSE comparison predicate must be an immediate in 0..8");
         };
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{}_{predicate}", instruction.replace('.', ""));
         let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
-        store_v(fx, ret, r, vt);
+        store_simd_v128(fx, ret, r, vt);
         return;
     }
     // (U)COMISS/(U)COMISD compare lane 0 and return 0 or 1. Unordered
@@ -3149,7 +3149,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         };
         let (x, y) = (op(fx, 0), op(fx, 1));
         let l = lanes(fx, x.layout().ty);
-        let (px, py) = (mem(fx, x), mem(fx, y));
+        let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
         let (a, b) = (read_lane(fx, px, &l, 0), read_lane(fx, py, &l, 0));
         let c = fx.bcx.fcmp(cc, a, b);
         let r = fx.bcx.int_cast(c, Type::I32, false);
@@ -3181,12 +3181,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
             fx.lib_call(&name, &params, &[Type::V128], &args)[0]
         }).collect();
         if helper.ends_with("pd2dq") {
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             for (h, &v) in halves.iter().enumerate() {
                 let low = fx.bcx.extract_lane(VecShape::I64x2, v, 0);
                 d.ptr.offset_i64(fx, 8 * h as i64).store(fx, low, MemFlags::default());
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         } else {
             store_chunks(fx, ret, &halves);
         }
@@ -3194,23 +3194,23 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if matches!(rest, "sse.rcp.ps" | "sse.rcp.ss" | "sse.rsqrt.ps" | "sse.rsqrt.ss") {
         let x = op(fx, 0);
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
-        let a = load_v(fx, x, vt);
+        let vt = simd_v128_type(fx, x.layout().ty).unwrap();
+        let a = load_simd_v128(fx, x, vt);
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{}", instruction.replace('.', ""));
         let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
-        store_v(fx, ret, r, vt);
+        store_simd_v128(fx, ret, r, vt);
         return;
     }
     if matches!(rest, "sse2.cvtps2dq" | "sse2.cvttps2dq" | "sse2.cvtpd2dq" | "sse2.cvttpd2dq") {
         let x = op(fx, 0);
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
-        let rt = vec_ty(fx, ret.layout().ty).unwrap();
-        let a = load_v(fx, x, vt);
+        let vt = simd_v128_type(fx, x.layout().ty).unwrap();
+        let rt = simd_v128_type(fx, ret.layout().ty).unwrap();
+        let a = load_simd_v128(fx, x, vt);
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{instruction}");
         let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
-        store_v(fx, ret, r, rt);
+        store_simd_v128(fx, ret, r, rt);
         return;
     }
     if matches!(
@@ -3219,8 +3219,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             | "sse2.cvtsd2si" | "sse2.cvttsd2si" | "sse2.cvtsd2si64" | "sse2.cvttsd2si64"
     ) {
         let x = op(fx, 0);
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
-        let a = load_v(fx, x, vt);
+        let vt = simd_v128_type(fx, x.layout().ty).unwrap();
+        let a = load_simd_v128(fx, x, vt);
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{instruction}");
         let ret_ty = if instruction.ends_with("64") { Type::I64 } else { Type::I32 };
@@ -3231,13 +3231,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
     if matches!(rest, "sse.min.ps" | "sse.max.ps" | "sse.min.ss" | "sse.max.ss"
         | "sse2.min.pd" | "sse2.max.pd" | "sse2.min.sd" | "sse2.max.sd")
     {
-        let vt = vec_ty(fx, ret.layout().ty).unwrap();
+        let vt = simd_v128_type(fx, ret.layout().ty).unwrap();
         let (x, y) = (op(fx, 0), op(fx, 1));
-        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let (a, b) = (load_simd_v128(fx, x, vt), load_simd_v128(fx, y, vt));
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__whizzler_x86_{}", instruction.replace('.', ""));
         let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
-        store_v(fx, ret, r, vt);
+        store_simd_v128(fx, ret, r, vt);
         return;
     }
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
@@ -3257,7 +3257,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     // RDTSC: the 64-bit time-stamp counter (EDX:EAX combined).
     if rest == "rdtsc" {
-        let r = x86_sys_call(fx, "rdtsc", "\trdtsc\n\tshl rdx, 32\n\tor rax, rdx\n", &[], &[Type::I64]).unwrap();
+        let r = emit_x86_asm_helper_call(fx, "rdtsc", "\trdtsc\n\tshl rdx, 32\n\tor rax, rdx\n", &[], &[Type::I64]).unwrap();
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         return;
     }
@@ -3266,7 +3266,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let slot = fx.create_stack_slot(4, 4);
         let addr = slot.get_addr(fx);
         let ops = "\tmov r10, {p}\n\trdtscp\n\tshl rdx, 32\n\tor rax, rdx\n\tmov dword ptr [r10], ecx\n";
-        let tsc = x86_sys_call(fx, "rdtscp", ops, &[addr], &[Type::I64]).unwrap();
+        let tsc = emit_x86_asm_helper_call(fx, "rdtscp", ops, &[addr], &[Type::I64]).unwrap();
         let aux = slot.load(fx, Type::I32, MemFlags::default());
         let f0 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
         let f1 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(1));
@@ -3288,7 +3288,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let slot = fx.create_stack_slot(4, 4);
         let addr = slot.get_addr(fx);
         let ops = format!("\tmov r10, {{p}}\n\t{insn} {reg}\n\tsetc dl\n\tmovzx edx, dl\n\tmov dword ptr [r10], edx\n");
-        let v = x86_sys_call(fx, &format!("{insn}{width}"), &ops, &[addr], &[Type::I64]).unwrap();
+        let v = emit_x86_asm_helper_call(fx, &format!("{insn}{width}"), &ops, &[addr], &[Type::I64]).unwrap();
         let v = if ty == Type::I64 { v } else { fx.bcx.int_cast(v, ty, false) };
         let cf = slot.load(fx, Type::I32, MemFlags::default());
         let f0 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
@@ -3301,7 +3301,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
     // state of a 512-byte, 16-byte aligned area.
     if matches!(rest, "fxsave" | "fxsave64" | "fxrstor" | "fxrstor64") {
         let p = op(fx, 0).load_scalar(fx);
-        x86_sys_call(fx, rest, &format!("\t{rest} [{{p}}]\n"), &[p], &[]);
+        emit_x86_asm_helper_call(fx, rest, &format!("\t{rest} [{{p}}]\n"), &[p], &[]);
         return;
     }
     let packed = match base {
@@ -3339,8 +3339,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let input = lanes(fx, x.layout().ty);
             let output = lanes(fx, ret.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let bits = output.ty.bits();
             let (min, max) = if base.starts_with("packus") {
                 (0, (1i64 << bits) - 1)
@@ -3361,15 +3361,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     }
                 }
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Per-lane variable shifts: a count of the lane width or more gives 0
         // (sign fill for psrav).
         "psllv.d" | "psllv.q" | "psrlv.d" | "psrlv.q" | "psrav.d" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let bits = i64::from(l.ty.bits());
             let top = fx.bcx.iconst(l.ty, bits - 1);
             let zero = fx.bcx.iconst(l.ty, 0);
@@ -3386,15 +3386,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = if base == "psrav.d" { v } else { fx.bcx.select(wide, zero, v) };
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // High half of the 16x16 product.
         "pmulhu.w" | "pmulh.w" => {
             let signed = base == "pmulh.w";
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let b = read_lane(fx, py, &l, i);
@@ -3406,15 +3406,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.int_cast(hi, l.ty, false);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // r[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1] (i16 lanes -> i32 lanes).
         "pmadd.wd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..rl.count {
                 let mut sum = fx.bcx.iconst(Type::I32, 0);
                 for j in [2 * i, 2 * i + 1] {
@@ -3427,14 +3427,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 }
                 write_lane(fx, d.ptr, &rl, i, sum);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // r[i] = b[i] < 0 ? -a[i] : b[i] == 0 ? 0 : a[i] (wrapping negation).
         "psign.b" | "psign.w" | "psign.d" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let zero = fx.bcx.iconst(l.ty, 0);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
@@ -3446,14 +3446,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.select(is_zero, zero, v);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // r[i] = (a[i] + b[i] + 1) >> 1, unsigned, without overflow.
         "pavg.b" | "pavg.w" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
                 let b = read_lane(fx, py, &l, i);
@@ -3466,7 +3466,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.int_cast(s, l.ty, false);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // r[i] = sat_i16(ua[2i] * sb[2i] + ua[2i+1] * sb[2i+1]): unsigned bytes
         // of the first operand times signed bytes of the second.
@@ -3474,8 +3474,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let (min, max) = (fx.bcx.iconst(Type::I32, -32768), fx.bcx.iconst(Type::I32, 32767));
             for i in 0..rl.count {
                 let mut sum = fx.bcx.iconst(Type::I32, 0);
@@ -3492,14 +3492,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.int_cast(sum, rl.ty, false);
                 write_lane(fx, d.ptr, &rl, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // r[i] = ((a[i] * b[i] >> 14) + 1) >> 1: the rounded high half.
         "pmul.hr.sw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let (fourteen, one) = (fx.bcx.iconst(Type::I32, 14), fx.bcx.iconst(Type::I32, 1));
             for i in 0..l.count {
                 let a = read_lane(fx, px, &l, i);
@@ -3513,7 +3513,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.int_cast(p, l.ty, false);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Lane permutes by a run-time index vector (second operand):
         // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
@@ -3522,9 +3522,9 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let il = lanes(fx, y.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
-            let ptr = fx.ptr_ty();
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
+            let ptr = fx.pointer_type();
             let size = l.layout.size.bytes();
             let per_half = 16 / size;
             let data = px.get_addr(fx);
@@ -3546,7 +3546,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = fx.bcx.load(l.ty, MemFlags::NOTRAP, at, 0);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // PTEST/VTEST flags: ZF = (a & b) == 0, CF = (!a & b) == 0, over all
         // bits (ptest) or only the lanes' sign bits (vtest). testz returns ZF,
@@ -3554,7 +3554,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd" | "vtestnzc.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let size = x.layout().size.bytes();
-            let (px, py) = (mem(fx, x), mem(fx, y));
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
             let bits: i64 = if base.ends_with(".ps") {
                 0x8000_0000_8000_0000_u64 as i64
             } else if base.ends_with(".pd") {
@@ -3592,8 +3592,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "phminposuw" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
-            let px = mem(fx, x);
-            let d = dest(fx, ret);
+            let px = value_stack_pointer(fx, x);
+            let d = prepare_simd_dest(fx, ret);
             let mut min = read_lane(fx, px, &l, 0);
             let mut index = fx.bcx.iconst(l.ty, 0);
             for i in 1..l.count {
@@ -3609,15 +3609,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
             for i in 2..l.count {
                 write_lane(fx, d.ptr, &l, i, zero);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..rl.count {
                 let mut sum = fx.bcx.iconst(Type::I64, 0);
                 for j in 8 * i..8 * i + 8 {
@@ -3631,7 +3631,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 }
                 write_lane(fx, d.ptr, &rl, i, sum);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // Byte shuffle within each 16-byte group:
         // r[i] = idx[i] & 0x80 ? 0 : a[group + (idx[i] & 15)].
@@ -3641,11 +3641,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "pshuf.b" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let (tbase, kbase, dbase) = (px.get_addr(fx), py.get_addr(fx), d.ptr.get_addr(fx));
             let head = fx.bcx.create_block();
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let i = fx.bcx.append_block_param(head, ptr);
             let exit = fx.bcx.create_block();
             let start = fx.bcx.iconst(ptr, 0);
@@ -3668,7 +3668,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let more = fx.bcx.icmp_imm(IntCC::Ult, next, l.count as i64);
             fx.bcx.brif(more, head, &[next], exit, &[]);
             fx.bcx.switch_to_block(exit);
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // MPSADBW: in each 128-bit half, word j (0..8) is the sum over k < 4 of
         // |a[4 * imm[2] + j + k] - b[4 * imm[1:0] + k]|. The AVX2 form uses
@@ -3677,8 +3677,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let control = op(fx, 2).load_scalar(fx);
             let imm = const_int_operand(&fx.bcx.func, control);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             for half in 0..ret.layout().size.bytes() as i64 / 16 {
                 let (mut pa, mut pb) = (px.offset_i64(fx, 16 * half), py.offset_i64(fx, 16 * half));
                 if let Some(imm) = imm {
@@ -3709,40 +3709,40 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     d.ptr.offset_i64(fx, 16 * half + 2 * j as i64).store(fx, sum, MemFlags::default());
                 }
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // LDDQU (`sse3.ldu.dq`, `avx.ldu.dq.256`): an unaligned load.
         "ldu.dq" => {
             let addr = op(fx, 0).load_scalar(fx);
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             let dst = d.ptr.get_addr(fx);
-            let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
+            let len = fx.bcx.iconst(fx.pointer_type(), ret.layout().size.bytes() as i64);
             fx.bcx.memop(whizzler_ir::MemOpKind::Copy, dst, addr, len);
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // LDMXCSR: loads the SSE control/status register from a 32-bit memory operand.
         "ldmxcsr" if feature == "sse" => {
             let p = op(fx, 0).load_scalar(fx);
-            x86_sys_call(fx, "ldmxcsr", "\tldmxcsr dword ptr [{p}]\n", &[p], &[]);
+            emit_x86_asm_helper_call(fx, "ldmxcsr", "\tldmxcsr dword ptr [{p}]\n", &[p], &[]);
         }
         // STMXCSR: stores the SSE control/status register to a 32-bit memory operand.
         "stmxcsr" if feature == "sse" => {
             let p = op(fx, 0).load_scalar(fx);
-            x86_sys_call(fx, "stmxcsr", "\tstmxcsr dword ptr [{p}]\n", &[p], &[]);
+            emit_x86_asm_helper_call(fx, "stmxcsr", "\tstmxcsr dword ptr [{p}]\n", &[p], &[]);
         }
         // CLFLUSH: flushes the cache line containing the address; no architectural data change.
         "clflush" if feature == "sse2" => {
             let p = op(fx, 0).load_scalar(fx);
-            x86_sys_call(fx, "clflush", "\tclflush byte ptr [{p}]\n", &[p], &[]);
+            emit_x86_asm_helper_call(fx, "clflush", "\tclflush byte ptr [{p}]\n", &[p], &[]);
         }
         // MASKMOVDQU (a, mask, ptr): byte i of `a` is stored to ptr[i] iff the
         // top bit of mask byte i is set; unselected bytes are left untouched.
         "maskmov.dqu" if feature == "sse2" => {
             let (x, m) = (op(fx, 0), op(fx, 1));
             let dst = op(fx, 2).load_scalar(fx);
-            let (px, pm) = (mem(fx, x), mem(fx, m));
+            let (px, pm) = (value_stack_pointer(fx, x), value_stack_pointer(fx, m));
             let (abase, mbase) = (px.get_addr(fx), pm.get_addr(fx));
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let head = fx.bcx.create_block();
             let i = fx.bcx.append_block_param(head, ptr);
             let store = fx.bcx.create_block();
@@ -3774,7 +3774,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "bextr.32" | "bextr.64" | "bextri.u32" | "bextri.u64" => {
             let x = op(fx, 0).load_scalar(fx);
             let ctl = op(fx, 1).load_scalar(fx);
-            let ty = fx.bcx.ty(x);
+            let ty = fx.bcx.value_type(x);
             let width = i64::from(ty.bits());
             let start = fx.bcx.band_imm(ctl, 0xFF);
             let eight = fx.bcx.iconst(ty, 8);
@@ -3801,7 +3801,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "pdep.32" | "pdep.64" | "pext.32" | "pext.64" => {
             let x = op(fx, 0).load_scalar(fx);
             let mask = op(fx, 1).load_scalar(fx);
-            let ty = fx.bcx.ty(x);
+            let ty = fx.bcx.value_type(x);
             let deposit = base.starts_with("pdep");
             let head = fx.bcx.create_block();
             let i = fx.bcx.append_block_param(head, ty);
@@ -3849,8 +3849,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             };
             let modes = [UnaryOp::Nearest, UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::FTrunc];
             let l = lanes(fx, x.layout().ty);
-            let (px, ps) = (mem(fx, x), mem(fx, src));
-            let d = dest(fx, ret);
+            let (px, ps) = (value_stack_pointer(fx, x), value_stack_pointer(fx, src));
+            let d = prepare_simd_dest(fx, ret);
             for i in 0..l.count {
                 if scalar && i > 0 {
                     let v = read_lane(fx, px, &l, i);
@@ -3872,15 +3872,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 };
                 write_lane(fx, d.ptr, &l, i, r);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // CVTSD2SS: lane 0 is the second operand's low double rounded to
         // f32 (MXCSR's default, nearest even); the other lanes are the first's.
         "cvtsd2ss" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let (l, yl) = (lanes(fx, x.layout().ty), lanes(fx, y.layout().ty));
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let low = read_lane(fx, py, &yl, 0);
             let low = fx.bcx.unary(UnaryOp::FDemote, Type::F32, low);
             write_lane(fx, d.ptr, &l, 0, low);
@@ -3888,7 +3888,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = read_lane(fx, px, &l, i);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // INSERTPS: b[imm[7:6]] replaces a[imm[5:4]], then the lanes set in
         // imm[3:0] become +0.0.
@@ -3897,8 +3897,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let imm = op(fx, 2).load_scalar(fx);
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let six = fx.bcx.iconst(Type::I32, 6);
             let from = fx.bcx.ushr(imm, six);
             let from = fx.bcx.band_imm(from, 3);
@@ -3916,11 +3916,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 let v = read_lane(fx, px, &l, i);
                 let here = fx.bcx.icmp_imm(IntCC::Eq, to, i as i64);
                 let v = fx.bcx.select(here, picked, v);
-                let cleared = imm_bit(fx, imm, i as i64);
+                let cleared = const_immediate_bit(fx, imm, i as i64);
                 let v = fx.bcx.select(cleared, zero, v);
                 write_lane(fx, d.ptr, &l, i, v);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // DPPS/DPPD (and VDPPS per 128-bit half): the products of the lanes
         // set in imm[7:4] (+0.0 for the others) are summed pairwise,
@@ -3931,8 +3931,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let imm = op(fx, 2).load_scalar(fx);
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             let l = lanes(fx, x.layout().ty);
-            let (px, py) = (mem(fx, x), mem(fx, y));
-            let d = dest(fx, ret);
+            let (px, py) = (value_stack_pointer(fx, x), value_stack_pointer(fx, y));
+            let d = prepare_simd_dest(fx, ret);
             let group = if l.ty == Type::F64 { 2 } else { 4 };
             let zero = if l.ty == Type::F64 { fx.bcx.f64const(0.0) } else { fx.bcx.f32const(0.0) };
             for start in (0..l.count).step_by(group as usize) {
@@ -3941,19 +3941,19 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     let a = read_lane(fx, px, &l, start + k);
                     let b = read_lane(fx, py, &l, start + k);
                     let p = fx.bcx.binary(BinaryOp::Fmul, a, b);
-                    let used = imm_bit(fx, imm, 4 + k as i64);
+                    let used = const_immediate_bit(fx, imm, 4 + k as i64);
                     products.push(fx.bcx.select(used, p, zero));
                 }
                 while products.len() > 1 {
                     products = products.chunks(2).map(|p| fx.bcx.binary(BinaryOp::Fadd, p[0], p[1])).collect();
                 }
                 for k in 0..group {
-                    let written = imm_bit(fx, imm, k as i64);
+                    let written = const_immediate_bit(fx, imm, k as i64);
                     let v = fx.bcx.select(written, products[0], zero);
                     write_lane(fx, d.ptr, &l, start + k, v);
                 }
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // AES-NI (VAES: the same per 128-bit lane): one AES round, InvMixColumns
         // or the key-schedule assist, on state bytes in column-major order.
@@ -3972,15 +3972,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (src, offsets, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
             let base_ptr = op(fx, 1).load_scalar(fx);
             let scale = op(fx, 4).load_scalar(fx);
-            let ptr_ty = fx.ptr_ty();
+            let ptr_ty = fx.pointer_type();
             let scale = fx.bcx.int_cast(scale, ptr_ty, false);
             let rl = lanes(fx, ret.layout().ty);
             let il = lanes(fx, offsets.layout().ty);
             let n = rl.count.min(il.count);
             let esz = rl.layout.size.bytes();
             let et = if esz == 4 { Type::I32 } else { Type::I64 };
-            let (ps, po, pm) = (mem(fx, src), mem(fx, offsets), mem(fx, mask));
-            let d = dest(fx, ret);
+            let (ps, po, pm) = (value_stack_pointer(fx, src), value_stack_pointer(fx, offsets), value_stack_pointer(fx, mask));
+            let d = prepare_simd_dest(fx, ret);
             // Read every input before the first store to the result.
             let mut gathered = Vec::new();
             for i in 0..n {
@@ -4011,7 +4011,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 fx.bcx.seal_block(next);
                 fx.bcx.switch_to_block(next);
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // SSE4.2 packed string compares (`pcmp{i,e}str{i,m,a,c,o,s,z}128`).
         _ if feature == "sse42" && base.starts_with("pcmp") => {
@@ -4022,7 +4022,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "crc32.32.8" | "crc32.32.16" | "crc32.32.32" | "crc32.64.64" => {
             let crc = op(fx, 0).load_scalar(fx);
             let v = op(fx, 1).load_scalar(fx);
-            let bits = fx.bcx.ty(v).bits();
+            let bits = fx.bcx.value_type(v).bits();
             let wide = if bits == 64 { Type::I64 } else { Type::I32 };
             let v = fx.bcx.int_cast(v, wide, false);
             let crc = fx.bcx.int_cast(crc, wide, false);
@@ -4340,7 +4340,7 @@ fn native_x86<'tcx>(
         None => None,
         Some(i) => {
             let v = codegen_operand(fx, &args[i].node).load_scalar(fx);
-            match imm_value(fx, v) {
+            match const_immediate_u64(fx, v) {
                 Some(k) => Some(k as u8),
                 None => return false,
             }
@@ -4370,7 +4370,7 @@ fn native_x86<'tcx>(
         let bytes = l.size.bytes();
         let value = codegen_operand(fx, &args[i].node);
         let at = POINTERS[pointers.len()];
-        pointers.push(mem(fx, value).get_addr(fx));
+        pointers.push(value_stack_pointer(fx, value).get_addr(fx));
         if l.ty.is_simd() {
             let reg = vec_reg(v, bytes);
             let _ = writeln!(body, "\t{} {reg}, {} ptr [{at}]", mov(bytes), width(bytes));
@@ -4383,7 +4383,7 @@ fn native_x86<'tcx>(
             n += 1;
         }
     }
-    let d = (ret_bytes != 0).then(|| dest(fx, ret));
+    let d = (ret_bytes != 0).then(|| prepare_simd_dest(fx, ret));
     if let Some(d) = &d {
         // The instruction may write rcx or rdx (string compares, rdtsc): keep the result pointer out of their way.
         let at = POINTERS[pointers.len()];
@@ -4417,7 +4417,7 @@ fn native_x86<'tcx>(
     let params = vec![Type::PTR; pointers.len()];
     fx.lib_call(&name, &params, &[], &pointers);
     if let Some(d) = d {
-        finish_dest(fx, d);
+        commit_simd_dest(fx, d);
     }
     true
 }
@@ -4425,7 +4425,7 @@ fn native_x86<'tcx>(
 /// The value of an operand that is a constant, also through one integer cast: `core::arch` writes
 /// `IMM8 as u8` (or `as i8`, `as i32`) between a const generic and the intrinsic, and in an inlined generic function
 /// that cast is still an instruction (`_mm256_cmp_pd::<IMM5>` was refused as "not an immediate" that way).
-fn imm_value(fx: &FunctionCx<'_, '_, '_>, v: Value) -> Option<i64> {
+fn const_immediate_u64(fx: &FunctionCx<'_, '_, '_>, v: Value) -> Option<i64> {
     let f = &fx.bcx.func;
     if let Some(k) = f.iconst_value(v) {
         return Some(k);
@@ -4443,7 +4443,7 @@ fn imm_value(fx: &FunctionCx<'_, '_, '_>, v: Value) -> Option<i64> {
     }
 }
 
-fn imm_bit(fx: &mut FunctionCx<'_, '_, '_>, imm: Value, bit: i64) -> Value {
+fn const_immediate_bit(fx: &mut FunctionCx<'_, '_, '_>, imm: Value, bit: i64) -> Value {
     let masked = fx.bcx.band_imm(imm, 1 << bit);
     fx.bcx.icmp_imm(IntCC::Ne, masked, 0)
 }
@@ -4603,7 +4603,7 @@ fn codegen_x86_pcmpstr<'tcx>(
         }
         // The bits of IntRes2, or each expanded to a whole element.
         'm' => {
-            let d = dest(fx, ret);
+            let d = prepare_simd_dest(fx, ret);
             let zero = fx.bcx.vconst(0);
             d.ptr.store(fx, zero, MemFlags::default());
             if imm & 0x40 == 0 {
@@ -4620,7 +4620,7 @@ fn codegen_x86_pcmpstr<'tcx>(
                     d.ptr.offset_i64(fx, k * size).store(fx, m, MemFlags::default());
                 }
             }
-            finish_dest(fx, d);
+            commit_simd_dest(fx, d);
         }
         // CF: IntRes2 is not zero.
         'c' => flag(fx, nonzero),

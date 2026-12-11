@@ -88,7 +88,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 
 /// A block that holds nothing but a `switch` on its only param is taken
 /// apart for the predecessors that pass it a three-way comparison (an
-/// `Ordering`, see `instcombine::ord3`): they compare and branch.
+/// `Ordering`, see `instcombine::match_three_way_cmp`): they compare and branch.
 ///
 /// ```text
 /// a:    o1 = (x > y) - (x < y)              a:    brif (x != y), a2, b
@@ -184,7 +184,7 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
                 continue;
             }
             let a = f.resolve(f.list(here.args)[0]);
-            let Some((x, y, signed, vals)) = crate::instcombine::ord3(f, a, 0) else { continue };
+            let Some((x, y, signed, vals)) = crate::instcombine::match_three_way_cmp(f, a, 0) else { continue };
             if f.value_type(a) != f.value_type(p) {
                 continue;
             }
@@ -214,7 +214,7 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             } else {
                 let b2 = f.create_block();
                 f.blocks[b2.index()].cold = cold;
-                let (ci, cv) = make1(f, InstData::Icmp { cc: if signed { IntCC::Slt } else { IntCC::Ult }, args: [x, y] }, Type::I8);
+                let (ci, cv) = make_single_result_inst(f, InstData::Icmp { cc: if signed { IntCC::Slt } else { IntCC::Ult }, args: [x, y] }, Type::I8);
                 f.append_inst(b2, ci);
                 let (l, g) = (call(f, less), call(f, greater));
                 let br = f.make_inst(InstData::Brif { cond: cv, then_dest: l, else_dest: g }, &[]);
@@ -227,7 +227,7 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             } else {
                 let b1 = f.create_block();
                 f.blocks[b1.index()].cold = cold;
-                let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [x, y] }, Type::I8);
+                let (ci, cv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [x, y] }, Type::I8);
                 f.append_inst(b1, ci);
                 let q = call(f, equal);
                 let br = f.make_inst(InstData::Brif { cond: cv, then_dest: q, else_dest: differ }, &[]);
@@ -328,7 +328,7 @@ pub fn fact_thread(f: &mut Function) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     // The condition known on entry to a block: it has one incoming edge, a
     // side of a `brif`.
     let mut fact: Vec<Option<(Value, bool)>> = vec![None; nb];
@@ -458,7 +458,7 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
             for &(t, e) in &edges {
                 let a = arg_of(f, t, e);
                 let pblk = home[t.index()];
-                let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
+                let (ti, tv) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
                 // An unwind edge needs its argument before the invoking
                 // call; a normal edge may compute it after the call.
                 let pos = if e == 1 && matches!(f.inst(t), InstData::Invoke { .. }) {
@@ -486,7 +486,7 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
 
 /// `icmp cc p, k` where `p` is a block param used only there and every
 /// incoming argument is a three-way comparison (an `Ordering`, see
-/// `instcombine::ord3`) or a constant: the compare moves to the incoming
+/// `instcombine::match_three_way_cmp`) or a constant: the compare moves to the incoming
 /// edges (an i8 param instead), where instcombine folds it to a compare of
 /// the operands. Lexicographic `cmp` chains (tuples, derived `Ord`) merge
 /// their `Ordering`s before testing them.
@@ -535,7 +535,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
             }
             let ok = edges.iter().all(|&(t, e)| {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
-                iconst_of(f, a).is_some() || crate::instcombine::ord3(f, a, 0).is_some()
+                iconst_of(f, a).is_some() || crate::instcombine::match_three_way_cmp(f, a, 0).is_some()
             });
             if !ok {
                 continue;
@@ -548,7 +548,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 // not just the predecessor's terminator.
                 let pblk = f.layout.iter().copied().find(|&bb| f.terminator(bb) == Some(t)).unwrap();
                 let (ki, kv) = make_const(f, kty, k).unwrap();
-                let (ci, cv) = make1(f, InstData::Icmp { cc, args: [a, kv] }, Type::I8);
+                let (ci, cv) = make_single_result_inst(f, InstData::Icmp { cc, args: [a, kv] }, Type::I8);
                 let pos = if e == 1 && matches!(f.inst(t), InstData::Invoke { .. }) {
                     f.end_insert_pos(pblk)
                 } else {
@@ -653,7 +653,7 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
 
 /// The values of `x` for which `icmp cc x, k` is `want`, as an interval
 /// `[lo, hi]` in the signed or unsigned order (`signed`), if it is one.
-fn cc_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u128)> {
+fn cond_code_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u128)> {
     let cc = if want { cc } else { cc.inverse() };
     let umax = mask(ty, u128::MAX);
     let (smin, smax) = (fold::signed_min_bits(ty), fold::signed_max_bits(ty));
@@ -748,8 +748,8 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                     continue;
                 }
                 // Any value of b other than the branch must be unused elsewhere.
-                let Some((sb, lb, hb)) = cc_range(ccb, kb, ty, ok_on_true) else { continue };
-                let (sa, la, ha) = match cc_range(cca, ka, ty, b_on_true) {
+                let Some((sb, lb, hb)) = cond_code_range(ccb, kb, ty, ok_on_true) else { continue };
+                let (sa, la, ha) = match cond_code_range(cca, ka, ty, b_on_true) {
                     Some(r) => r,
                     // b accepts one value and a lets it through (`x != '\''`
                     // then `x == '='`): a adds nothing.
@@ -776,15 +776,15 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                 let (ki, kv) = make_const(f, ty, lo).unwrap();
                 let pos = f.blocks[a.index()].insts.len() - 1;
                 let qv = if span == 0 {
-                    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [x, kv] }, Type::I8);
+                    let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [x, kv] }, Type::I8);
                     for (k, i) in [ki, qi].into_iter().enumerate() {
                         f.blocks[a.index()].insts.insert(pos + k, i);
                     }
                     qv
                 } else {
-                    let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, kv] }, ty);
+                    let (di, dv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Isub, args: [x, kv] }, ty);
                     let (si, sv) = make_const(f, ty, span).unwrap();
-                    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [dv, sv] }, Type::I8);
+                    let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ule, args: [dv, sv] }, Type::I8);
                     for (k, i) in [ki, di, si, qi].into_iter().enumerate() {
                         f.blocks[a.index()].insts.insert(pos + k, i);
                     }
@@ -920,7 +920,7 @@ pub fn bit_tests(f: &mut Function) -> bool {
         let hitv: SmallVec<[Value; 4]> = f.list(hit.args).iter().copied().collect();
         // a: brif (x ule top), t, miss
         let (ki, kv) = make_const(f, ty, top).unwrap();
-        let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [x, kv] }, Type::I8);
+        let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ule, args: [x, kv] }, Type::I8);
         let pos = f.blocks[a.index()].insts.len() - 1;
         f.blocks[a.index()].insts.insert(pos, ki);
         f.blocks[a.index()].insts.insert(pos + 1, qi);
@@ -932,14 +932,14 @@ pub fn bit_tests(f: &mut Function) -> bool {
         let x64 = if ty == Type::I64 {
             x
         } else {
-            let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: x }, Type::I64);
+            let (i, v) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: x }, Type::I64);
             f.append_inst(t, i);
             v
         };
         let (si, sv) = make_const(f, Type::I64, set as u128).unwrap();
-        let (hi_, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [sv, x64] }, Type::I64);
+        let (hi_, hv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Ushr, args: [sv, x64] }, Type::I64);
         let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
-        let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
+        let (bi, bv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
         for i in [si, hi_, oi, bi] {
             f.append_inst(t, i);
         }
@@ -1147,7 +1147,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     // Known equality established on entry to each block.
     let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
     let mut any_fact = false;
@@ -1753,7 +1753,7 @@ fn thread_one(
         *incoming_valid = true;
     }
     let ana = analyses.take().unwrap_or_else(|| crate::util::analyses_dom(f));
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     // Find a candidate.
     type TaggedLoads = SmallVec<[(Inst, u32, usize); 4]>;
     let mut cand: Option<(Block, TaggedLoads)> = None;
@@ -2188,7 +2188,7 @@ fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones:
     }
     let data = *f.inst(d);
     let ty = f.value_type(v);
-    let (ni, nv) = make1(f, data, ty);
+    let (ni, nv) = make_single_result_inst(f, data, ty);
     f.copy_loc(d, ni);
     resolve_args(f, ni);
     f.map_args(ni, |a| map.iter().find(|&&(o, _)| o == a).map_or(a, |&(_, n)| n));

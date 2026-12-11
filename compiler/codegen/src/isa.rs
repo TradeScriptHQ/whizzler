@@ -315,7 +315,7 @@ pub fn coalesce_call_sites(sites: &mut Vec<CallSite>, code_len: u32, mut non_cal
     }
 }
 
-fn uleb(out: &mut Vec<u8>, mut v: u64) {
+fn push_uleb128(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -343,10 +343,10 @@ pub fn build_lsda(sites: &mut [CallSite], code_len: u32) -> Vec<u8> {
     let mut cs = Vec::new();
     let mut at = 0u32;
     let entry = |cs: &mut Vec<u8>, start: u32, len: u32, pad: u32, action: u64| {
-        uleb(cs, start as u64);
-        uleb(cs, len as u64);
-        uleb(cs, pad as u64);
-        uleb(cs, action);
+        push_uleb128(cs, start as u64);
+        push_uleb128(cs, len as u64);
+        push_uleb128(cs, pad as u64);
+        push_uleb128(cs, action);
     };
     for s in sites.iter() {
         if s.start > at {
@@ -363,12 +363,12 @@ pub fn build_lsda(sites: &mut [CallSite], code_len: u32) -> Vec<u8> {
     // Type table: one null entry (catch-all), indexed back from its end.
     let types: &[u8] = if any_catch { &[0, 0, 0, 0] } else { &[] };
     let mut cs_len = Vec::new();
-    uleb(&mut cs_len, cs.len() as u64);
+    push_uleb128(&mut cs_len, cs.len() as u64);
     let mut out = Vec::new();
     out.push(DW_EH_PE_OMIT); // landing pads are relative to the function start
     if any_catch {
         out.push(DW_EH_PE_UDATA4);
-        uleb(&mut out, (1 + cs_len.len() + cs.len() + actions.len() + types.len()) as u64);
+        push_uleb128(&mut out, (1 + cs_len.len() + cs.len() + actions.len() + types.len()) as u64);
     } else {
         out.push(DW_EH_PE_OMIT);
     }

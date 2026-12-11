@@ -627,7 +627,7 @@ impl Workspace {
     /// The workspace of the unit, if it can be shared between checkouts:
     /// the package and the working directory are below the root, and
     /// nobody else decides how paths are written.
-    fn of(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
+    fn detect(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
         if inv.uncacheable.is_some() {
             return None;
         }
@@ -759,8 +759,8 @@ impl Paths {
     }
 
     /// A path of the workspace as it goes into the key.
-    fn norm_workspace<'a>(&self, path: &'a str) -> Cow<'a, str> {
-        match (self.norm(path), &self.workspace) {
+    fn normalize_workspace_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        match (self.normalize_target_path(path), &self.workspace) {
             (Cow::Borrowed(path), Some(ws)) => match ws.relative(path) {
                 Some(rest) => Cow::Owned(format!("{WORKSPACE}{rest}")),
                 None => Cow::Borrowed(path),
@@ -769,11 +769,11 @@ impl Paths {
         }
     }
 
-    fn norm<'a>(&self, s: &'a str) -> Cow<'a, str> {
+    fn normalize_target_path<'a>(&self, s: &'a str) -> Cow<'a, str> {
         replace_if_present(s, &self.target_dir, "$TARGET")
     }
 
-    fn norm_input<'a>(&self, path: &'a str) -> Cow<'a, str> {
+    fn normalize_input_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
         if let Some((real, remapped)) = &self.build_out {
             for prefix in [real, remapped] {
                 if let Some(rest) = path.strip_prefix(prefix.as_str()) {
@@ -781,7 +781,7 @@ impl Paths {
                 }
             }
         }
-        match (self.norm(path), &self.workspace) {
+        match (self.normalize_target_path(path), &self.workspace) {
             (Cow::Borrowed(path), Some(ws)) => match ws.relative(path) {
                 Some(rest) => Cow::Owned(format!("$WORKSPACE{rest}")),
                 None => Cow::Borrowed(path),
@@ -1165,7 +1165,7 @@ fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> String {
         match entry {
             TreeEntry::File(path, md) => {
                 h.field(path.as_os_str().as_encoded_bytes());
-                h.field(stamp(md));
+                h.field(file_mtime_stamp(md));
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -1276,7 +1276,7 @@ fn id_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".whizzler-ids").join(name)
 }
 
-fn stamp(md: &fs::Metadata) -> String {
+fn file_mtime_stamp(md: &fs::Metadata) -> String {
     let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{}\t{mtime}", md.len())
 }
@@ -1432,12 +1432,12 @@ pub fn level1_key(
         // Older wrappers could inject a linker over an explicit choice.
         h.field("explicit-linker");
     }
-    h.field(paths.norm_workspace(cwd).as_bytes());
+    h.field(paths.normalize_workspace_path(cwd).as_bytes());
     h.field("args");
     for (flag, value) in &inv.hashed {
         h.field(flag);
         // Only the source: a path in any other flag may reach the output.
-        h.field(if *flag == "input" { paths.norm_workspace(value) } else { paths.norm(value) }.as_bytes());
+        h.field(if *flag == "input" { paths.normalize_workspace_path(value) } else { paths.normalize_target_path(value) }.as_bytes());
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
         if matches!(*flag, "-C" | "--codegen" | "-Z") {
@@ -1464,7 +1464,7 @@ pub fn level1_key(
     }
     h.field("extra");
     for e in extra {
-        h.field(paths.norm(e).as_bytes());
+        h.field(paths.normalize_target_path(e).as_bytes());
     }
     h.field("externs");
     for e in &inv.externs {
@@ -1484,7 +1484,7 @@ pub fn level1_key(
     h.field("search");
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
-        h.field(paths.norm(path).as_bytes());
+        h.field(paths.normalize_target_path(path).as_bytes());
         let dir = Path::new(cwd).join(path);
         let digest = if dir.starts_with(&paths.target_dir) {
             memoized_tree_hash(&dir, memo.as_deref())
@@ -1505,12 +1505,12 @@ pub fn level1_key(
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
-                h.field(paths.norm(&build_script_directives(&text)).as_bytes());
+                h.field(paths.normalize_target_path(&build_script_directives(&text)).as_bytes());
             }
         } else if matches!(k.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH") {
-            h.field(paths.norm_workspace(v).as_bytes());
+            h.field(paths.normalize_workspace_path(v).as_bytes());
         } else {
-            h.field(paths.norm(v).as_bytes());
+            h.field(paths.normalize_target_path(v).as_bytes());
         }
     }
     let trace = h.trace.take();
@@ -1582,7 +1582,7 @@ fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<EnvDep>) {
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
             match dep.split_once('=') {
-                Some((k, v)) => env.push((k.to_string(), Some(store::unesc(v)))),
+                Some((k, v)) => env.push((k.to_string(), Some(store::unescape_manifest_field(v)))),
                 None => env.push((dep.to_string(), None)),
             }
         } else if let Some(file) = line.strip_suffix(':') {
@@ -1616,7 +1616,7 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String>, hashes: &mut HashMap<String, Option<String>>) -> bool {
     if !m.env.iter().all(|(k, v)| {
         let now = var(k);
-        now.as_deref().map(|x| paths.norm(x)).as_deref() == v.as_deref()
+        now.as_deref().map(|x| paths.normalize_target_path(x)).as_deref() == v.as_deref()
     }) {
         return false;
     }
@@ -2242,7 +2242,7 @@ pub fn link_tools_file(session: &Path) -> PathBuf {
     session.with_extension("link")
 }
 
-fn exec_plain(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> i32 {
+fn run_rustc_passthrough(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> i32 {
     let mut lease = crate::scheduler::Lease::acquire();
     match lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap)).and_then(|mut child| child.wait()) {
         Ok(s) => s.code().unwrap_or(1),
@@ -2493,7 +2493,7 @@ struct HostRecord {
 }
 
 impl HostRecord {
-    fn of(inv: &Invocation, marker: &Path) -> HostRecord {
+    fn from_invocation(inv: &Invocation, marker: &Path) -> HostRecord {
         HostRecord {
             dir: inv.out_dir.to_owned(),
             lib: format!("lib{}", inv.output_stem()),
@@ -2532,7 +2532,7 @@ impl HostRecord {
             externs: lines.map(PathBuf::from).collect(),
         };
         let md = fs::metadata(record.artifact()).ok()?;
-        (stamp(&md) == format!("{len}\t{mtime}")).then_some(record)
+        (file_mtime_stamp(&md) == format!("{len}\t{mtime}")).then_some(record)
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
@@ -2545,7 +2545,7 @@ impl HostRecord {
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
         let path = Self::file(&self.dir, &self.lib);
-        let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
+        let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, file_mtime_stamp(&md));
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
@@ -2563,7 +2563,7 @@ fn host_unit_done(ctx: &Ctx, inv: &Invocation, whizzler_marker: Option<&Path>) {
     }
     if inv.host_code(ctx) {
         match whizzler_marker {
-            Some(marker) => HostRecord::of(inv, marker).write(),
+            Some(marker) => HostRecord::from_invocation(inv, marker).write(),
             None => drop(fs::remove_file(HostRecord::file(inv.out_dir, &format!("lib{}", inv.output_stem())))),
         }
     }
@@ -2785,7 +2785,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
     // crate rustc cannot load, of one of the same crates).
     let (kind, suspects, why): (String, Vec<HostRecord>, String) = if let Some(line) = link_error.filter(|_| proc_macro && inv.host_code(ctx)) {
         let said = json_string_field(line, "message").unwrap_or_else(|| line.trim().to_string());
-        ("link".into(), own_marker.map(|m| HostRecord::of(inv, m)).into_iter().collect(), format!("did not link ({said})"))
+        ("link".into(), own_marker.map(|m| HostRecord::from_invocation(inv, m)).into_iter().collect(), format!("did not link ({said})"))
     } else if !unloadable.is_empty() {
         // rustc names the crate it cannot load: by the name this crate
         // gives it (`--extern`), or by its own (a re-exported proc-macro).
@@ -3136,7 +3136,7 @@ impl Unit<'_> {
         }
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all),
+            None => self.store_unit(started, ms, recorded, &stderr_all, &stdout_all),
         };
         match stored {
             Ok((method, shared)) => {
@@ -3150,12 +3150,12 @@ impl Unit<'_> {
 
     /// How the unit was stored, and whether other checkouts of the workspace
     /// can use it.
-    fn put(&self, started: SystemTime, ms: u64, outputs: Vec<(PathBuf, Output)>, stderr: &[u8], stdout: &[u8]) -> Result<(Method, bool), &'static str> {
+    fn store_unit(&self, started: SystemTime, ms: u64, outputs: Vec<(PathBuf, Output)>, stderr: &[u8], stdout: &[u8]) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
         let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
-            let stored = self.paths.norm_input(file);
+            let stored = self.paths.normalize_input_path(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
             let md = fs::metadata(&real).map_err(|_| "missing source file")?;
             // A file written while rustc ran may not be what rustc read. By its change time: `cp -p` and `tar x`
@@ -3183,7 +3183,7 @@ impl Unit<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         // OUT_DIR is in the key by content, not by path.
         let mut env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| {
-            (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
+            (k, v.map(|v| match self.paths.normalize_target_path(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
         }).collect();
         let mut shared = true;
         if let Some(ws) = &self.paths.workspace {
@@ -3309,7 +3309,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     h.field("whizzler-probe-v1");
     h.field(&ctx.rustc_id);
     h.field(rustc);
-    h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
+    h.field(fs::metadata(rustc).ok().map(|md| file_mtime_stamp(&md)).unwrap_or_default());
     for a in args {
         h.field(a);
         // A target specification, a codegen backend: files named by an
@@ -3391,7 +3391,7 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
 /// `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
-    let Some(ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
+    let Some(ctx) = Ctx::from_env() else { return run_rustc_passthrough(compiler, rargs, &[], None, false) };
     // What clippy-driver answers also depends on the driver.
     if !is_clippy_driver(&compiler[0])
         && let Some(code) = probe(&ctx, &compiler[0], rargs)
@@ -3404,13 +3404,13 @@ pub fn run(args: &[String]) -> i32 {
     // In particular, bypassing the wrapper here leaves LLVM linking stubs.
     let file_args;
     let expanded = if let [arg] = rargs && let Some(path) = arg.strip_prefix('@') {
-        let Ok(text) = fs::read_to_string(path) else { return exec_plain(compiler, rargs, &[], None, false) };
+        let Ok(text) = fs::read_to_string(path) else { return run_rustc_passthrough(compiler, rargs, &[], None, false) };
         file_args = text.lines().map(str::to_owned).collect::<Vec<_>>();
         &file_args
     } else {
         rargs
     };
-    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return exec_plain(compiler, rargs, &[], None, false) };
+    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return run_rustc_passthrough(compiler, rargs, &[], None, false) };
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -3864,7 +3864,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let cwd = std::env::current_dir().unwrap_or_default();
     let target_dir = find_target_dir(inv.out_dir).map(|p| p.to_string_lossy().into_owned());
     // Clippy's keys name the checkout, and its lints look at the real paths.
-    let workspace = if ctx.no_store || clippy { None } else { Workspace::of(ctx, inv, &cwd, env.get("CARGO_MANIFEST_DIR").map(String::as_str)) };
+    let workspace = if ctx.no_store || clippy { None } else { Workspace::detect(ctx, inv, &cwd, env.get("CARGO_MANIFEST_DIR").map(String::as_str)) };
     // Inside the target directory, the paths are the target's.
     let workspace = workspace.filter(|ws| target_dir.as_ref().is_some_and(|t| !ws.spellings().any(|(root, _)| Path::new(root).starts_with(t))));
     let cwd = cwd.to_string_lossy().into_owned();
@@ -4015,7 +4015,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                 note_failure(ctx, inv, marker, exit, &stderr, started);
                 exit.code.unwrap_or(1)
             }
-            Err(_) => exec_plain(compiler, rargs, &extra, sdkroot, bootstrap),
+            Err(_) => run_rustc_passthrough(compiler, rargs, &extra, sdkroot, bootstrap),
         };
     }
     // Whatever writes the rlib from here writes all of it.
@@ -4025,7 +4025,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if ctx.no_store {
         // Nothing of whizzler's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros {
-            return exec_plain(compiler, rargs, &extra, sdkroot, bootstrap);
+            return run_rustc_passthrough(compiler, rargs, &extra, sdkroot, bootstrap);
         }
         let started = SystemTime::now();
         let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, None, |_| {}, |_| {});
@@ -4044,7 +4044,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                 note_failure(ctx, inv, marker, exit, &stderr, started);
                 exit.code.unwrap_or(1)
             }
-            Err(_) => exec_plain(compiler, rargs, &extra, sdkroot, bootstrap),
+            Err(_) => run_rustc_passthrough(compiler, rargs, &extra, sdkroot, bootstrap),
         };
     }
 
@@ -5127,7 +5127,7 @@ mod tests {
         fs::OpenOptions::new().write(true).open(&dep).unwrap().set_modified(metadata.modified().unwrap()).unwrap();
         let raw = (format!("raw:{}", file_sha(&dep).unwrap()), false);
         assert_eq!(extern_id(&dep), raw);
-        fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", stamp(&metadata))).unwrap();
+        fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", file_mtime_stamp(&metadata))).unwrap();
         assert_eq!(extern_id(&dep), raw);
     }
 
@@ -5428,7 +5428,7 @@ mod tests {
         }
 
         fn workspace(&self, cmd: &str) -> Option<Workspace> {
-            Workspace::of(&self.f.ctx, &parse_invocation(cmd).unwrap(), &self.root, self.f.env.get("CARGO_MANIFEST_DIR").map(String::as_str))
+            Workspace::detect(&self.f.ctx, &parse_invocation(cmd).unwrap(), &self.root, self.f.env.get("CARGO_MANIFEST_DIR").map(String::as_str))
         }
 
         fn key_in(&self, cmd: &str, cwd: &Path) -> String {
@@ -5637,9 +5637,9 @@ mod tests {
         assert_eq!(paths("/x/a b/c", "/x/a b/c").depinfo_paths(&saved, true).unwrap(), rule("/x/a b/c", "/x/a b/c"));
 
         let p = paths("/w/one", "/w/one");
-        assert_eq!(p.norm_input("/w/one/src/lib.rs"), "$WORKSPACE/src/lib.rs");
-        assert_eq!(p.norm_input("/w/one/target/g.rs"), "$TARGET/g.rs");
-        assert_eq!(p.norm_input("/w/one-more/src/lib.rs"), "/w/one-more/src/lib.rs");
+        assert_eq!(p.normalize_input_path("/w/one/src/lib.rs"), "$WORKSPACE/src/lib.rs");
+        assert_eq!(p.normalize_input_path("/w/one/target/g.rs"), "$TARGET/g.rs");
+        assert_eq!(p.normalize_input_path("/w/one-more/src/lib.rs"), "/w/one-more/src/lib.rs");
         assert_eq!(p.resolve_input("$WORKSPACE/src/lib.rs").unwrap().as_ref(), Path::new("/w/one/src/lib.rs"));
         // What rustc remapped is real again for cargo and the reader.
         let p = Paths { build_out: Some(("/t d/build/x/out".into(), "/whizzler-out-dir/x".into())), ..p };
@@ -5881,8 +5881,8 @@ mod tests {
         assert!(!t.contains("/a/"));
         assert_eq!(p.expand_template(&t).unwrap(), text);
         assert_eq!(q.expand_template(&t).unwrap(), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
-        assert_eq!(p.norm_input("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
-        assert_eq!(p.norm_input("/whizzler-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
+        assert_eq!(p.normalize_input_path("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
+        assert_eq!(p.normalize_input_path("/whizzler-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap().as_ref(), Path::new("/b/t/release/build/x/out/gen.rs"));
         assert!(p.to_template("already has $WHIZZLER{OUT} in it").is_none());
         assert!(matches!(p.to_template("announcement").unwrap(), Cow::Borrowed(_)));
@@ -6199,7 +6199,7 @@ mod tests {
             );
             let inv = parse_invocation(&cmd).unwrap();
             let manifest_dir = pkg.to_str().unwrap().to_owned();
-            let ws = Workspace::of(&f.ctx, &inv, &pkg, Some(&manifest_dir)).expect("registry crate should relocate");
+            let ws = Workspace::detect(&f.ctx, &inv, &pkg, Some(&manifest_dir)).expect("registry crate should relocate");
             f.env.insert("CARGO_MANIFEST_DIR".into(), manifest_dir);
             f.env.insert("CARGO_MANIFEST_PATH".into(), pkg.join("Cargo.toml").to_str().unwrap().into());
             let paths = Paths {

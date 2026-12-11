@@ -50,7 +50,7 @@ pub(super) fn enabled() -> bool {
 }
 
 #[inline]
-pub(super) fn bit(p: PReg) -> u64 {
+pub(super) fn preg_bit(p: PReg) -> u64 {
     if p.0 < 64 { 1 << p.0 } else { 0 }
 }
 
@@ -65,9 +65,9 @@ pub(super) fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
     }
     mi.visit_operands_ref(infos, |r, k| {
         if k == OperandKind::Use {
-            uses |= bit(r.to_preg());
+            uses |= preg_bit(r.to_preg());
         } else {
-            defs |= bit(r.to_preg());
+            defs |= preg_bit(r.to_preg());
         }
     });
     if let Some(c) = mi.clobbers(infos) {
@@ -77,14 +77,14 @@ pub(super) fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
 }
 
 fn edit_uses_defs(e: &Edit) -> (u64, u64) {
-    let u = if let Loc::Reg(a) = e.from { bit(a) } else { 0 };
-    let d = if let Loc::Reg(b) = e.to { bit(b) } else { 0 };
+    let u = if let Loc::Reg(a) = e.from { preg_bit(a) } else { 0 };
+    let d = if let Loc::Reg(b) = e.to { preg_bit(b) } else { 0 };
     (u, d)
 }
 
 /// Successors (block ids) of a block's last instruction; `None` when it is
 /// not a known terminator (then everything counts as live after it).
-pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
+pub(super) fn terminator_successors(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
@@ -168,7 +168,7 @@ pub(super) fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u6
             }
         }
         (sc.gen_[li], sc.kill[li]) = (g, k);
-        if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut sc.tmp).is_none() {
+        if mb.end == mb.start || terminator_successors(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut sc.tmp).is_none() {
             sc.out_all[li] = true;
         } else if let MInst::Invoke { normal, pad, .. } = lc.insts[mb.end as usize - 1] {
             if let Some(ni) = to_index(normal) {
@@ -255,12 +255,12 @@ impl EdgeMoves {
     /// Sets the registers of `left` that are live into the target.
     pub(super) fn finish(mut self, live_target: u64) -> Option<EdgeMoves> {
         for (r, v) in std::mem::take(&mut self.left) {
-            if live_target & bit(r) != 0 {
+            if live_target & preg_bit(r) != 0 {
                 if self.moves.len() == MAX_MOVES {
                     return None;
                 }
                 self.moves.push(Edit { gap: 0, from: Loc::Remat(v), to: Loc::Reg(r), class: RegClass::Int });
-                self.writes |= bit(r);
+                self.writes |= preg_bit(r);
             }
         }
         Some(self)
@@ -359,7 +359,7 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &mut Consts, for
     }
     let first = edits.partition_point(|e| e.gap < mb.start);
     let last = first + edits[first..].partition_point(|e| e.gap < mb.end);
-    let same_bank = |a: PReg, b: PReg| is_ra_preg(a) && is_ra_preg(b) && is_fpr(a) == is_fpr(b);
+    let same_bank = |a: PReg, b: PReg| is_allocatable_preg(a) && is_allocatable_preg(b) && is_fpr(a) == is_fpr(b);
     let mut em = EdgeMoves { target, moves: smallvec::SmallVec::new(), writes: 0, reads: 0, edits: (first, last), left: smallvec::SmallVec::new() };
     // Registers holding a constant that is only passed on (see
     // `const_arg_forward`): its readers materialize it themselves, and the
@@ -373,15 +373,15 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &mut Consts, for
             e.class = RegClass::Int;
         }
         match (e.from, e.to) {
-            (Loc::Reg(a), Loc::Reg(b)) if same_bank(a, b) => em.reads |= bit(a),
+            (Loc::Reg(a), Loc::Reg(b)) if same_bank(a, b) => em.reads |= preg_bit(a),
             // An integer constant (`movz`/`movn`/`orr`, or a literal load)
             // or a stack address.
-            (Loc::Remat(v), Loc::Reg(b)) if is_ra_preg(b) && !is_fpr(b) && consts.is_movable(lc, v) => {}
+            (Loc::Remat(v), Loc::Reg(b)) if is_allocatable_preg(b) && !is_fpr(b) && consts.is_movable(lc, v) => {}
             // Spills, reloads, the scratch register of a copy cycle.
             _ => return None,
         }
         if let Loc::Reg(b) = e.to {
-            em.writes |= bit(b);
+            em.writes |= preg_bit(b);
             pending.retain(|p| p.0 != b);
         }
         (em.moves.len() < MAX_MOVES).then(|| em.moves.push(e))
@@ -538,7 +538,7 @@ pub(super) fn hoist_with_live(
         if let MInst::Jump { target } = last {
             jumped_to[forward[target as usize] as usize] = true;
         }
-        if succs(&last, &lc.jt_targets, &mut tmp).is_some() {
+        if terminator_successors(&last, &lc.jt_targets, &mut tmp).is_some() {
             for &t in &tmp {
                 refs[forward[t as usize] as usize] += 1;
             }

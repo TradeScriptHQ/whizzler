@@ -28,7 +28,7 @@ use rustc_span::{BytePos, SourceFile, Span};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
-use crate::place::{CPlace, CValue, Pointer, bug};
+use crate::place::{CPlace, CValue, Pointer, codegen_ice};
 
 // ============================================================== module context
 
@@ -210,7 +210,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let tcx = self.tcx;
         let name = crate::instance_symbol_name(tcx, instance);
         let fn_abi = self.fn_abi(instance);
-        let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
+        let sig = crate::abi::signature_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
@@ -306,7 +306,7 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     /// Landing pad of `UnwindAction::Terminate`, per reason.
     pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
     /// The exception pointer on its way from a landing pad to `resume`.
-    pub exc_var: Option<whizzler_ir::builder::Variable>,
+    pub exception_ptr_var: Option<whizzler_ir::builder::Variable>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
 }
@@ -405,7 +405,7 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
 }
 
 #[inline]
-pub(crate) fn ptr_ty(tcx: TyCtxt<'_>) -> Type {
+pub(crate) fn pointer_type(tcx: TyCtxt<'_>) -> Type {
     if tcx.sess.target.pointer_width == 32 { Type::I32 } else { Type::I64 }
 }
 
@@ -426,7 +426,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
             _ => return None,
         },
-        Primitive::Pointer(_) => ptr_ty(tcx),
+        Primitive::Pointer(_) => pointer_type(tcx),
     })
 }
 
@@ -452,12 +452,12 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     }
 
     #[inline]
-    pub fn ptr_ty(&self) -> Type {
-        ptr_ty(self.tcx)
+    pub fn pointer_type(&self) -> Type {
+        pointer_type(self.tcx)
     }
 
     #[inline]
-    pub fn scalar_ty(&self, s: Scalar) -> Type {
+    pub fn scalar_type(&self, s: Scalar) -> Type {
         scalar_to_ir(self.tcx, s)
     }
 
@@ -480,7 +480,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         if !self.emit_nonnull || !matches!(s.primitive(), Primitive::Pointer(_) | Primitive::Int(..)) {
             return v;
         }
-        let ty = self.bcx.ty(v);
+        let ty = self.bcx.value_type(v);
         if !ty.is_int() || ty.bits() > 64 || s.valid_range(&self.tcx).contains(0) {
             return v;
         }
@@ -567,7 +567,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                 self.tcx.sess.dcx().fatal(format!("stack slot of {size} bytes aligned to {align} exceeds 4 GiB"))
             });
             let ss = self.bcx.func.create_stack_slot(padded, 16);
-            let ptr_ty = self.ptr_ty();
+            let ptr_ty = self.pointer_type();
             let base = self.bcx.stack_addr(ss, 0);
             let mask = self.bcx.iconst(ptr_ty, (align - 1) as i64);
             let t = self.bcx.iadd(base, mask);
@@ -579,8 +579,8 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     /// Integer/float/pointer constant of a scalar layout.
     pub fn const_scalar_value(&mut self, layout: TyAndLayout<'tcx>, bits: u128) -> Value {
         let ty = match layout.backend_repr {
-            BackendRepr::Scalar(s) => self.scalar_ty(s),
-            _ => Type::int(layout.size.bits() as u32).unwrap_or_else(|| bug(format_args!("const of {:?}", layout.ty))),
+            BackendRepr::Scalar(s) => self.scalar_type(s),
+            _ => Type::int(layout.size.bits() as u32).unwrap_or_else(|| codegen_ice(format_args!("const of {:?}", layout.ty))),
         };
         self.iconst_bits(ty, bits)
     }
@@ -648,7 +648,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         }
         let d = dst.get_addr(self);
         let s = src.get_addr(self);
-        let len = self.bcx.iconst(self.ptr_ty(), size as i64);
+        let len = self.bcx.iconst(self.pointer_type(), size as i64);
         self.bcx.memop(MemOpKind::Copy, d, s, len);
     }
 
@@ -917,7 +917,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             unwind_dest: None,
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
-            exc_var: None,
+            exception_ptr_var: None,
             last_debug_span: None,
         };
         codegen_fn_body(&mut fx, start_block);
@@ -1114,12 +1114,12 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
 }
 
 /// The exception pointer variable of the function.
-fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> whizzler_ir::builder::Variable {
-    if let Some(v) = fx.exc_var {
+fn exception_ptr_var(fx: &mut FunctionCx<'_, '_, '_>) -> whizzler_ir::builder::Variable {
+    if let Some(v) = fx.exception_ptr_var {
         return v;
     }
-    let v = fx.bcx.declare_var(fx.ptr_ty());
-    fx.exc_var = Some(v);
+    let v = fx.bcx.declare_var(fx.pointer_type());
+    fx.exception_ptr_var = Some(v);
     v
 }
 
@@ -1151,7 +1151,7 @@ fn unwind_block<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, action: UnwindAction, s
             fx.bcx.set_cold(pad);
             fx.bcx.switch_to_block(pad);
             let e = fx.bcx.landingpad();
-            let var = exc_var(fx);
+            let var = exception_ptr_var(fx);
             fx.bcx.def_var(var, e);
             let target = fx.get_block(bb);
             fx.bcx.jump(target, &[]);
@@ -1286,12 +1286,12 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
                 } else if val == 1 && switch_ty == fx.tcx.types.bool {
                     fx.bcx.brif(discr, b, &[], otherwise, &[]);
                 } else {
-                    let c = fx.iconst_bits(fx.bcx.ty(discr), val);
+                    let c = fx.iconst_bits(fx.bcx.value_type(discr), val);
                     let cmp = fx.bcx.icmp(IntCC::Eq, discr, c);
                     fx.bcx.brif(cmp, b, &[], otherwise, &[]);
                 }
             } else {
-                let ty = fx.bcx.ty(discr);
+                let ty = fx.bcx.value_type(discr);
                 if ty == Type::I128 {
                     // Lower to a compare chain.
                     for (val, b) in targets.iter() {
@@ -1348,9 +1348,9 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
         TerminatorKind::UnwindResume if fx.mcx.unwind => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
-            let var = exc_var(fx);
+            let var = exception_ptr_var(fx);
             let e = fx.bcx.use_var(var);
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let id = fx.mcx.lib_func("_Unwind_Resume", &[ptr], &[]);
             fx.mcx.module.decls.funcs[id.index()].cold = true;
             fx.bcx.call(id, &[e], &[]);
@@ -1364,7 +1364,7 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
         TerminatorKind::Yield { .. }
         | TerminatorKind::FalseEdge { .. }
         | TerminatorKind::FalseUnwind { .. }
-        | TerminatorKind::CoroutineDrop => bug(format_args!("shouldn't exist at codegen {:?}", bb_data.terminator())),
+        | TerminatorKind::CoroutineDrop => codegen_ice(format_args!("shouldn't exist at codegen {:?}", bb_data.terminator())),
         TerminatorKind::Drop { place, target, .. } => {
             let drop_place = codegen_place(fx, *place);
             crate::abi::codegen_drop(fx, source_info, drop_place, *target);
@@ -1460,15 +1460,15 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                             CValue::by_val(fx.bcx.bxor(val, one), layout)
                         }
                         ty::Uint(_) | ty::Int(_) => {
-                            let ty = fx.bcx.ty(val);
+                            let ty = fx.bcx.value_type(val);
                             CValue::by_val(fx.bcx.unary(UnaryOp::Bnot, ty, val), layout)
                         }
-                        _ => bug(format_args!("Not on {:?}", layout.ty)),
+                        _ => codegen_ice(format_args!("Not on {:?}", layout.ty)),
                     }
                 }
                 UnOp::Neg => {
                     let val = operand.load_scalar(fx);
-                    let ty = fx.bcx.ty(val);
+                    let ty = fx.bcx.value_type(val);
                     match layout.ty.kind() {
                         ty::Int(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Ineg, ty, val), layout),
                         ty::Float(ty::FloatTy::F128) if ty == Type::V128 => {
@@ -1478,13 +1478,13 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                             CValue::by_val(fx.bitcast_to(bits, ty), layout)
                         }
                         ty::Float(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Fneg, ty, val), layout),
-                        _ => bug(format_args!("Neg on {:?}", layout.ty)),
+                        _ => codegen_ice(format_args!("Neg on {:?}", layout.ty)),
                     }
                 }
                 UnOp::PtrMetadata => match layout.backend_repr {
                     BackendRepr::Scalar(_) => CValue::zst(dest_layout),
                     BackendRepr::ScalarPair { .. } => CValue::by_val(operand.load_scalar_pair(fx).1, dest_layout),
-                    _ => bug(format_args!("PtrMetadata of {:?}", layout.ty)),
+                    _ => codegen_ice(format_args!("PtrMetadata of {:?}", layout.ty)),
                 },
             };
             lval.write_cvalue(fx, res);
@@ -1500,7 +1500,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     let addr = fx.symbol_addr(IrSym::Func(fid));
                     lval.write_cvalue(fx, CValue::by_val(addr, dest_layout));
                 }
-                _ => bug(format_args!("ReifyFnPointer on {:?}", from_ty)),
+                _ => codegen_ice(format_args!("ReifyFnPointer on {:?}", from_ty)),
             }
         }
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::UnsafeFnPointer, _), ref operand, _) => {
@@ -1510,7 +1510,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
         Rvalue::Cast(
             CastKind::PointerCoercion(PointerCoercion::MutToConstPointer | PointerCoercion::ArrayToPointer, _),
             ..,
-        ) => bug(format_args!("{rvalue:?} should not appear in codegen")),
+        ) => codegen_ice(format_args!("{rvalue:?} should not appear in codegen")),
         Rvalue::Cast(
             CastKind::IntToInt
             | CastKind::FloatToFloat
@@ -1540,8 +1540,8 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             } else {
                 let from = operand.load_scalar(fx);
                 let to_ir = match dest_layout.backend_repr {
-                    BackendRepr::Scalar(s) => fx.scalar_ty(s),
-                    _ => bug(format_args!("cast to non-scalar {to_ty:?}")),
+                    BackendRepr::Scalar(s) => fx.scalar_type(s),
+                    _ => codegen_ice(format_args!("cast to non-scalar {to_ty:?}")),
                 };
                 let res = crate::num::int_or_float_cast(fx, from, type_sign(from_ty), to_ir, type_sign(to_ty));
                 lval.write_cvalue(fx, CValue::by_val(res, dest_layout));
@@ -1556,7 +1556,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     let addr = fx.symbol_addr(IrSym::Func(fid));
                     lval.write_cvalue(fx, CValue::by_val(addr, dest_layout));
                 }
-                _ => bug(format_args!("{} cannot be cast to a fn ptr", operand.layout().ty)),
+                _ => codegen_ice(format_args!("{} cannot be cast to a fn ptr", operand.layout().ty)),
             }
         }
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), ref operand, _) => {
@@ -1590,7 +1590,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     if bits == int.size().truncate(u128::from_le_bytes([byte; 16])) {
                         let dst = lval.to_ptr().get_addr(fx);
                         let v = fx.bcx.iconst(Type::I8, i64::from(byte));
-                        let len = fx.bcx.iconst(fx.ptr_ty(), dest_layout.size.bytes() as i64);
+                        let len = fx.bcx.iconst(fx.pointer_type(), dest_layout.size.bytes() as i64);
                         fx.bcx.memop(MemOpKind::Set, dst, v, len);
                         return;
                     }
@@ -1614,7 +1614,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     ptr.load(fx, Type::I8, whizzler_ir::MemFlags::default())
                 };
                 let addr = lval.to_ptr().get_addr(fx);
-                let len = fx.bcx.iconst(fx.ptr_ty(), times as i64);
+                let len = fx.bcx.iconst(fx.pointer_type(), times as i64);
                 fx.bcx.memop(MemOpKind::Set, addr, val, len);
             } else if times <= 8 {
                 for i in 0..times {
@@ -1625,7 +1625,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                 let loop_block = fx.bcx.create_block();
                 let body = fx.bcx.create_block();
                 let done = fx.bcx.create_block();
-                let ptr = fx.ptr_ty();
+                let ptr = fx.pointer_type();
                 let index = fx.bcx.append_block_param(loop_block, ptr);
                 let zero = fx.bcx.iconst(ptr, 0);
                 fx.bcx.jump(loop_block, &[zero]);
@@ -1644,7 +1644,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             }
         }
         Rvalue::Aggregate(ref kind, ref operands) if matches!(**kind, AggregateKind::RawPtr(..)) => {
-            let [data, meta] = &*operands.raw else { bug(format_args!("RawPtr fields")) };
+            let [data, meta] = &*operands.raw else { codegen_ice(format_args!("RawPtr fields")) };
             let data = codegen_operand(fx, data);
             let meta = codegen_operand(fx, meta);
             let v = if meta.layout().is_zst() {
@@ -1688,7 +1688,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             let operand = codegen_operand(fx, operand);
             lval.write_cvalue_transmute(fx, operand);
         }
-        Rvalue::CopyForDeref(_) => bug(format_args!("CopyForDeref in codegen")),
+        Rvalue::CopyForDeref(_) => codegen_ice(format_args!("CopyForDeref in codegen")),
     }
 }
 
@@ -1700,10 +1700,10 @@ fn codegen_array_len<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx
     match *place.layout().ty.kind() {
         ty::Array(_, len) => {
             let len = fx.monomorphize(len).try_to_target_usize(fx.tcx).expect("monomorphic const") as i64;
-            fx.bcx.iconst(fx.ptr_ty(), len)
+            fx.bcx.iconst(fx.pointer_type(), len)
         }
         ty::Slice(_) | ty::Str => place.to_ptr_unsized().1,
-        _ => bug(format_args!("array len of {:?}", place.layout().ty)),
+        _ => codegen_ice(format_args!("array len of {:?}", place.layout().ty)),
     }
 }
 
@@ -1712,8 +1712,8 @@ pub(crate) fn codegen_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: Plac
     for elem in place.projection {
         match elem {
             PlaceElem::Deref => cplace = cplace.place_deref(fx),
-            PlaceElem::OpaqueCast(ty) => bug(format_args!("OpaqueCast({ty}) in codegen")),
-            PlaceElem::PhantomDeref => bug(format_args!("PhantomDeref in codegen")),
+            PlaceElem::OpaqueCast(ty) => codegen_ice(format_args!("OpaqueCast({ty}) in codegen")),
+            PlaceElem::PhantomDeref => codegen_ice(format_args!("PhantomDeref in codegen")),
             PlaceElem::UnwrapUnsafeBinder(ty) => {
                 let ty = fx.monomorphize(ty);
                 cplace = cplace.place_transmute_type(fx, ty);
@@ -1771,7 +1771,7 @@ pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: 
 
 pub(crate) fn codegen_panic_nounwind<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, msg_str: &str, span: Span) {
     let msg_ptr = crate::constant::pointer_for_anonymous_str(fx, msg_str);
-    let msg_len = fx.bcx.iconst(fx.ptr_ty(), msg_str.len() as i64);
+    let msg_len = fx.bcx.iconst(fx.pointer_type(), msg_str.len() as i64);
     codegen_panic_inner(fx, LangItem::PanicNounwind, &[msg_ptr, msg_len], span);
 }
 
@@ -1786,7 +1786,7 @@ pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_
     }
     let symbol_name = crate::instance_symbol_name(fx.tcx, instance);
     let sig = Signature {
-        params: args.iter().map(|&a| AbiParam::new(fx.bcx.ty(a))).collect(),
+        params: args.iter().map(|&a| AbiParam::new(fx.bcx.value_type(a))).collect(),
         returns: vec![],
         ..Default::default()
     };
@@ -1850,8 +1850,8 @@ pub(crate) fn codegen_get_discriminant<'tcx>(
         return;
     }
     let cast_to = match dest_layout.backend_repr {
-        BackendRepr::Scalar(s) => fx.scalar_ty(s),
-        _ => bug(format_args!("discriminant dest")),
+        BackendRepr::Scalar(s) => fx.scalar_type(s),
+        _ => codegen_ice(format_args!("discriminant dest")),
     };
     let (tag_scalar, tag_field, tag_encoding) = match &layout.variants {
         Variants::Empty => unreachable!(),
@@ -1868,7 +1868,7 @@ pub(crate) fn codegen_get_discriminant<'tcx>(
     };
     let tag = value.value_field(fx, tag_field);
     let tag = tag.load_scalar(fx);
-    let tag_ty = fx.bcx.ty(tag);
+    let tag_ty = fx.bcx.value_type(tag);
     let tag = if tag_ty.is_float() { fx.bitcast_to(tag, tag_ty.as_int()) } else { tag };
     match *tag_encoding {
         TagEncoding::Direct => {
@@ -1881,7 +1881,7 @@ pub(crate) fn codegen_get_discriminant<'tcx>(
         }
         TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start } => {
             let relative_max = niche_variants.last.as_u32() - niche_variants.start.as_u32();
-            let tag_ty = fx.bcx.ty(tag);
+            let tag_ty = fx.bcx.value_type(tag);
             let ns = fx.iconst_bits(tag_ty, niche_start & mask128(tag_ty));
             // For Option and other binary enums the predicate itself is
             // the discriminant. Its polarity follows the layout.
@@ -1921,7 +1921,7 @@ pub(crate) fn vtable_flags() -> MemFlags {
 }
 
 pub(crate) fn vtable_entry(fx: &mut FunctionCx<'_, '_, '_>, vtable: Value, idx: usize) -> Value {
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     fx.bcx.load(ptr, vtable_flags(), vtable, (idx * ptr.bytes() as usize) as i32)
 }
 
@@ -1931,7 +1931,7 @@ pub(crate) fn size_and_align_of<'tcx>(
     layout: TyAndLayout<'tcx>,
     info: Option<Value>,
 ) -> (Value, Value) {
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     if layout.is_sized() {
         return (
             fx.bcx.iconst(ptr, layout.size.bytes() as i64),
@@ -1981,7 +1981,7 @@ fn unsized_info<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, source: Ty<'tcx>, targe
     let (source, target) = fx.tcx.struct_lockstep_tails_for_codegen(source, target, fx.typing_env());
     match (&source.kind(), &target.kind()) {
         (&ty::Array(_, len), &ty::Slice(_)) => {
-            fx.bcx.iconst(fx.ptr_ty(), len.try_to_target_usize(fx.tcx).expect("monomorphic const") as i64)
+            fx.bcx.iconst(fx.pointer_type(), len.try_to_target_usize(fx.tcx).expect("monomorphic const") as i64)
         }
         (&ty::Dynamic(data_a, _), &ty::Dynamic(data_b, _)) => {
             let old_info = old_info.expect("missing old info for trait upcasting");
@@ -1998,7 +1998,7 @@ fn unsized_info<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, source: Ty<'tcx>, targe
             let trait_ref = data.principal().map(|p| fx.tcx.instantiate_bound_regions_with_erased(p));
             crate::constant::vtable_addr(fx, source, trait_ref)
         }
-        _ => bug(format_args!("unsized_info: invalid unsizing {source:?} -> {target:?}")),
+        _ => codegen_ice(format_args!("unsized_info: invalid unsizing {source:?} -> {target:?}")),
     }
 }
 
@@ -2029,7 +2029,7 @@ fn unsize_ptr<'tcx>(
             }
             result.unwrap()
         }
-        _ => bug(format_args!("unsize_ptr: bad types")),
+        _ => codegen_ice(format_args!("unsize_ptr: bad types")),
     }
 }
 
@@ -2067,7 +2067,7 @@ pub(crate) fn coerce_unsized_into<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, src: 
                 }
             }
         }
-        _ => bug(format_args!("coerce_unsized_into: invalid coercion {src_ty:?} -> {dst_ty:?}")),
+        _ => codegen_ice(format_args!("coerce_unsized_into: invalid coercion {src_ty:?} -> {dst_ty:?}")),
     }
 }
 

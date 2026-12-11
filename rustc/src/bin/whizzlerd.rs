@@ -209,7 +209,7 @@ impl CompileRequest {
     }
 }
 
-fn pruned_incr_dir(rlib: &str) -> PathBuf {
+fn pruned_incremental_dir(rlib: &str) -> PathBuf {
     // Place pruned incremental state on fast internal NVMe rather than a potentially
     // slow external target volume (`serialize_dep_graph` drops from ~6.3s to <1s).
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -227,7 +227,7 @@ fn pruned_incr_dir(rlib: &str) -> PathBuf {
 /// Finalize any `s-*-working` incremental session directories under `incr_root`
 /// after `Callbacks::after_analysis` returns `Compilation::Stop` (which skips
 /// `rustc_interface`'s `Linker::link` -> `finalize_session_directory`).
-fn finalize_pruned_incr_sessions(incr_root: &std::path::Path) {
+fn finalize_pruned_incremental_sessions(incr_root: &std::path::Path) {
     let Ok(crate_dirs) = std::fs::read_dir(incr_root) else {
         return;
     };
@@ -337,7 +337,7 @@ fn prepare_rustc_args(req: &CompileRequest) -> Vec<String> {
     if is_pruned {
         out.push("--cap-lints=allow".to_string());
         if let Some(ref rlib) = req.delta_rlib {
-            let pruned_incr = pruned_incr_dir(rlib);
+            let pruned_incr = pruned_incremental_dir(rlib);
             let _ = std::fs::create_dir_all(&pruned_incr);
             out.push(format!("-Cincremental={}", pruned_incr.display()));
         }
@@ -485,8 +485,8 @@ fn handle_compile(
                 && !req.changed_files.is_empty()
                 && let Some(ref rlib) = req.delta_rlib
             {
-                let incr_dir = pruned_incr_dir(rlib);
-                let _ = std::thread::spawn(move || finalize_pruned_incr_sessions(&incr_dir));
+                let incr_dir = pruned_incremental_dir(rlib);
+                let _ = std::thread::spawn(move || finalize_pruned_incremental_sessions(&incr_dir));
             }
             (true, 0, elapsed_ms, delta_hit, replied_early)
         }

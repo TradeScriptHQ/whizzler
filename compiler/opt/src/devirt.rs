@@ -208,7 +208,7 @@ impl Walk<'_> {
                     }
                     Some((set.into_iter().map(|(s, o)| (s, norm(o.wrapping_add(k)))).collect(), low))
                 }
-                InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) && ty == f.ptr_ty() => {
+                InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) && ty == f.pointer_type() => {
                     let (tables, low) = self.targets(f, addr)?;
                     if low != CLOSED || tables.is_empty() {
                         return None;
@@ -289,7 +289,7 @@ pub(crate) fn run(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut aliased = false;
     // A block parameter that is one address on every edge is that address
     // (so that the callees it is passed to, and the stores of it, see it).
-    let ptr_ty = f.ptr_ty();
+    let ptr_ty = f.pointer_type();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
@@ -304,7 +304,7 @@ pub(crate) fn run(f: &mut Function, decls: &ModuleDecls) -> bool {
             let Some(set) = w.resolve(f, p) else { continue };
             let &[(sym, off)] = &set[..] else { continue };
             let Ok(offset) = i32::try_from(off) else { continue };
-            let (new, value) = util::make1(f, InstData::SymbolAddr { sym, offset }, ptr_ty);
+            let (new, value) = util::make_single_result_inst(f, InstData::SymbolAddr { sym, offset }, ptr_ty);
             // (A landing pad stays the first instruction of its block.)
             let insts = &f.blocks[b.index()].insts;
             let at = insts.iter().position(|&i| !matches!(f.insts[i.index()], InstData::LandingPad)).unwrap_or(insts.len());
@@ -339,7 +339,7 @@ pub(crate) fn run(f: &mut Function, decls: &ModuleDecls) -> bool {
                     };
                     if let Some(data) = data {
                         // The constant takes the load's place.
-                        let (new, value) = util::make1(f, data, ty);
+                        let (new, value) = util::make_single_result_inst(f, data, ty);
                         let old = f.first_result(inst);
                         f.replace_uses(old, value);
                         f.blocks[b.index()].insts[k] = new;

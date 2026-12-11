@@ -25,7 +25,7 @@ use crate::util::{self, incoming_edges, remove_block_params};
 use crate::PassCtx;
 
 /// `v` as `base + offset` through adds and subtractions of constants.
-fn base_off(f: &Function, mut v: Value) -> (Value, i64) {
+fn base_and_offset(f: &Function, mut v: Value) -> (Value, i64) {
     let mut off = 0i64;
     for _ in 0..8 {
         v = f.resolve(v);
@@ -39,10 +39,10 @@ fn base_off(f: &Function, mut v: Value) -> (Value, i64) {
         match op {
             BinaryOp::Iadd => {
                 if let Some((_, k)) = util::iconst_of(f, b) {
-                    off = off.wrapping_add(util::sext(ty, k) as i64);
+                    off = off.wrapping_add(util::sign_extend(ty, k) as i64);
                     v = a;
                 } else if let Some((_, k)) = util::iconst_of(f, a) {
-                    off = off.wrapping_add(util::sext(ty, k) as i64);
+                    off = off.wrapping_add(util::sign_extend(ty, k) as i64);
                     v = b;
                 } else {
                     break;
@@ -50,7 +50,7 @@ fn base_off(f: &Function, mut v: Value) -> (Value, i64) {
             }
             BinaryOp::Isub => {
                 let Some((_, k)) = util::iconst_of(f, b) else { break };
-                off = off.wrapping_sub(util::sext(ty, k) as i64);
+                off = off.wrapping_sub(util::sign_extend(ty, k) as i64);
                 v = a;
             }
             _ => break,
@@ -85,7 +85,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             debug_assert_eq!(f.list(bc.args).len(), n);
             for k in 0..n {
                 let a = f.list(bc.args)[k];
-                args.push(base_off(f, a));
+                args.push(base_and_offset(f, a));
             }
         }
         let mut found: Option<(usize, usize, i64)> = None;
@@ -102,7 +102,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 let mut c: Option<i64> = None;
                 let mut advances = false;
                 let mut needs_recurrence = wide;
-                let signed_offset = |x: i64| util::sext(ty, x as u128) as i64;
+                let signed_offset = |x: i64| util::sign_extend(ty, x as u128) as i64;
                 for e in 0..edges.len() {
                     let (bp, op) = args[e * n + i];
                     let (bq, oq) = args[e * n + j];
@@ -140,14 +140,14 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         };
         let ty = f.value_type(params[j]);
         let new = if ty != f.value_type(params[i]) {
-            let (ti, tv) = util::make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: params[i] }, ty);
+            let (ti, tv) = util::make_single_result_inst(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: params[i] }, ty);
             f.blocks[b.index()].insts.insert(0, ti);
             tv
         } else if c == 0 {
             params[i]
         } else {
             let (ki, kv) = util::make_const(f, ty, util::mask(ty, c as i128 as u128)).unwrap();
-            let (ai, av) = util::make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [params[i], kv] }, ty);
+            let (ai, av) = util::make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [params[i], kv] }, ty);
             f.blocks[b.index()].insts.splice(0..0, [ki, ai]);
             av
         };
@@ -186,7 +186,7 @@ fn facts(f: &Function, a: &util::Analyses, mut b: Block, stop: Option<Block>, mu
         if Some(b) == stop {
             return false;
         }
-        let Some(d) = a.dt().idom(b) else { return false };
+        let Some(d) = a.dom_tree().idom(b) else { return false };
         if d == b {
             return false;
         }
@@ -268,7 +268,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         let ValueDef::Param(h, k) = f.values[iv.index()].def else { continue };
-        if h == f.entry_block().unwrap() || !a.dt().is_reachable(b) {
+        if h == f.entry_block().unwrap() || !a.dom_tree().is_reachable(b) {
             continue;
         }
         // `len` is defined before the loop.
@@ -277,7 +277,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
             ValueDef::Result(d, _) => blocks[d.index()],
             ValueDef::Alias(_) => continue,
         };
-        if len_home == Block::INVALID || a.dt().dominates(h, len_home) || !nonzero_in(f, &a, cx, len, b) {
+        if len_home == Block::INVALID || a.dom_tree().dominates(h, len_home) || !nonzero_in(f, &a, cx, len, b) {
             continue;
         }
         let r = f.inst_results(i).next().unwrap();
@@ -301,7 +301,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
         for &(t, e) in &edges {
             let src = blocks[t.index()];
             let arg = f.resolve(f.list(util::edge(f, t, e as usize).args)[k]);
-            if !a.dt().dominates(h, src) {
+            if !a.dom_tree().dominates(h, src) {
                 entry.push((t, e, arg));
                 continue;
             }
@@ -335,12 +335,12 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
                 } else {
                     let (zi, zv) = util::make_const(f, ty, 0).unwrap();
                     let (oi, ov) = util::make_const(f, ty, 1).unwrap();
-                    let (ci, cv) = util::make1(f, InstData::Icmp { cc: IntCC::Eq, args: [len, zv] }, Type::I8);
-                    let (si, sv) = util::make1(f, InstData::Select { cond: cv, args: [ov, len] }, ty);
+                    let (ci, cv) = util::make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [len, zv] }, Type::I8);
+                    let (si, sv) = util::make_single_result_inst(f, InstData::Select { cond: cv, args: [ov, len] }, ty);
                     new.extend([zi, oi, ci, si]);
                     sv
                 };
-                let (ri, rv) = util::make1(f, InstData::Binary { op: BinaryOp::Urem, args: [i0, d] }, ty);
+                let (ri, rv) = util::make_single_result_inst(f, InstData::Binary { op: BinaryOp::Urem, args: [i0, d] }, ty);
                 new.push(ri);
                 let end = f.end_insert_pos(src);
                 let tail = &f.blocks[src.index()].insts[end..];
@@ -368,9 +368,9 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
                         let home = blocks[d.index()];
                         let (oi, ov) = util::make_const(f, ty, 1).unwrap();
                         let (zi, zv) = util::make_const(f, ty, 0).unwrap();
-                        let (ai, av) = util::make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [r, ov] }, ty);
-                        let (ci, cv) = util::make1(f, InstData::Icmp { cc: IntCC::Eq, args: [av, len] }, Type::I8);
-                        let (si, sv) = util::make1(f, InstData::Select { cond: cv, args: [zv, av] }, ty);
+                        let (ai, av) = util::make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [r, ov] }, ty);
+                        let (ci, cv) = util::make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [av, len] }, Type::I8);
+                        let (si, sv) = util::make_single_result_inst(f, InstData::Select { cond: cv, args: [zv, av] }, ty);
                         let at = f.blocks[home.index()].insts.iter().position(|&x| x == d).unwrap() + 1;
                         f.blocks[home.index()].insts.splice(at..at, [oi, zi, ai, ci, si]);
                         stepped.push((next, sv));

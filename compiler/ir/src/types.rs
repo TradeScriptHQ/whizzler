@@ -199,7 +199,7 @@ impl AbiParam {
     pub fn new(ty: Type) -> Self {
         AbiParam { ty, ext: ArgExt::None, purpose: ArgPurpose::Normal }
     }
-    pub fn ext(ty: Type, ext: ArgExt) -> Self {
+    pub fn with_extension(ty: Type, ext: ArgExt) -> Self {
         AbiParam { ty, ext, purpose: ArgPurpose::Normal }
     }
     pub fn sret() -> Self {

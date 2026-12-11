@@ -523,13 +523,13 @@ fn send_patch(sock_path: &Path, dylib_path: &Path, syms: &[String]) -> Result<St
 }
 
 #[cfg(not(unix))]
-pub fn cmd(_args: &[String]) -> i32 {
+pub fn run(_args: &[String]) -> i32 {
     eprintln!("whizzler watch: hot-patching is currently supported on Unix (macOS / Linux) hosts only");
     1
 }
 
 #[cfg(unix)]
-pub fn cmd(args: &[String]) -> i32 {
+pub fn run(args: &[String]) -> i32 {
     let mut bin_name: Option<String> = None;
     let mut crate_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut prewarm_arg: Option<PathBuf> = None;

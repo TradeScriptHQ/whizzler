@@ -474,7 +474,7 @@ struct BlockPredecessors<'a> {
 }
 
 impl BlockPredecessors<'_> {
-    fn at(&self, block: usize) -> &[u32] {
+    fn edits_at(&self, block: usize) -> &[u32] {
         &self.blocks[self.offsets[block] as usize..self.offsets[block + 1] as usize]
     }
 }
@@ -510,7 +510,7 @@ fn mirrors_at_block_starts(
             // the next round).
             let mut inb: Option<Holds> = None;
             if b > 0 {
-                for &p in predecessors.at(b) {
+                for &p in predecessors.edits_at(b) {
                     let Some(po) = &outs[p as usize] else { continue };
                     match &mut inb {
                         None => inb = Some(po.clone()),
@@ -617,7 +617,7 @@ fn hoist_partial_reloads(
     // (index in `edits` to insert before, the reload)
     let mut inserts: Vec<(u32, Edit)> = Vec::new();
     for (h, blk) in f.blocks.iter().enumerate() {
-        let ps = predecessors.at(h);
+        let ps = predecessors.edits_at(h);
         if h == 0 || ps.len() < 2 || ranges[h].0 == ranges[h].1 || ps.iter().any(|&p| outs[p as usize].is_none()) {
             continue;
         }
@@ -1853,7 +1853,7 @@ impl RegAllocator {
         let t0 = now();
         self.prepare(f, env)?;
         self.find_loops(f);
-        self.build_copy_adj(f.vreg_class.len());
+        self.build_copy_adjacency(f.vreg_class.len());
         let t1 = now();
         self.build_intervals(f, env)?;
         let t2 = now();
@@ -2723,7 +2723,7 @@ impl RegAllocator {
     // --------------------------------------------------------- allocation
 
     /// Indexes `copy_edges` per vreg, weighted by block (loop depth).
-    fn build_copy_adj(&mut self, nv: usize) {
+    fn build_copy_adjacency(&mut self, nv: usize) {
         self.copy_adj_start.clear();
         self.copy_adj_start.resize(nv + 1, 0);
         self.copy_adj.clear();
@@ -2756,7 +2756,7 @@ impl RegAllocator {
     }
 
     #[inline]
-    fn copy_adj_of(&self, v: u32) -> &[(u32, u32, u32)] {
+    fn copy_adjacency_of(&self, v: u32) -> &[(u32, u32, u32)] {
         match self.copy_adj_start.get(v as usize + 1) {
             Some(&e) => &self.copy_adj[self.copy_adj_start[v as usize] as usize..e as usize],
             None => &[],
@@ -2780,7 +2780,7 @@ impl RegAllocator {
                 out.push((r, w));
             }
         };
-        for &(n, w, _) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, w, _) in self.copy_adjacency_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
             let w = u64::from(w) * 2;
             if n & PREG_TAG != 0 {
                 // A copy from or to a fixed register (an argument, a
@@ -2795,7 +2795,7 @@ impl RegAllocator {
                 add(out, r, w);
                 continue;
             }
-            for &(n2, w2, _) in self.copy_adj_of(n).iter().take(MAX_HINT_NEIGHBORS) {
+            for &(n2, w2, _) in self.copy_adjacency_of(n).iter().take(MAX_HINT_NEIGHBORS) {
                 if n2 == vreg {
                     continue;
                 }
@@ -2821,7 +2821,7 @@ impl RegAllocator {
     fn cycle_regs(&self, vreg: u32) -> (PRegSet, bool) {
         let mut set = PRegSet::EMPTY;
         let mut hot = false;
-        for &(n, w, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, w, blk) in self.copy_adjacency_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
             if n & PREG_TAG != 0 {
                 continue;
             }
@@ -3167,7 +3167,7 @@ impl RegAllocator {
     }
 
     #[inline]
-    fn std_mask_for(&self, class: RegClass) -> PRegSet {
+    fn call_clobber_mask_for(&self, class: RegClass) -> PRegSet {
         if class == RegClass::Vector {
             self.std_clobber_mask.union(self.std_vec_clobber_mask)
         } else {
@@ -3176,7 +3176,7 @@ impl RegAllocator {
     }
 
     #[inline]
-    fn next_std_clobber(&self, scan: &mut [u32], cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+    fn next_call_clobber(&self, scan: &mut [u32], cur: &Interval, start: u32, limit: u32) -> Option<u32> {
         if limit <= start || self.std_clobbers.first().is_none_or(|x| x.from >= cur.end().min(limit)) {
             return None;
         }
@@ -3226,8 +3226,8 @@ impl RegAllocator {
     /// range, so the hint cannot introduce an extra split at a clobber.
     #[inline]
     fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
-        if self.std_mask_for(it.class).contains(r)
-            && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
+        if self.call_clobber_mask_for(it.class).contains(r)
+            && self.next_call_clobber(&mut [], it, it.start(), it.end()).is_some()
         {
             return true;
         }
@@ -3253,8 +3253,8 @@ impl RegAllocator {
         // Fast path: track whole-interval register conflicts in a 16-byte bitset
         // instead of filling a 512-byte `free_until` array on every interval.
         let mut scan = std::mem::take(&mut self.fixed_scan);
-        let std_mask = self.std_mask_for(cur.class);
-        let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
+        let std_mask = self.call_clobber_mask_for(cur.class);
+        let std_hit = if !std_mask.is_empty() { self.next_call_clobber(&mut scan, cur, start, end) } else { None };
         let mut blocked = if std_hit.is_some() { std_mask } else { PRegSet::EMPTY };
         for &e in &self.active {
             let pr = PReg(e.reg);
@@ -3512,8 +3512,8 @@ impl RegAllocator {
                 }
             }
             let mut scan = std::mem::take(&mut self.fixed_scan);
-            let std_mask = self.std_mask_for(cur.class);
-            let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
+            let std_mask = self.call_clobber_mask_for(cur.class);
+            let std_hit = if !std_mask.is_empty() { self.next_call_clobber(&mut scan, cur, start, end) } else { None };
             for &r in regs {
                 let mut p = if std_mask.contains(r) { std_hit } else { None };
                 let lim = p.unwrap_or(u32::MAX);
@@ -4139,7 +4139,7 @@ impl RegAllocator {
                     continue;
                 }
                 if !built {
-                    self.build_occ(occ);
+                    self.build_reg_occupancy(occ);
                     built = true;
                 }
                 scores.sort_unstable_by_key(|&(_, score)| Reverse(score));
@@ -4219,7 +4219,7 @@ impl RegAllocator {
                 }
                 scores.sort_unstable_by_key(|&(_, score)| Reverse(score));
                 if !built {
-                    self.build_occ(&mut occ);
+                    self.build_reg_occupancy(&mut occ);
                     built = true;
                 }
                 for &(to, score) in &scores {
@@ -4258,7 +4258,7 @@ impl RegAllocator {
     /// The allocated virtual ranges of each register, sorted by start.
     /// Fixed ranges are checked separately because a fixed and a virtual
     /// name may overlap when both refer to the value of an outgoing copy.
-    fn build_occ(&mut self, occ: &mut Vec<Vec<(Range, u32)>>) {
+    fn build_reg_occupancy(&mut self, occ: &mut Vec<Vec<(Range, u32)>>) {
         if occ.len() < PREG_LIMIT as usize {
             occ.resize_with(PREG_LIMIT as usize, Vec::new);
             self.occ_nonempty = PRegSet::EMPTY;

@@ -211,7 +211,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
             let v = match value {
                 Some(v) => v,
                 // Reading an output before writing it: any value will do.
-                None => zero(fx, carrier),
+                None => emit_zero_const(fx, carrier),
             };
             fields.push(f);
             types.push_str(&carrier.to_string());
@@ -230,7 +230,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
         let Slot::Reg { carrier, value, out: Some(place), .. } = slot else { continue };
         let v = match value {
             Some(v) => v,
-            None => zero(fx, carrier),
+            None => emit_zero_const(fx, carrier),
         };
         let v = from_carrier(fx, v, place.layout());
         place.write_cvalue(fx, CValue::by_val(v, place.layout()));
@@ -909,7 +909,7 @@ fn assemble(mn: &str, args: &[Arg], class_of: &dyn Fn(usize) -> Option<Class>) -
 fn carrier_of<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, rustc_middle::ty::Ty<'tcx>>, class: Class) -> Option<Type> {
     let bytes = layout.size.bytes();
     let float = match layout.backend_repr {
-        BackendRepr::Scalar(s) => fx.scalar_ty(s).is_float(),
+        BackendRepr::Scalar(s) => fx.scalar_type(s).is_float(),
         BackendRepr::SimdVector { .. } => false,
         _ => return None,
     };
@@ -923,7 +923,7 @@ fn carrier_of<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayou
     })
 }
 
-fn int_of(bits: u32) -> Type {
+fn int_type_for_bits(bits: u32) -> Type {
     Type::int(bits).unwrap_or(Type::I64)
 }
 
@@ -933,7 +933,7 @@ fn int_of(bits: u32) -> Type {
 fn to_carrier<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, class: Class) -> Option<(Type, Value)> {
     let carrier = carrier_of(fx, v.layout(), class)?;
     let mut x = v.load_scalar(fx);
-    let ty = fx.bcx.ty(x);
+    let ty = fx.bcx.value_type(x);
     if ty == carrier {
         return Some((carrier, x));
     }
@@ -942,32 +942,32 @@ fn to_carrier<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, class: C
     }
     // To an integer of the value's size, widened to the carrier's size.
     if ty.is_float() {
-        x = fx.bitcast_to(x, int_of(ty.bits()));
+        x = fx.bitcast_to(x, int_type_for_bits(ty.bits()));
     } else if ty.is_vector() {
         return None;
     }
-    x = fx.bcx.int_cast(x, int_of(carrier.bits()), false);
+    x = fx.bcx.int_cast(x, int_type_for_bits(carrier.bits()), false);
     Some((carrier, fx.bitcast_to(x, carrier)))
 }
 
 /// The inverse of [`to_carrier`] for an output of this layout.
 fn from_carrier<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value, layout: rustc_abi::TyAndLayout<'tcx, rustc_middle::ty::Ty<'tcx>>) -> Value {
     let ty = match layout.backend_repr {
-        BackendRepr::Scalar(s) => fx.scalar_ty(s),
+        BackendRepr::Scalar(s) => fx.scalar_type(s),
         // 8-byte vectors travel as an f64, like the rest of the plugin has them.
         _ if layout.size.bytes() == 8 => Type::F64,
         _ => Type::V128,
     };
-    let from = fx.bcx.ty(v);
+    let from = fx.bcx.value_type(v);
     if from == ty {
         return v;
     }
-    let mut x = fx.bitcast_to(v, int_of(from.bits()));
-    x = fx.bcx.int_cast(x, int_of(ty.bits()), false);
+    let mut x = fx.bitcast_to(v, int_type_for_bits(from.bits()));
+    x = fx.bcx.int_cast(x, int_type_for_bits(ty.bits()), false);
     fx.bitcast_to(x, ty)
 }
 
-fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
+fn emit_zero_const(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
     if ty == Type::V128 {
         let z = fx.bcx.fconst_bits(Type::F64, 0);
         fx.bcx.splat(whizzler_ir::VecShape::F64x2, z)

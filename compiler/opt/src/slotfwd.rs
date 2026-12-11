@@ -80,7 +80,7 @@ fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut Slot
 
 fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) -> (bool, bool) {
     #[inline(always)]
-    fn res<const R: bool>(f: &Function, v: Value) -> Value {
+    fn resolve_value<const R: bool>(f: &Function, v: Value) -> Value {
         if R { v } else { f.resolve(v) }
     }
     sc.der_index.clear();
@@ -121,7 +121,7 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                 }
                 _ if !has_der => {}
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                    let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                    let (x, y) = (resolve_value::<RESOLVED>(f, x), resolve_value::<RESOLVED>(f, y));
                     let ((slot, base), other) = match (der.get(x), der.get(y)) {
                         (Some(base), None) => (base, y),
                         (None, Some(base)) => (base, x),
@@ -132,36 +132,36 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                         }
                         (None, None) => continue,
                     };
-                    let offset = base.and_then(|o| iconst_of(f, other).and_then(|(ty, c)| o.checked_add(crate::util::sext(ty, c) as i64)));
+                    let offset = base.and_then(|o| iconst_of(f, other).and_then(|(ty, c)| o.checked_add(crate::util::sign_extend(ty, c) as i64)));
                     der.insert(f.first_result(i), (slot, offset));
                 }
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
-                    if let Some(dv) = der.get(res::<RESOLVED>(f, arg)) {
+                    if let Some(dv) = der.get(resolve_value::<RESOLVED>(f, arg)) {
                         der.insert(f.first_result(i), dv);
                     }
                 }
                 InstData::Unary { arg, .. } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, arg)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, arg)) {
                         slots[s as usize].bad = true;
                     }
                 }
                 InstData::Binary { args: [x, y], .. } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, x)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, x)) {
                         slots[s as usize].bad = true;
                     }
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, y)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, y)) {
                         slots[s as usize].bad = true;
                     }
                 }
                 InstData::Select { cond, args: [x, y] } => {
                     for v in [cond, x, y] {
-                        if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                        if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                             slots[s as usize].bad = true;
                         }
                     }
                 }
                 InstData::Load { addr, ty, flags, offset } if !flags.contains(MemFlags::VOLATILE) => {
-                    if let Some((s, Some(base))) = der.get(res::<RESOLVED>(f, addr)) {
+                    if let Some((s, Some(base))) = der.get(resolve_value::<RESOLVED>(f, addr)) {
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
                             sl.loads.push(access(f.first_result(i), base + offset as i64, ty.bytes()));
@@ -170,10 +170,10 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                 }
                 InstData::Store { value, addr, flags, offset } if !flags.contains(MemFlags::VOLATILE) => {
                     // Storing a slot address escapes it, including when it is stored into itself.
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, value)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, value)) {
                         slots[s as usize].bad = true;
                     }
-                    if let Some((s, base)) = der.get(res::<RESOLVED>(f, addr)) {
+                    if let Some((s, base)) = der.get(resolve_value::<RESOLVED>(f, addr)) {
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
                             match base {
@@ -185,60 +185,60 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                 }
                 InstData::Call { callee, .. } if is_mem_read_call(decls, callee) => {}
                 InstData::MemOp { kind: kind @ (MemOpKind::Copy | MemOpKind::Move), args: [dst, src, _] } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, dst)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, dst)) {
                         slots[s as usize].bad = true;
                         if kind == MemOpKind::Copy
-                            && matches!(f.value_inst_data(res::<RESOLVED>(f, src)), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
+                            && matches!(f.value_inst_data(resolve_value::<RESOLVED>(f, src)), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
                         {
                             has_const_copy = true;
                         }
                     }
                 }
                 InstData::AtomicLoad { addr: arg, .. } | InstData::Splat { arg, .. } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, arg)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, arg)) {
                         slots[s as usize].bad = true;
                     }
                 }
                 InstData::Overflow { args: [a, b2], .. }
                 | InstData::AtomicStore { value: a, addr: b2, .. } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, a)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, a)) {
                         slots[s as usize].bad = true;
                     }
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, b2)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, b2)) {
                         slots[s as usize].bad = true;
                     }
                 }
                 InstData::Return { args } => {
                     for &v in f.list(args) {
-                        if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                        if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                             slots[s as usize].bad = true;
                         }
                     }
                 }
                 InstData::Jump { dest } => {
                     for &v in f.list(dest.args) {
-                        if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                        if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                             slots[s as usize].bad = true;
                         }
                     }
                 }
                 InstData::Brif { cond, then_dest, else_dest } => {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, cond)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, cond)) {
                         slots[s as usize].bad = true;
                     }
                     for &v in f.list(then_dest.args) {
-                        if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                        if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                             slots[s as usize].bad = true;
                         }
                     }
                     for &v in f.list(else_dest.args) {
-                        if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                        if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                             slots[s as usize].bad = true;
                         }
                     }
                 }
                 _ => f.for_each_arg(i, |v| {
-                    if let Some((s, _)) = der.get(res::<RESOLVED>(f, v)) {
+                    if let Some((s, _)) = der.get(resolve_value::<RESOLVED>(f, v)) {
                         slots[s as usize].bad = true;
                     }
                 }),
@@ -295,7 +295,7 @@ pub(crate) fn run_with_info(f: &mut Function, cx: &PassCtx) -> (bool, bool, bool
                     let dominates = if store.block == load.block {
                         store.pos < load.pos
                     } else {
-                        dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt().dominates(store.block, load.block)
+                        dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dom_tree().dominates(store.block, load.block)
                     };
                     if !dominates {
                         continue;
@@ -309,7 +309,7 @@ pub(crate) fn run_with_info(f: &mut Function, cx: &PassCtx) -> (bool, bool, bool
                 None => const_data(ty, 0),
             };
             let Some(data) = replacement else { continue };
-            let (ci, cv) = make1(f, data, ty);
+            let (ci, cv) = make_single_result_inst(f, data, ty);
             f.blocks[load.block.index()].insts[load.pos as usize] = ci;
             f.replace_uses(load.value, cv);
             alias_bloom |= 1u64 << (load.value.0 & 63);

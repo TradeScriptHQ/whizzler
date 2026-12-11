@@ -30,7 +30,7 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     // The lowering and emission orders use the same CFG and loop analysis.
     // Compute both before changing the layout, which invalidates the cache.
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     let subtrees = loop_subtrees(li);
     let stays = |b: Block, s: Block| match li.block_loop[b.index()] {
         None => true,

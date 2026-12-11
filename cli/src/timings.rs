@@ -58,12 +58,12 @@ pub fn now_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
 }
 
-fn clean(s: &str) -> String {
+fn sanitize_tsv_field(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
 fn append_to(path: &Path, fields: &[&str]) {
-    let line = fields.iter().map(|f| clean(f)).collect::<Vec<_>>().join("\t") + "\n";
+    let line = fields.iter().map(|f| sanitize_tsv_field(f)).collect::<Vec<_>>().join("\t") + "\n";
     if let Ok(mut f) = std::fs::File::options().append(true).create(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
@@ -379,7 +379,7 @@ pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
 
 // -------------------------------------------------------------- terminal
 
-pub fn secs(us: u64) -> String {
+pub fn format_duration_us(us: u64) -> String {
     if us >= 60_000_000 {
         format!("{}m{:02.0}s", us / 60_000_000, (us % 60_000_000) as f64 / 1e6)
     } else if us >= 10_000_000 {
@@ -392,7 +392,7 @@ pub fn secs(us: u64) -> String {
 }
 
 /// A horizontal bar of `width` cells for `v / max`, in eighths.
-pub fn bar(v: u64, max: u64, width: usize) -> String {
+pub fn render_bar(v: u64, max: u64, width: usize) -> String {
     const PARTS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
     if max == 0 {
         return String::new();
@@ -428,7 +428,7 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
     let _ = writeln!(
         out,
         "whizzler timings: {} wall, {} ({} store {}, {} compiled{})",
-        secs(s.wall),
+        format_duration_us(s.wall),
         plural(t.units.len(), "rustc invocation"),
         s.hits,
         if s.hits == 1 { "hit" } else { "hits" },
@@ -462,7 +462,7 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
     let _ = writeln!(out, "\nSlowest crates");
     for u in slow.iter().take(if top == 0 { usize::MAX } else { top }) {
         let name: String = unit_name(u).chars().take(width).collect();
-        let _ = writeln!(out, "  {name:<width$} {:>8}  {:<32} {}", secs(u.duration()), bar(u.duration(), max, 32), label(u));
+        let _ = writeln!(out, "  {name:<width$} {:>8}  {:<32} {}", format_duration_us(u.duration()), render_bar(u.duration(), max, 32), label(u));
     }
     if !s.critical_path.is_empty() {
         let names: Vec<String> = s.critical_path.iter().map(|&i| t.units[i].name.clone()).collect();
@@ -471,14 +471,14 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
         } else {
             names.join(" → ")
         };
-        let _ = writeln!(out, "\nCritical path (estimated): {}, {}\n  {shown}", secs(s.critical_time(t)), plural(names.len(), "crate"));
+        let _ = writeln!(out, "\nCritical path (estimated): {}, {}\n  {shown}", format_duration_us(s.critical_time(t)), plural(names.len(), "crate"));
     }
     let pmax = s.phases.iter().map(|p| p.1).max().unwrap_or(0);
     if pmax > 0 {
         let _ = writeln!(out, "\nPhases (summed over crates; opt and codegen over the backend's threads)");
         let hit_time: u64 = t.units.iter().filter(|u| u.status == "hit").map(Unit::duration).sum();
         for (name, us) in s.phases.iter().copied().chain([("store hits", hit_time)]) {
-            let _ = writeln!(out, "  {name:<10} {:>8}  {}", secs(us), bar(us, pmax.max(hit_time), 32));
+            let _ = writeln!(out, "  {name:<10} {:>8}  {}", format_duration_us(us), render_bar(us, pmax.max(hit_time), 32));
         }
     }
     out
@@ -521,7 +521,7 @@ pub fn to_json(t: &Timeline, s: &Summary) -> Value {
 
 // ------------------------------------------------------------------ HTML
 
-fn esc(s: &str) -> String {
+fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
@@ -563,7 +563,7 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
     let step = nice_step(t.wall / 10);
     let mut tick = 0;
     while tick <= t.wall && step > 0 {
-        let _ = write!(svg, r#"<line class="grid" x1="{0:.1}" x2="{0:.1}" y1="{1}" y2="{height}"/><text class="axis" x="{0:.1}" y="14">{2}</text>"#, x(tick), TOP - 4.0, secs(tick));
+        let _ = write!(svg, r#"<line class="grid" x1="{0:.1}" x2="{0:.1}" y1="{1}" y2="{height}"/><text class="axis" x="{0:.1}" y="14">{2}</text>"#, x(tick), TOP - 4.0, format_duration_us(tick));
         tick += step;
     }
     for (i, u) in t.units.iter().enumerate() {
@@ -575,26 +575,26 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
             _ => "miss",
         };
         let crit = if critical.contains(&i) { " crit" } else { "" };
-        let phases: Vec<String> = u.phases.iter().map(|(k, v)| format!("{k} {}", secs(*v))).collect();
+        let phases: Vec<String> = u.phases.iter().map(|(k, v)| format!("{k} {}", format_duration_us(*v))).collect();
         let title = format!(
             "{} — {} ({}){}{}\nstart {}, end {}{}",
             unit_name(u),
-            secs(u.duration()),
+            format_duration_us(u.duration()),
             label(u),
             if u.detail.is_empty() { String::new() } else { format!(": {}", u.detail) },
             if critical.contains(&i) { "\non the critical path" } else { "" },
-            secs(u.start),
-            secs(u.end),
+            format_duration_us(u.start),
+            format_duration_us(u.end),
             if phases.is_empty() { String::new() } else { format!("\n{}", phases.join(", ")) }
         );
         let _ = write!(
             svg,
             r#"<g class="u {class}{crit}"><title>{}</title><rect x="{x0:.1}" y="{y:.1}" width="{w:.1}" height="{}" rx="3"/>"#,
-            esc(&title),
+            escape_html(&title),
             LANE - 4.0
         );
         if w > 40.0 {
-            let _ = write!(svg, r#"<text x="{:.1}" y="{:.1}">{}</text>"#, x0 + 4.0, y + LANE - 8.5, esc(&truncate(&u.name, (w / 7.0) as usize)));
+            let _ = write!(svg, r#"<text x="{:.1}" y="{:.1}">{}</text>"#, x0 + 4.0, y + LANE - 8.5, escape_html(&truncate(&u.name, (w / 7.0) as usize)));
         }
         svg.push_str("</g>");
     }
@@ -608,8 +608,8 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
         let _ = write!(
             rows,
             "<tr><td>{}</td><td>{}</td><td data-v=\"{}\">{:.3}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.3}</td></tr>",
-            esc(&unit_name(u)),
-            esc(&label(u)),
+            escape_html(&unit_name(u)),
+            escape_html(&label(u)),
             u.duration(),
             u.duration() as f64 / 1e6,
             ph("frontend"),
@@ -617,12 +617,12 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
             ph("opt"),
             ph("codegen"),
             ph("link"),
-            esc(&u.target),
+            escape_html(&u.target),
             u.start as f64 / 1e6,
         );
     }
     let hit_rate = s.hit_rate().map_or("not used".to_string(), |r| format!("{r:.1}% ({}/{})", s.hits, s.hits + s.misses));
-    let path: Vec<String> = s.critical_path.iter().map(|&i| esc(&t.units[i].name)).collect();
+    let path: Vec<String> = s.critical_path.iter().map(|&i| escape_html(&t.units[i].name)).collect();
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -681,12 +681,12 @@ document.querySelectorAll('#t th').forEach((th, i) => {{
 </script>
 </body></html>
 "#,
-        wall = secs(s.wall),
+        wall = format_duration_us(s.wall),
         units = t.units.len(),
         cpu = s.cpu_utilization(),
         cpus = s.cpus,
         par = s.parallelism(),
-        crit = secs(s.critical_time(t)),
+        crit = format_duration_us(s.critical_time(t)),
         path = if path.is_empty() { "—".to_string() } else { path.join(" → ") },
     )
 }
@@ -726,7 +726,7 @@ struct Opts {
     cargo: Vec<String>,
 }
 
-fn parse_opts(args: &[String]) -> Result<Opts, String> {
+fn parse_options(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { top: 15, ..Opts::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -754,7 +754,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-fn cpus() -> usize {
+fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
@@ -780,13 +780,13 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
     let start = now_us();
     // Set on cargo's environment (and so of every process it starts), not
     // on this one: no `set_var` while threads may run.
-    let code = crate::front::cargo_with(&argv, Some(&path));
+    let code = crate::front::cargo_with_timings_log(&argv, Some(&path));
     append_to(&path, &["build", &start.to_string(), &now_us().to_string(), &code.to_string()]);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((text, code))
 }
 
-pub fn cmd(args: &[String]) -> i32 {
+pub fn run(args: &[String]) -> i32 {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "usage: whizzler timings [--release] [--html PATH] [--json] [--top N] [-- <cargo build args...>]\n\n\
@@ -800,7 +800,7 @@ pub fn cmd(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let o = match parse_opts(args) {
+    let o = match parse_options(args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("whizzler timings: {e} (see whizzler timings --help)");
@@ -832,7 +832,7 @@ pub fn cmd(args: &[String]) -> i32 {
         }
     }
     let t = parse_log(&text);
-    let s = summarize(&t, cpus());
+    let s = summarize(&t, available_cpus());
     if let Some(p) = &o.html {
         match std::fs::write(p, render_html(&t, &s)) {
             Ok(()) if !o.json => eprintln!("whizzler timings: wrote {p}"),
@@ -967,32 +967,32 @@ mod tests {
 
     #[test]
     fn helpers() {
-        assert_eq!(bar(8, 8, 4), "████");
-        assert_eq!(bar(1, 8, 4), "▌");
-        assert_eq!(bar(0, 8, 4), "");
-        assert_eq!(bar(1, 100_000, 4), "▏");
-        assert_eq!(secs(1_500), "1ms");
-        assert_eq!(secs(2_345_000), "2.35s");
-        assert_eq!(secs(42_300_000), "42.3s");
-        assert_eq!(secs(125_000_000), "2m05s");
+        assert_eq!(render_bar(8, 8, 4), "████");
+        assert_eq!(render_bar(1, 8, 4), "▌");
+        assert_eq!(render_bar(0, 8, 4), "");
+        assert_eq!(render_bar(1, 100_000, 4), "▏");
+        assert_eq!(format_duration_us(1_500), "1ms");
+        assert_eq!(format_duration_us(2_345_000), "2.35s");
+        assert_eq!(format_duration_us(42_300_000), "42.3s");
+        assert_eq!(format_duration_us(125_000_000), "2m05s");
         assert_eq!(nice_step(0), 1000);
         assert_eq!(nice_step(4_200), 5000);
         assert_eq!(nice_step(1_300_000), 2_000_000);
         let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        let o = parse_opts(&a("--release --html t.html --json --top 5 -p foo -- --features x")).unwrap();
+        let o = parse_options(&a("--release --html t.html --json --top 5 -p foo -- --features x")).unwrap();
         assert!(o.release && o.json);
         assert_eq!((o.html.as_deref(), o.top), (Some("t.html"), 5));
         assert_eq!(o.cargo, a("-p foo --features x"));
-        assert!(parse_opts(&a("--top")).is_err());
+        assert!(parse_options(&a("--top")).is_err());
     }
 
     #[test]
     fn toolchain_precedes_build_in_cargo_args() {
         let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        let o = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
+        let o = parse_options(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
         assert_eq!(build_argv(&o), a("+nightly-2026-11-13 build --release -p foo"));
-        assert_eq!(cmd(&a("+nightly-2026-11-13 --help")), 0);
-        let forwarded = parse_opts(&a("--manifest-path +project/Cargo.toml")).unwrap();
+        assert_eq!(run(&a("+nightly-2026-11-13 --help")), 0);
+        let forwarded = parse_options(&a("--manifest-path +project/Cargo.toml")).unwrap();
         assert_eq!(build_argv(&forwarded), a("build --manifest-path +project/Cargo.toml"));
     }
 
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(!html.contains("<b>detail"), "{html}");
         assert!(html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"), "{html}");
         assert!(html.contains("&quot;t&quot;&amp;"), "{html}");
-        assert_eq!(esc("a<'\">&"), "a&lt;&#39;&quot;&gt;&amp;");
+        assert_eq!(escape_html("a<'\">&"), "a&lt;&#39;&quot;&gt;&amp;");
     }
 
     #[test]
@@ -1065,11 +1065,11 @@ mod tests {
         let (log_path, html, json_out) = (dir.join("log"), dir.join("t.html"), dir.join("copy"));
         std::fs::write(&log_path, log()).unwrap();
         let s = |p: &std::path::Path| p.display().to_string();
-        assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--html".into(), s(&html), "--save-log".into(), s(&json_out)]), 0);
+        assert_eq!(run(&["--from-log".into(), s(&log_path), "--html".into(), s(&html), "--save-log".into(), s(&json_out)]), 0);
         assert!(std::fs::read_to_string(&html).unwrap().contains("whizzler build timings"));
         assert_eq!(std::fs::read_to_string(&json_out).unwrap(), log());
-        assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
-        assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
+        assert_eq!(run(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
+        assert_eq!(run(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

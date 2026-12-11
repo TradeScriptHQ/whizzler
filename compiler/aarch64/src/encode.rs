@@ -814,11 +814,11 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
 /// shl / ushr / sshr by an immediate (`amt` < lane bits for shl, 1..=lane
 /// bits for the right shifts).
 pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
-    let esize = 8u32 << size;
+    let lane_size_log2 = 8u32 << size;
     let (u, opc, immhb) = match op {
-        VecShiftOp::Shl => (0, 0b01010, esize + amt as u32),
-        VecShiftOp::Ushr => (1, 0b00000, 2 * esize - amt as u32),
-        VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),
+        VecShiftOp::Shl => (0, 0b01010, lane_size_log2 + amt as u32),
+        VecShiftOp::Ushr => (1, 0b00000, 2 * lane_size_log2 - amt as u32),
+        VecShiftOp::Sshr => (0, 0b00000, 2 * lane_size_log2 - amt as u32),
     };
     0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
 }
@@ -829,13 +829,13 @@ pub fn enc_vec_ext(rd: u32, rn: u32, rm: u32, imm: u8) -> u32 {
 }
 
 #[inline]
-fn imm5(size: u8, lane: u8) -> u32 {
+fn encode_neon_imm5(size: u8, lane: u8) -> u32 {
     ((lane as u32) << (size + 1)) | (1 << size)
 }
 
 /// dup vd.T, wn/xn
 pub fn enc_dup_gpr(size: u8, rd: u32, rn: u32) -> u32 {
-    0x4E00_0C00 | (imm5(size, 0) << 16) | (rn << 5) | rd
+    0x4E00_0C00 | (encode_neon_imm5(size, 0) << 16) | (rn << 5) | rd
 }
 
 /// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])
@@ -847,23 +847,23 @@ pub fn enc_fmul_elem_2d(rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool) -> u3
 
 pub fn enc_dup_elem(size: u8, rd: u32, rn: u32, lane: u8, scalar: bool) -> u32 {
     let base = if scalar { 0x5E00_0400 } else { 0x4E00_0400 };
-    base | (imm5(size, lane) << 16) | (rn << 5) | rd
+    base | (encode_neon_imm5(size, lane) << 16) | (rn << 5) | rd
 }
 
 /// umov wd, vn.T[lane] (xd for 64-bit lanes)
 pub fn enc_umov(size: u8, rd: u32, rn: u32, lane: u8) -> u32 {
     let q = if size == 3 { 1 << 30 } else { 0 };
-    0x0E00_3C00 | q | (imm5(size, lane) << 16) | (rn << 5) | rd
+    0x0E00_3C00 | q | (encode_neon_imm5(size, lane) << 16) | (rn << 5) | rd
 }
 
 /// ins vd.T[lane], wn/xn
 pub fn enc_ins_gpr(size: u8, rd: u32, rn: u32, lane: u8) -> u32 {
-    0x4E00_1C00 | (imm5(size, lane) << 16) | (rn << 5) | rd
+    0x4E00_1C00 | (encode_neon_imm5(size, lane) << 16) | (rn << 5) | rd
 }
 
 /// ins vd.T[dst], vn.T[src]
 pub fn enc_ins_elem(size: u8, rd: u32, rn: u32, dst: u8, src: u8) -> u32 {
-    0x6E00_0400 | (imm5(size, dst) << 16) | (((src as u32) << size) << 11) | (rn << 5) | rd
+    0x6E00_0400 | (encode_neon_imm5(size, dst) << 16) | (((src as u32) << size) << 11) | (rn << 5) | rd
 }
 
 /// ld1r {vt.T}, [xn]

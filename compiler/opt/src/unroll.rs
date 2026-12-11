@@ -269,7 +269,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
     } else {
         // Symbolic bounds: same base, constant offsets, equality exit.
         let n = nval?;
-        if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != f.ptr_ty() {
+        if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != f.pointer_type() {
             return None;
         }
         // N must be defined outside the loop.
@@ -743,7 +743,7 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     }
     let removed = remove_unreachable_blocks(f);
     let ana = crate::util::analyses_loops(f);
-    let (dt, li) = (ana.dt(), ana.li());
+    let (dt, li) = (ana.dom_tree(), ana.loop_info());
     if li.loops.is_empty() {
         return removed;
     }
@@ -788,7 +788,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, lim: &Limits, cost: impl F
         return out;
     }
     let ana = crate::util::analyses_loops(f);
-    let (dt, li) = (ana.dt(), ana.li());
+    let (dt, li) = (ana.dom_tree(), ana.loop_info());
     if li.loops.is_empty() {
         return out;
     }
@@ -875,7 +875,7 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
                     } else {
                         (stay_bc, copies[j][&stay_bc.block])
                     };
-                    let vals: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| map_v(f, &vmaps[j], v)).collect();
+                    let vals: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| remap_value(f, &vmaps[j], v)).collect();
                     let dest = f.block_call(target, &vals);
                     let ni = f.make_inst(InstData::Jump { dest }, &[]);
                     f.append_inst(nb, ni);
@@ -953,7 +953,7 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
     f.layout = layout;
 }
 
-pub(crate) fn map_v(f: &Function, m: &FxHashMap<Value, Value>, v: Value) -> Value {
+pub(crate) fn remap_value(f: &Function, m: &FxHashMap<Value, Value>, v: Value) -> Value {
     let v = f.resolve(v);
     m.get(&v).copied().unwrap_or(v)
 }
@@ -964,19 +964,19 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
     // Fresh value lists so the original instruction is untouched.
     match *f.inst(i) {
         InstData::Call { callee, args } => {
-            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| remap_value(f, m, v)).collect();
             let args = f.make_list(&vals);
             f.insts[i.index()] = InstData::Call { callee, args };
             return;
         }
         InstData::CallIndirect { sig, callee, args } => {
-            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| remap_value(f, m, v)).collect();
             let args = f.make_list(&vals);
-            f.insts[i.index()] = InstData::CallIndirect { sig, callee: map_v(f, m, callee), args };
+            f.insts[i.index()] = InstData::CallIndirect { sig, callee: remap_value(f, m, callee), args };
             return;
         }
         InstData::Return { args } => {
-            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| remap_value(f, m, v)).collect();
             let args = f.make_list(&vals);
             f.insts[i.index()] = InstData::Return { args };
             return;
@@ -985,13 +985,13 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
             let t = f.switches[table.index()].clone();
             let mut nt = t.clone();
             for (k, (_, bc)) in t.cases.iter().enumerate() {
-                let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| map_v(f, m, v)).collect();
+                let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| remap_value(f, m, v)).collect();
                 nt.cases[k].1.args = f.make_list(&vals);
             }
-            let vals: SmallVec<[Value; 8]> = f.list(t.default.args).iter().map(|&v| map_v(f, m, v)).collect();
+            let vals: SmallVec<[Value; 8]> = f.list(t.default.args).iter().map(|&v| remap_value(f, m, v)).collect();
             nt.default.args = f.make_list(&vals);
             let table = f.create_switch(nt);
-            f.insts[i.index()] = InstData::Switch { arg: map_v(f, m, arg), table };
+            f.insts[i.index()] = InstData::Switch { arg: remap_value(f, m, arg), table };
             return;
         }
         _ => {}
@@ -1000,11 +1000,11 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
         let n = num_edges(f, i);
         for e in 0..n {
             let bc = edge(f, i, e);
-            let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| map_v(f, m, v)).collect();
+            let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| remap_value(f, m, v)).collect();
             edge_mut(f, i, e).args = f.make_list(&vals);
         }
         if let InstData::Brif { cond, .. } = *f.inst(i) {
-            let c = map_v(f, m, cond);
+            let c = remap_value(f, m, cond);
             if let InstData::Brif { cond, .. } = f.inst_mut(i) {
                 *cond = c;
             }
@@ -1012,7 +1012,7 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
         return;
     }
     let args = f.inst_args(i);
-    let mapped: SmallVec<[Value; 4]> = args.iter().map(|&v| map_v(f, m, v)).collect();
+    let mapped: SmallVec<[Value; 4]> = args.iter().map(|&v| remap_value(f, m, v)).collect();
     let mut k = 0;
     f.map_args(i, |_| {
         let r = mapped[k];

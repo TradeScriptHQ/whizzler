@@ -54,7 +54,7 @@ impl Json {
         }
     }
 
-    pub fn str(&self, key: &str) -> Option<&str> {
+    pub fn get_str(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             Json::Str(s) => Some(s),
             _ => None,
@@ -117,7 +117,7 @@ fn quote(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn skip_ws(b: &[u8], i: &mut usize) {
+fn skip_whitespace(b: &[u8], i: &mut usize) {
     while b.get(*i).is_some_and(|c| c.is_ascii_whitespace()) {
         *i += 1;
     }
@@ -127,7 +127,7 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
     if depth > 64 {
         return None;
     }
-    skip_ws(b, i);
+    skip_whitespace(b, i);
     let lit = |i: &mut usize, word: &str, v: Json| {
         b[*i..].starts_with(word.as_bytes()).then(|| {
             *i += word.len();
@@ -143,7 +143,7 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
             *i += 1;
             let mut items = Vec::new();
             loop {
-                skip_ws(b, i);
+                skip_whitespace(b, i);
                 if b.get(*i) == Some(&b']') {
                     *i += 1;
                     return Some(Json::Arr(items));
@@ -161,7 +161,7 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
             *i += 1;
             let mut fields = Vec::new();
             loop {
-                skip_ws(b, i);
+                skip_whitespace(b, i);
                 if b.get(*i) == Some(&b'}') {
                     *i += 1;
                     return Some(Json::Obj(fields));
@@ -171,10 +171,10 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
                         return None;
                     }
                     *i += 1;
-                    skip_ws(b, i);
+                    skip_whitespace(b, i);
                 }
                 let k = parse_string(b, i)?;
-                skip_ws(b, i);
+                skip_whitespace(b, i);
                 if b.get(*i) != Some(&b':') {
                     return None;
                 }
@@ -568,7 +568,7 @@ pub fn package_of(id: &str) -> Option<(String, String, String)> {
 }
 
 /// A tracking key the way cargo shows a package: `name v1.0.0 (/dir)`.
-fn shown(key: &str) -> String {
+fn format_package_key(key: &str) -> String {
     match package_of(key) {
         Some((name, version, source)) => format!("{name} v{version} ({})", source.strip_prefix("path+file://").unwrap_or(&source)),
         None => key.to_string(),
@@ -581,12 +581,12 @@ fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(Stri
     let (mut id, mut bins) = (None, Vec::new());
     for line in messages.lines().filter(|l| l.contains("\"compiler-artifact\"")) {
         let Some(msg) = Json::parse(line) else { continue };
-        let (Some(exe), Some(target)) = (msg.str("executable"), msg.get("target")) else { continue };
+        let (Some(exe), Some(target)) = (msg.get_str("executable"), msg.get("target")) else { continue };
         let is_bin = target.get("kind").is_some_and(|k| k.strings().iter().any(|k| k == "bin"));
-        let same = msg.str("manifest_path").and_then(|m| fs::canonicalize(m).ok()).is_some_and(|m| m == manifest);
+        let same = msg.get_str("manifest_path").and_then(|m| fs::canonicalize(m).ok()).is_some_and(|m| m == manifest);
         let exe = Path::new(exe);
         if let (true, true, Some(name)) = (is_bin, same, exe.file_name().and_then(|n| n.to_str())) {
-            id = msg.str("package_id").map(str::to_string);
+            id = msg.get_str("package_id").map(str::to_string);
             bins.push((name.to_string(), exe.to_path_buf()));
         }
     }
@@ -672,7 +672,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
         }
         match tracking.as_ref().and_then(|t| t.owner(bin)) {
             Some(owner) if same_package(owner) => {}
-            Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", shown(owner))),
+            Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", format_package_key(owner))),
             None => return Err(format!("binary `{bin}` already exists in destination\nAdd --force to overwrite")),
         }
     }
@@ -708,8 +708,8 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
     let exes = names.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
     let exes = format!("(executable{} {exes})", if names.len() == 1 { "" } else { "s" });
     match replaced.first() {
-        Some(old) => status("Replaced", &format!("package `{}` with `{}` {exes}", shown(old), shown(&key))),
-        None => status("Installed", &format!("package `{}` {exes}", shown(&key))),
+        Some(old) => status("Replaced", &format!("package `{}` with `{}` {exes}", format_package_key(old), format_package_key(&key))),
+        None => status("Installed", &format!("package `{}` {exes}", format_package_key(&key))),
     }
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dst));
     if !on_path && !quiet {
@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(p("app 1.2.3 (path+file:///x/dir)").as_deref(), Some("app 1.2.3 (path+file:///x/dir)"));
         assert_eq!(p("registry+https://github.com/rust-lang/crates.io-index#rg@14.0.0").as_deref(), Some("rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)"));
         assert_eq!(p("nonsense"), None);
-        assert_eq!(shown("app 1.2.3 (path+file:///x/dir)"), "app v1.2.3 (/x/dir)");
+        assert_eq!(format_package_key("app 1.2.3 (path+file:///x/dir)"), "app v1.2.3 (/x/dir)");
     }
 
     #[test]

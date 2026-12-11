@@ -470,7 +470,7 @@ fn dce_inner<const RESOLVED: bool>(
                         OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
                     };
                     let r0 = f.result(i, 0);
-                    let (ni, nv) = make1(f, InstData::Binary { op: bop, args }, f.value_type(r0));
+                    let (ni, nv) = make_single_result_inst(f, InstData::Binary { op: bop, args }, f.value_type(r0));
                     f.replace_uses(r0, nv);
                     f.blocks[b.index()].insts[k] = ni;
                     replaced = true;

@@ -387,7 +387,7 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
     let entry = f.entry_block().unwrap();
     let p = f.block_params(entry)[0];
     let slot = f.create_stack_slot(plan.extent.max(1), plan.align);
-    let addr = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[f.ptr_ty()]);
+    let addr = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[f.pointer_type()]);
     f.blocks[entry.index()].insts.insert(0, addr);
     let a = f.first_result(addr);
     let layout = f.layout.clone();
@@ -455,7 +455,7 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
         .fields
         .iter()
         .map(|x| match x.ty {
-            Type::I8 | Type::I16 => AbiParam::ext(x.ty, ArgExt::Zext),
+            Type::I8 | Type::I16 => AbiParam::with_extension(x.ty, ArgExt::Zext),
             ty => AbiParam::new(ty),
         })
         .collect();

@@ -68,10 +68,10 @@ pub(super) fn reloads() -> bool {
     *V.get_or_init(|| std::env::var_os("WHIZZLER_X86_EDGE_HOIST_RELOADS").is_none_or(|v| v != "0"))
 }
 
-/// The allocator's registers (see [`is_ra_preg`]), as a bit set.
+/// The allocator's registers (see [`is_allocatable_preg`]), as a bit set.
 #[inline]
-fn bit(p: PReg) -> u64 {
-    if is_ra_preg(p) { 1 << p.0 } else { 0 }
+fn preg_bit(p: PReg) -> u64 {
+    if is_allocatable_preg(p) { 1 << p.0 } else { 0 }
 }
 
 /// Every allocator register: an operand the allocation left virtual reads
@@ -87,28 +87,28 @@ fn uses_defs(mi: MInst, infos: &[CallInfo]) -> (u64, u64) {
         if r.is_virtual() {
             uses = ALL;
         } else if k == OperandKind::Use {
-            uses |= bit(r.to_preg());
+            uses |= preg_bit(r.to_preg());
         } else {
-            defs |= bit(r.to_preg());
+            defs |= preg_bit(r.to_preg());
         }
     });
     if let Some(c) = mi.clobbers(infos) {
         for p in c.iter() {
-            defs |= bit(p);
+            defs |= preg_bit(p);
         }
     }
     (uses, defs)
 }
 
 fn edit_uses_defs(e: &Edit) -> (u64, u64) {
-    let u = if let Loc::Reg(a) = e.from { bit(a) } else { 0 };
-    let d = if let Loc::Reg(b) = e.to { bit(b) } else { 0 };
+    let u = if let Loc::Reg(a) = e.from { preg_bit(a) } else { 0 };
+    let d = if let Loc::Reg(b) = e.to { preg_bit(b) } else { 0 };
     (u, d)
 }
 
 /// Successors (block ids) of a block's last instruction; `None` when it is
 /// not a known terminator (then everything counts as live after it).
-fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
+fn terminator_successors(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
@@ -159,7 +159,7 @@ fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
             }
         }
         (gen_[li], kill[li]) = (g, k);
-        if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
+        if mb.end == mb.start || terminator_successors(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
             out_all[li] = true;
         } else if let MInst::Invoke { normal, pad, .. } = lc.insts[mb.end as usize - 1] {
             match (to_index(normal), to_index(pad)) {
@@ -237,18 +237,18 @@ fn edge_moves(lc: &LowerCtx, edits: &[Edit], li: usize, reloads: bool) -> Option
     let mut em = EdgeMoves { target, first, last, writes: 0, reads: 0 };
     for e in &edits[first..last] {
         let Loc::Reg(b) = e.to else { return None };
-        if !is_ra_preg(b) {
+        if !is_allocatable_preg(b) {
             return None;
         }
         match e.from {
-            Loc::Reg(a) if is_ra_preg(a) => em.reads |= bit(a),
+            Loc::Reg(a) if is_allocatable_preg(a) => em.reads |= preg_bit(a),
             // `mov r, imm`, `lea r, [slot]`, a literal load, `xorps`.
             Loc::Remat(_) => {}
             Loc::Stack(_) if reloads => {}
             // Spills, the scratch register of a copy cycle.
             _ => return None,
         }
-        em.writes |= bit(b);
+        em.writes |= preg_bit(b);
     }
     Some(em)
 }
@@ -306,7 +306,7 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
         if !emitted(li) || mb.end <= mb.start {
             continue;
         }
-        if succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
+        if terminator_successors(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
             // An unknown way out: nothing is known about who enters what.
             return 0;
         }

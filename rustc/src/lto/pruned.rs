@@ -49,10 +49,10 @@ impl Location {
         hash.update(program.as_bytes());
         let key = *hash.finalize().as_bytes();
         let path = root.join(deps).join(format!("{}.pruned", blake3::Hash::from(key)));
-        Self { path, hint: Self::hint(root, program), key }
+        Self { path, hint: Self::cache_generation_hint(root, program), key }
     }
 
-    pub(super) fn hint(root: &Path, program: &str) -> PathBuf {
+    pub(super) fn cache_generation_hint(root: &Path, program: &str) -> PathBuf {
         root.join("hints").join(format!("pruned-{program}"))
     }
 

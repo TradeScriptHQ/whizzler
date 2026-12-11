@@ -35,7 +35,7 @@ fn exact_div(fx: &mut FunctionCx<'_, '_, '_>, x: Value, d: NonZero<u64>, unsigne
     let (shift, odd, inverse) = exact_divisor(d);
     let mut q = x;
     if shift != 0 {
-        let ty = fx.bcx.ty(x);
+        let ty = fx.bcx.value_type(x);
         let k = fx.bcx.iconst(ty, i64::from(shift));
         q = fx.bcx.binary(if unsigned { BinaryOp::Ushr } else { BinaryOp::Sshr }, q, k);
     }
@@ -63,7 +63,7 @@ fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, u
     match NonZero::new(stride) {
         Some(stride) => exact_div(fx, diff, stride, unsigned),
         None => {
-            let zero = fx.bcx.iconst(fx.ptr_ty(), 0);
+            let zero = fx.bcx.iconst(fx.pointer_type(), 0);
             fx.bcx.binary(if unsigned { BinaryOp::Udiv } else { BinaryOp::Sdiv }, diff, zero)
         }
     }
@@ -84,7 +84,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
 
     if name.starts_with("simd_") {
         crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, generic_args, args, ret, source_info.span);
-        finish(fx, target);
+        finish_intrinsic_block(fx, target);
         return Ok(());
     }
 
@@ -92,7 +92,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     if let Some(v) = codegen_float_intrinsic(fx, name, args) {
         let v = CValue::by_val(v, ret.layout());
         ret.write_cvalue(fx, v);
-        finish(fx, target);
+        finish_intrinsic_block(fx, target);
         return Ok(());
     }
 
@@ -169,7 +169,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (x, y));
             let signed = type_sign(x.layout().ty);
             let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
-            let ty = fx.bcx.ty(a);
+            let ty = fx.bcx.value_type(a);
             // A positive constant divisor (constants are zero-extended).
             let divisor = fx.bcx.func.iconst_value(b).filter(|_| ty.bits() <= 64).and_then(|d| {
                 let negative = signed && (d as u64) >> (ty.bits() - 1) & 1 != 0;
@@ -220,7 +220,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (x, y));
             let layout = x.layout();
             let xv = x.load_scalar(fx);
-            let ty = fx.bcx.ty(xv);
+            let ty = fx.bcx.value_type(xv);
             let yv = y.load_scalar(fx);
             let yv = fx.bcx.int_cast(yv, ty, false);
             let op = if intrinsic == sym::rotate_left { BinaryOp::Rotl } else { BinaryOp::Rotr };
@@ -247,7 +247,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::ctlz | sym::ctlz_nonzero | sym::cttz | sym::cttz_nonzero | sym::ctpop => {
             args!(fx, args => (arg));
             let v = arg.load_scalar(fx);
-            let ty = fx.bcx.ty(v);
+            let ty = fx.bcx.value_type(v);
             let op = match intrinsic {
                 sym::ctlz | sym::ctlz_nonzero => UnaryOp::Clz,
                 sym::cttz | sym::cttz_nonzero => UnaryOp::Ctz,
@@ -260,7 +260,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::bitreverse | sym::bswap => {
             args!(fx, args => (arg));
             let v = arg.load_scalar(fx);
-            let ty = fx.bcx.ty(v);
+            let ty = fx.bcx.value_type(v);
             let r = if intrinsic == sym::bswap && ty == Type::I8 {
                 v
             } else {
@@ -299,12 +299,12 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let p = ptr.load_scalar(fx);
             match inner.backend_repr {
                 BackendRepr::Scalar(s) => {
-                    let ty = fx.scalar_ty(s);
+                    let ty = fx.scalar_type(s);
                     let v = fx.bcx.load(ty, MemFlags::VOLATILE, p, 0);
                     ret.write_cvalue(fx, CValue::by_val(v, inner));
                 }
                 BackendRepr::ScalarPair { a, b, b_offset } => {
-                    let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+                    let (ta, tb) = (fx.scalar_type(a), fx.scalar_type(b));
                     let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
                     let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
                     ret.write_cvalue(fx, CValue::by_val_pair(va, vb, inner));
@@ -312,7 +312,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 _ if inner.size.bytes() > 0 => {
                     let dst = if ret.try_to_ptr().is_some() { ret } else { CPlace::new_stack_slot(fx, inner) };
                     let dst_addr = dst.to_ptr().get_addr(fx);
-                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let count = fx.bcx.iconst(fx.pointer_type(), 1);
                     let align = if intrinsic == sym::unaligned_volatile_load { 1 } else { inner.align.bytes() };
                     volatile::copy_with(
                         &mut fx.bcx,
@@ -349,7 +349,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 _ if val.layout().size.bytes() > 0 => {
                     let (src, _) = val.force_stack(fx);
                     let src_addr = src.get_addr(fx);
-                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let count = fx.bcx.iconst(fx.pointer_type(), 1);
                     let align = if intrinsic == sym::unaligned_volatile_store { 1 } else { val.layout().align.bytes() };
                     volatile::copy_with(
                         &mut fx.bcx,
@@ -404,7 +404,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (ptr));
             let p = ptr.load_scalar(fx);
             let layout = fx.layout_of(generic_args.type_at(0));
-            let ty = atomic_ty(fx, layout, source_info);
+            let ty = atomic_ir_type(fx, layout, source_info);
             let v = if ty == Type::I128 && outlined_atomics(fx) {
                 outlined_update(fx, p, |_, old| old)
             } else if ty == Type::I128 {
@@ -419,7 +419,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::atomic_store => {
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
-            let ty = atomic_ty(fx, val.layout(), source_info);
+            let ty = atomic_ir_type(fx, val.layout(), source_info);
             let v = val.load_scalar(fx);
             if ty == Type::I128 && outlined_atomics(fx) {
                 outlined_update(fx, p, |_, _| v);
@@ -445,12 +445,12 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
             let layout = val.layout();
-            let ty = atomic_ty(fx, layout, source_info);
+            let ty = atomic_ir_type(fx, layout, source_info);
             let v = val.load_scalar(fx);
             if ty == Type::I128 {
                 let old = wide_atomic_rmw(fx, intrinsic, p, v);
                 ret.write_cvalue(fx, CValue::by_val(old, layout));
-                finish(fx, target);
+                finish_intrinsic_block(fx, target);
                 return Ok(());
             }
             let op = match intrinsic {
@@ -472,7 +472,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
             args!(fx, args => (ptr, test_old, new));
             let p = ptr.load_scalar(fx);
-            let ty = atomic_ty(fx, new.layout(), source_info);
+            let ty = atomic_ir_type(fx, new.layout(), source_info);
             let t = test_old.load_scalar(fx);
             let n = new.load_scalar(fx);
             let old = if ty == Type::I128 && outlined_atomics(fx) {
@@ -517,7 +517,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (f));
             let v = f.load_scalar(fx);
             let to = match ret.layout().backend_repr {
-                BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                BackendRepr::Scalar(s) => fx.scalar_type(s),
                 _ => unreachable!(),
             };
             let r = crate::num::int_or_float_cast(fx, v, false, to, type_sign(ret.layout().ty));
@@ -538,7 +538,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let neon = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
                 vector_eq(&mut fx.bcx, neon, l, r, size.bytes())
             } else {
-                let ptr = fx.ptr_ty();
+                let ptr = fx.pointer_type();
                 let n = fx.bcx.iconst(ptr, size.bytes() as i64);
                 let c = fx.lib_call("memcmp", &[ptr, ptr, ptr], &[Type::I32], &[l, r, n])[0];
                 fx.bcx.icmp_imm(IntCC::Eq, c, 0)
@@ -548,7 +548,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::compare_bytes => {
             args!(fx, args => (lhs, rhs, n));
             let (l, r, n) = (lhs.load_scalar(fx), rhs.load_scalar(fx), n.load_scalar(fx));
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let c = fx.lib_call("memcmp", &[ptr, ptr, ptr], &[Type::I32], &[l, r, n])[0];
             ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
         }
@@ -591,7 +591,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let f = f.load_scalar(fx);
             let data = data.load_scalar(fx);
             let catch_fn = catch_fn.load_scalar(fx);
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let sig = whizzler_ir::Signature::new(&[ptr], &[]);
             let sig = fx.bcx.func.import_signature(sig);
             fx.bcx.call_indirect(sig, f, &[data]);
@@ -599,7 +599,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let z = fx.bcx.iconst(Type::I32, v);
                 let z = match ret.layout().backend_repr {
                     BackendRepr::Scalar(s) => {
-                        let t = fx.scalar_ty(s);
+                        let t = fx.scalar_type(s);
                         fx.bcx.int_cast(z, t, false)
                     }
                     _ => z,
@@ -618,7 +618,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.seal_block(caught);
                 fx.bcx.switch_to_block(caught);
                 let e = fx.bcx.landingpad();
-                let ptr = fx.ptr_ty();
+                let ptr = fx.pointer_type();
                 let sig2 = whizzler_ir::Signature::new(&[ptr, ptr], &[]);
                 let sig2 = fx.bcx.func.import_signature(sig2);
                 fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
@@ -636,7 +636,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (list));
             let list = list.load_scalar(fx);
             let arg = ret.layout();
-            let ptr = fx.ptr_ty();
+            let ptr = fx.pointer_type();
             let mut next = fx.bcx.load(ptr, MemFlags::default(), list, 0);
             let align = arg.align.bytes() as i64;
             let win64 = crate::is_win64(&fx.tcx.sess.target);
@@ -669,11 +669,11 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             return Err(Instance::new_raw(instance.def_id(), instance.args));
         }
     }
-    finish(fx, target);
+    finish_intrinsic_block(fx, target);
     Ok(())
 }
 
-fn finish(fx: &mut FunctionCx<'_, '_, '_>, target: Option<Block>) {
+fn finish_intrinsic_block(fx: &mut FunctionCx<'_, '_, '_>, target: Option<Block>) {
     match target {
         Some(t) => fx.bcx.jump(t, &[]),
         None => fx.bcx.trap(1),
@@ -711,13 +711,13 @@ fn escape_and_reload<'tcx>(
     let ptr = tmp.to_ptr();
     match layout.backend_repr {
         BackendRepr::Scalar(s) => {
-            let ty = fx.scalar_ty(s);
+            let ty = fx.scalar_type(s);
             let a = ptr.get_addr(fx);
             let v = fx.bcx.load(ty, MemFlags::VOLATILE, a, 0);
             CValue::by_val(v, layout)
         }
         BackendRepr::ScalarPair { a, b, b_offset } => {
-            let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+            let (ta, tb) = (fx.scalar_type(a), fx.scalar_type(b));
             let p = ptr.get_addr(fx);
             let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
             let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
@@ -729,20 +729,20 @@ fn escape_and_reload<'tcx>(
             let a = ptr.get_addr(fx);
             let slot = fx.create_stack_slot(8, 8).get_addr(fx);
             fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
-            let p = fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0);
+            let p = fx.bcx.load(fx.pointer_type(), MemFlags::VOLATILE, slot, 0);
             CValue::by_ref(Pointer::new(p), layout)
         }
     }
 }
 
-fn atomic_ty<'tcx>(
+fn atomic_ir_type<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
     source_info: mir::SourceInfo,
 ) -> Type {
     match layout.backend_repr {
         BackendRepr::Scalar(s) => {
-            let t = fx.scalar_ty(s);
+            let t = fx.scalar_type(s);
             if t.is_float() {
                 fx.tcx.dcx().span_fatal(source_info.span, "float atomics are not supported by rustc_codegen_whizzler");
             }
@@ -766,7 +766,7 @@ fn wide_slot(fx: &mut FunctionCx<'_, '_, '_>) -> Value {
 fn wide_atomic_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ptrs: &[Value]) {
     generic_atomics_linked(fx);
     // `size_t size, void *..., int order`
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     let mut tys = vec![ptr];
     let mut vals = vec![fx.bcx.iconst(ptr, 16)];
     for &p in ptrs {
@@ -783,7 +783,7 @@ fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, n
     generic_atomics_linked(fx);
     // `bool __atomic_compare_exchange(size_t, void *, void *, void *, int, int)`: only the low byte of a C `bool` in
     // a register is defined.
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     let size = fx.bcx.iconst(ptr, 16);
     let order = fx.bcx.iconst(Type::I32, 5);
     let tys = [ptr, ptr, ptr, ptr, Type::I32, Type::I32];
@@ -906,7 +906,7 @@ fn codegen_float_intrinsic<'tcx>(
     let (base, ty) = if GENERIC.contains(&name) {
         let l = codegen_operand(fx, &args[0].node).layout();
         let t = match l.backend_repr {
-            BackendRepr::Scalar(s) => fx.scalar_ty(s),
+            BackendRepr::Scalar(s) => fx.scalar_type(s),
             _ => return None,
         };
         if !t.is_float() {
@@ -1057,7 +1057,7 @@ mod volatile {
     /// The largest constant extent accessed without a loop.
     const INLINE_BYTES: u64 = 64;
 
-    fn int_of(bytes: u64) -> Type {
+    fn int_type_for_bytes(bytes: u64) -> Type {
         Type::int(bytes as u32 * 8).unwrap()
     }
 
@@ -1083,7 +1083,7 @@ mod volatile {
             };
             let at = off as i32;
             off += size;
-            Some((at, int_of(size)))
+            Some((at, int_type_for_bytes(size)))
         })
     }
 
@@ -1106,7 +1106,7 @@ mod volatile {
         access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
     ) -> Value {
         let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
-        let off = bcx.append_block_param(head, bcx.func.ptr_ty());
+        let off = bcx.append_block_param(head, bcx.func.pointer_type());
         bcx.jump(head, &[start]);
         bcx.switch_to_block(head);
         let left = bcx.isub(end, off);
@@ -1132,7 +1132,7 @@ mod volatile {
         access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
     ) -> Value {
         let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
-        let left = bcx.append_block_param(head, bcx.func.ptr_ty());
+        let left = bcx.append_block_param(head, bcx.func.pointer_type());
         bcx.jump(head, &[end]);
         bcx.switch_to_block(head);
         let more = bcx.icmp_imm(IntCC::Uge, left, step as i64);
@@ -1177,12 +1177,12 @@ mod volatile {
         let access = |step: u64| {
             move |bcx: &mut FunctionBuilder<'_>, off: Value| {
                 let (s, d) = (bcx.iadd(src, off), bcx.iadd(dst, off));
-                let v = bcx.load(int_of(step), load_flags, s, 0);
+                let v = bcx.load(int_type_for_bytes(step), load_flags, s, 0);
                 bcx.store(store_flags, v, d, 0);
             }
         };
         let forward = |bcx: &mut FunctionBuilder<'_>| {
-            let ptr = bcx.func.ptr_ty();
+            let ptr = bcx.func.pointer_type();
             let mut off = bcx.iconst(ptr, 0);
             for step in steps(known, elem, align) {
                 off = ascending(bcx, off, bytes, step, access(step));
@@ -1228,10 +1228,10 @@ mod volatile {
         }
         let bytes = bcx.imul_imm(count, elem as i64);
         let known = bcx.func.iconst_value(count);
-        let ptr = bcx.func.ptr_ty();
+        let ptr = bcx.func.pointer_type();
         let mut off = bcx.iconst(ptr, 0);
         for step in steps(known, elem, align) {
-            let v = fill(bcx, int_of(step));
+            let v = fill(bcx, int_type_for_bytes(step));
             off = ascending(bcx, off, bytes, step, |bcx, off| {
                 let d = bcx.iadd(dst, off);
                 bcx.store(MemFlags::VOLATILE, v, d, 0);

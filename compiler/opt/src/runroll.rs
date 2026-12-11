@@ -39,7 +39,7 @@ const MAX_BODY: usize = 24;
 /// or `None` if that distance does not fit `ty` or its IR immediate.
 fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
     let step = mask(ty, step);
-    let down = sext(ty, step) < 0;
+    let down = sign_extend(ty, step) < 0;
     let mag = if down { mask(ty, step.wrapping_neg()) } else { step };
     let dist = mag.checked_mul(FACTOR as u128)?;
     (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
@@ -50,7 +50,7 @@ fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
 /// before `find` could actually help).
 fn has_small_loop_with_select(f: &Function) -> bool {
     let ana = crate::util::analyses_loops(f);
-    ana.li().loops.iter().any(|l| {
+    ana.loop_info().loops.iter().any(|l| {
         (l.blocks.len() == 1 || l.blocks.len() == 2)
             && l.blocks.iter().map(|&b| f.block_size(b)).sum::<usize>() <= MAX_BODY + 8
             && l.blocks.iter().any(|&b| {
@@ -120,7 +120,7 @@ struct Plan {
 
 fn find(f: &Function, done: &[Block]) -> Option<Plan> {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     'l: for l in li.loops.iter().rev() {
         if !(l.blocks.len() == 2 || l.blocks.len() == 1) || done.contains(&l.header) {
             continue;
@@ -348,7 +348,7 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128) -> Option<Val
         return None;
     }
     let (ki, kv) = make_const(f, ty, mask(ty, !(span - 1)))?;
-    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [p.end, kv] }, ty);
+    let (ai, av) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Band, args: [p.end, kv] }, ty);
     let at = f.end_insert_pos(pre);
     f.blocks[pre.index()].insts.splice(at..at, [ki, ai]);
     Some(av)
@@ -392,13 +392,13 @@ fn apply(f: &mut Function, p: &Plan) {
         InstData::Icmp { cc: IntCC::Ne, args: [div, end] }
     } else {
         let left = if down { [div, p.end] } else { [p.end, div] };
-        let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: left }, ty);
+        let (ri, rv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Isub, args: left }, ty);
         let (ki, kv) = make_const(f, ty, dist).unwrap();
         f.append_inst(d, ri);
         f.append_inst(d, ki);
         InstData::Icmp { cc: IntCC::Uge, args: [rv, kv] }
     };
-    let (ci, cv) = make1(f, cmp, Type::I8);
+    let (ci, cv) = make_single_result_inst(f, cmp, Type::I8);
     f.append_inst(d, ci);
     // Combines partial sums `parts[k]` of reduction k into one value each,
     // appended to block `blk`.
@@ -407,7 +407,7 @@ fn apply(f: &mut Function, p: &Plan) {
         for ps in parts {
             let mut acc = ps[0];
             for &q in &ps[1..] {
-                let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [acc, q] }, f.value_type(acc));
+                let (ai, av) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [acc, q] }, f.value_type(acc));
                 f.append_inst(blk, ai);
                 acc = av;
             }
@@ -468,9 +468,9 @@ fn apply(f: &mut Function, p: &Plan) {
             remap_inst(f, ni, &vmap);
             f.append_inst(u, ni);
         }
-        cur = back.iter().map(|&v| crate::unroll::map_v(f, &vmap, v)).collect();
+        cur = back.iter().map(|&v| crate::unroll::remap_value(f, &vmap, v)).collect();
         for (k, &(_, nv)) in red.iter().enumerate() {
-            partial[k][j] = crate::unroll::map_v(f, &vmap, nv);
+            partial[k][j] = crate::unroll::remap_value(f, &vmap, nv);
         }
         last_map = vmap;
     }
@@ -486,10 +486,10 @@ fn apply(f: &mut Function, p: &Plan) {
         // The last copy keeps the exit test; its back edge goes to D, its
         // exit goes through a block that combines the partials.
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(bt) else { unreachable!() };
-        let c2 = crate::unroll::map_v(f, &last_map, cond);
+        let c2 = crate::unroll::remap_value(f, &last_map, cond);
         let back_call = f.block_call(d, &dargs);
         let (exit_bc, back_then) = if then_dest.block == h { (else_dest, true) } else { (then_dest, false) };
-        let mut eargs: SmallVec<[Value; 8]> = f.list(exit_bc.args).iter().map(|&v| crate::unroll::map_v(f, &last_map, v)).collect();
+        let mut eargs: SmallVec<[Value; 8]> = f.list(exit_bc.args).iter().map(|&v| crate::unroll::remap_value(f, &last_map, v)).collect();
         let exit_call = if nr == 0 {
             f.block_call(exit_bc.block, &eargs)
         } else {
@@ -497,7 +497,7 @@ fn apply(f: &mut Function, p: &Plan) {
             let sums = combine(f, x, &partial);
             for a in eargs.iter_mut() {
                 for (k, &(_, nv)) in red.iter().enumerate() {
-                    if *a == crate::unroll::map_v(f, &last_map, nv) || *a == partial[k][FACTOR - 1] {
+                    if *a == crate::unroll::remap_value(f, &last_map, nv) || *a == partial[k][FACTOR - 1] {
                         *a = sums[k];
                     }
                 }

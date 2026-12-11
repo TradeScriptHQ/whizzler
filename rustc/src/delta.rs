@@ -276,7 +276,7 @@ fn has_type_or_const_generics(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 
 /// Single O(N) pass over `tcx.mir_keys(())` mapping each `async fn` `LocalDefId` to its
 /// unique coroutine `LocalDefId` (`None` if multiple coroutines belong to the same fn).
-fn build_async_coro_map(tcx: TyCtxt<'_>, mir_keys: &[LocalDefId]) -> FxHashMap<LocalDefId, Option<LocalDefId>> {
+fn build_async_coroutine_map(tcx: TyCtxt<'_>, mir_keys: &[LocalDefId]) -> FxHashMap<LocalDefId, Option<LocalDefId>> {
     let mut map: FxHashMap<LocalDefId, Option<LocalDefId>> = FxHashMap::default();
     for &key in mir_keys {
         if tcx.coroutine_kind(key.to_def_id()).is_none() {
@@ -533,7 +533,7 @@ fn sorted_owners(tcx: TyCtxt<'_>) -> Vec<(String, rustc_hir::OwnerId)> {
     owners
 }
 
-fn owner_canon_file(
+fn owner_canonical_file(
     tcx: TyCtxt<'_>,
     owner_id: rustc_hir::OwnerId,
     file_cache: &mut FxHashMap<rustc_span::SourceFileHash, Option<String>>,
@@ -559,7 +559,7 @@ fn owner_canon_file(
 /// Build a full `CrateAbiSnapshot` (used ONLY when saving a fresh baseline after a miss).
 fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)]) -> Option<CrateAbiSnapshot> {
     let mir_keys: Vec<LocalDefId> = tcx.mir_keys(()).iter().copied().collect();
-    let coro_map = build_async_coro_map(tcx, &mir_keys);
+    let coro_map = build_async_coroutine_map(tcx, &mir_keys);
 
     let mut iface = Fnv64::new();
     hash_crate_header(tcx, &mut iface);
@@ -570,7 +570,7 @@ fn build_full_snapshot(tcx: TyCtxt<'_>, owners: &[(String, rustc_hir::OwnerId)])
     let mut file_cache: FxHashMap<rustc_span::SourceFileHash, Option<String>> = FxHashMap::default();
 
     for (key, owner_id) in owners {
-        let canon_file = owner_canon_file(tcx, *owner_id, &mut file_cache);
+        let canon_file = owner_canonical_file(tcx, *owner_id, &mut file_cache);
         if let Some(ref path_str) = canon_file {
             *file_owner_counts.entry(path_str.clone()).or_insert(0) += 1;
         }
@@ -658,7 +658,7 @@ fn fast_diff_against_baseline(
         let mut dummy_iface = Fnv64::new();
 
         for (key, owner_id) in owners {
-            let Some(file_str) = owner_canon_file(tcx, *owner_id, &mut file_cache) else {
+            let Some(file_str) = owner_canonical_file(tcx, *owner_id, &mut file_cache) else {
                 continue;
             };
             if !changed_canon.contains(&file_str) {
@@ -797,7 +797,7 @@ fn fast_diff_against_baseline(
         if tcx.asyncness(def_id).is_async() {
             let map = coro_map.get_or_insert_with(|| {
                 let mir_keys: Vec<LocalDefId> = tcx.mir_keys(()).iter().copied().collect();
-                build_async_coro_map(tcx, &mir_keys)
+                build_async_coroutine_map(tcx, &mir_keys)
             });
             let Some(&Some(coro)) = map.get(&local_def_id) else {
                 return Err("edited async fn coroutine not unique".to_string());

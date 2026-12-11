@@ -394,7 +394,7 @@ fn summarize_on_paths(
         return None;
     }
     let mut ptrs = 0u32;
-    let ptr_ty = f.ptr_ty();
+    let ptr_ty = f.pointer_type();
     for (k, &p) in params.iter().enumerate().take(MAX_ARGS) {
         if f.value_type(p) == ptr_ty {
             ptrs |= 1 << k;
@@ -549,7 +549,7 @@ fn effects(
 ) -> Summary {
     let entry = f.entry_block().unwrap();
     let mut ptrs = 0u32;
-    let ptr_ty = f.ptr_ty();
+    let ptr_ty = f.pointer_type();
     for (k, &p) in f.block_params(entry).iter().enumerate().take(MAX_ARGS) {
         if f.value_type(p) == ptr_ty {
             ptrs |= 1 << k;

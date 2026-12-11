@@ -36,7 +36,7 @@ pub fn run(f: &mut Function) -> bool {
         while k < f.blocks[b.index()].insts.len() {
             if let Some((p, off, flags, at)) = find(f, b, k) {
                 let l = f.blocks[b.index()].insts[k];
-                let (ni, nv) = make1(f, InstData::Load { ty: Type::V128, flags, addr: p, offset: off }, Type::V128);
+                let (ni, nv) = make_single_result_inst(f, InstData::Load { ty: Type::V128, flags, addr: p, offset: off }, Type::V128);
                 let old = f.first_result(l);
                 f.replace_uses(old, nv);
                 let insts = &mut f.blocks[b.index()].insts;
@@ -67,7 +67,7 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
             _ => continue,
         };
         if let Some((lanes, bases)) = inserted_lanes(f, i, shape, count)
-            && let Some((loads, addr, offset, flags)) = wide_load(f, &lanes[..count], shape.lane_ty())
+            && let Some((loads, addr, offset, flags)) = wide_load(f, &lanes[..count], shape.lane_type())
             && (count == 2 || bases.iter().all(|v| uses.get_or_insert_with(|| use_counts(f))[v.index()] == 1))
         {
             matches.push((i, loads, addr, offset, flags));
@@ -102,7 +102,7 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
         }) {
             continue;
         }
-        let (load, result) = make1(f, InstData::Load { ty: Type::V128, flags, addr, offset }, Type::V128);
+        let (load, result) = make_single_result_inst(f, InstData::Load { ty: Type::V128, flags, addr, offset }, Type::V128);
         loads.push((block, first, load));
         removed.insert(assemble.index());
         f.replace_uses(f.first_result(assemble), result);
@@ -241,7 +241,7 @@ pub fn join_words(f: &mut Function) -> bool {
             if matches!(*f.inst(l), InstData::Binary { op: BinaryOp::Bor, .. })
                 && let Some((p, off, flags)) = find_halves(f, b, k)
             {
-                let (ni, nv) = make1(f, InstData::Load { ty: Type::I64, flags, addr: p, offset: off }, Type::I64);
+                let (ni, nv) = make_single_result_inst(f, InstData::Load { ty: Type::I64, flags, addr: p, offset: off }, Type::I64);
                 let old = f.first_result(l);
                 f.replace_uses(old, nv);
                 f.blocks[b.index()].insts[k] = ni;

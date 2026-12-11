@@ -123,7 +123,7 @@ impl Scratch {
     /// Priority of a ready node: the latency height of a long-latency
     /// instruction (load, multiply, divide, CRC); 0 for the others, which
     /// keep their original order.
-    fn prio(&self, i: usize) -> u32 {
+    fn node_priority(&self, i: usize) -> u32 {
         if self.nodes[i].lat >= LONG_LATENCY { self.height[i] } else { 0 }
     }
 }
@@ -148,7 +148,7 @@ pub struct Scratch {
     touched: Vec<u32>,
 }
 
-fn alu_lat(op: AluOp) -> u16 {
+fn alu_latency(op: AluOp) -> u16 {
     match op {
         AluOp::Udiv | AluOp::Sdiv => 8,
         AluOp::Smulh | AluOp::Umulh => 4,
@@ -183,20 +183,20 @@ fn node_of(mi: &MInst) -> Option<Node> {
             n.push_use(rn);
             n.push_use(rm);
             n.flags_def = sets_flags(op);
-            n.lat = alu_lat(op);
+            n.lat = alu_latency(op);
         }
         MInst::AluRRRShift { op, rd, rn, rm, .. } | MInst::AluRRRExt { op, rd, rn, rm, .. } => {
             n.push_def(rd);
             n.push_use(rn);
             n.push_use(rm);
             n.flags_def = sets_flags(op);
-            n.lat = alu_lat(op).max(2);
+            n.lat = alu_latency(op).max(2);
         }
         MInst::AluRRImm12 { op, rd, rn, .. } | MInst::AluRRImmLogic { op, rd, rn, .. } => {
             n.push_def(rd);
             n.push_use(rn);
             n.flags_def = sets_flags(op);
-            n.lat = alu_lat(op);
+            n.lat = alu_latency(op);
         }
         MInst::AluRRRR { rd, rn, rm, ra, .. } => {
             n.push_def(rd);
@@ -343,7 +343,7 @@ fn foldable_alu(mi: &MInst) -> bool {
     }
 }
 
-fn bank(class: RegClass) -> usize {
+fn reg_pressure_bank(class: RegClass) -> usize {
     usize::from(class != RegClass::Int)
 }
 
@@ -520,9 +520,9 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             if !defs[..x].contains(r) {
                 let v = r.as_vreg().unwrap().index();
                 if uses.get(v) == Some(&0) {
-                    dead[bank(vreg_class[v])] += 1;
+                    dead[reg_pressure_bank(vreg_class[v])] += 1;
                 } else {
-                    d[bank(vreg_class[v])] += 1;
+                    d[reg_pressure_bank(vreg_class[v])] += 1;
                 }
             }
         }
@@ -530,7 +530,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             let v = r.as_vreg().unwrap().index();
             let seen = nuses[..x].iter().filter(|q| *q == r).count() as u32;
             if remaining[v] == seen + 1 && dies(v, region_uses) && !defs.contains(r) {
-                d[bank(vreg_class[v])] -= 1;
+                d[reg_pressure_bank(vreg_class[v])] -= 1;
             }
         }
         (d, [d[0] + dead[0], d[1] + dead[1]])
@@ -578,7 +578,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             if i > p + MAX_HOIST {
                 break;
             }
-            let pr = s.prio(i);
+            let pr = s.node_priority(i);
             if best.is_some_and(|(_, bp)| pr <= bp) {
                 continue;
             }

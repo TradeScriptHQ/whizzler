@@ -502,7 +502,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
     for &a in &p.remat {
         if users.get(&a).is_some_and(|&n| n > 1) {
             let d = *g.value_inst_data(a).unwrap();
-            let (ni, nv) = make1(&mut g, d, f.value_type(a));
+            let (ni, nv) = make_single_result_inst(&mut g, d, f.value_type(a));
             g.blocks[e.index()].insts.push(ni);
             once.insert(a, nv);
         }
@@ -521,15 +521,15 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                     subst.push((a, nv));
                 } else if p.remat.contains(&a) {
                     let d = *g.value_inst_data(a).unwrap();
-                    let (ni, nv) = make1(&mut g, d, f.value_type(a));
+                    let (ni, nv) = make_single_result_inst(&mut g, d, f.value_type(a));
                     prep.push(ni);
                     subst.push((a, nv));
                 } else if let Some(&nv) = direct.get(&a) {
                     subst.push((a, nv));
                 } else if let Some(&slot) = slots.get(&a) {
-                    let ptr_ty = g.ptr_ty();
-                    let (ai, av) = make1(&mut g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
-                    let (li, lv) = make1(&mut g, InstData::Load { ty: f.value_type(a), flags, addr: av, offset: 0 }, f.value_type(a));
+                    let ptr_ty = g.pointer_type();
+                    let (ai, av) = make_single_result_inst(&mut g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
+                    let (li, lv) = make_single_result_inst(&mut g, InstData::Load { ty: f.value_type(a), flags, addr: av, offset: 0 }, f.value_type(a));
                     prep.extend([ai, li]);
                     subst.push((a, lv));
                 }
@@ -550,8 +550,8 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
         g.blocks[b.index()].insts = new;
     }
     let store = |g: &mut Function, v: Value, slot: StackSlot| {
-        let ptr_ty = g.ptr_ty();
-        let (ai, av) = make1(g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
+        let ptr_ty = g.pointer_type();
+        let (ai, av) = make_single_result_inst(g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
         let si = g.make_inst(InstData::Store { flags, value: v, addr: av, offset: 0 }, &[]);
         [ai, si]
     };

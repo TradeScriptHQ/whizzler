@@ -51,7 +51,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let dt = ana.dt();
+    let dt = ana.dom_tree();
     let mut inst_block = vec![Block::INVALID; f.insts.len()];
     let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
     for &b in &f.layout {

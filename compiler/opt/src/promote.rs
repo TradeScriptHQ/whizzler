@@ -84,7 +84,7 @@ struct Plan {
 
 fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     if li.loops.is_empty() {
         return false;
     }
@@ -352,18 +352,18 @@ fn accessed_every_turn(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: 
 
 fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, ph: Block, plan: &Plan) {
     let ty = plan.ty;
-    let ptr = f.ptr_ty();
+    let ptr = f.pointer_type();
     // The address, in the preheader.
     let mut pre: SmallVec<[Inst; 3]> = SmallVec::new();
     let addr = match plan.base {
         Base::Val(v) => v,
         Base::Slot(slot) => {
-            let (i, v) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr);
+            let (i, v) = make_single_result_inst(f, InstData::StackAddr { slot, offset: 0 }, ptr);
             pre.push(i);
             v
         }
         Base::Sym(sym) => {
-            let (i, v) = make1(f, InstData::SymbolAddr { sym, offset: 0 }, ptr);
+            let (i, v) = make_single_result_inst(f, InstData::SymbolAddr { sym, offset: 0 }, ptr);
             pre.push(i);
             v
         }
@@ -374,13 +374,13 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
         if plan.init_notrap {
             flags = MemFlags(flags.0 | MemFlags::NOTRAP.0);
         }
-        let (i, v) = make1(f, InstData::Load { ty, flags, addr, offset: plan.off }, ty);
+        let (i, v) = make_single_result_inst(f, InstData::Load { ty, flags, addr, offset: plan.off }, ty);
         pre.push(i);
         v
     } else {
         // Never read: the loop stores before every load and exit.
         let d = if ty.is_float() { InstData::Fconst { ty, bits: 0 } } else { InstData::Iconst { ty, imm: 0 } };
-        let (i, v) = make1(f, d, ty);
+        let (i, v) = make_single_result_inst(f, d, ty);
         pre.push(i);
         v
     };

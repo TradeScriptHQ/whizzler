@@ -214,9 +214,9 @@ fn split_load(
                 Some(x) => x.1,
                 None => {
                     // A pointer of the target's width (`i32` on wasm32).
-                    let ptr_ty = f.ptr_ty();
-                    let (ai, a) = make1(f, InstData::StackAddr { slot: s, offset: 0 }, ptr_ty);
-                    let (li, v) = make1(f, InstData::Load { ty, flags, addr: a, offset: soff }, ty);
+                    let ptr_ty = f.pointer_type();
+                    let (ai, a) = make_single_result_inst(f, InstData::StackAddr { slot: s, offset: 0 }, ptr_ty);
+                    let (li, v) = make_single_result_inst(f, InstData::Load { ty, flags, addr: a, offset: soff }, ty);
                     let at = f.block_insts(p).len() - 1;
                     f.blocks[p.index()].insts.splice(at..at, [ai, li]);
                     reloaded.push((p, v));

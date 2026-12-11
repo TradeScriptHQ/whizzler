@@ -230,11 +230,11 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
     if let Err(msg) = check_indices(f, decls) {
         return err(msg);
     }
-    let ptr_ty = f.ptr_ty();
+    let ptr_ty = f.pointer_type();
     if let Some(d) = decls
         && d.ptr_32 != f.ptr_32
     {
-        return err(format!("function pointer width ({}) != module pointer width ({})", ptr_ty, d.ptr_ty()));
+        return err(format!("function pointer width ({}) != module pointer width ({})", ptr_ty, d.pointer_type()));
     }
     let Some(entry) = f.entry_block() else { return err("no entry block".into()) };
 
@@ -477,14 +477,14 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 }
                 InstData::Vconst { .. } => (res(0) != Type::V128).then(|| "vconst result must be v128".into()),
                 InstData::Splat { shape, arg } => {
-                    (t(arg) != shape.lane_ty() || res(0) != Type::V128).then(|| "splat operand must be the lane type".into())
+                    (t(arg) != shape.lane_type() || res(0) != Type::V128).then(|| "splat operand must be the lane type".into())
                 }
                 InstData::ExtractLane { shape, lane, arg } => (t(arg) != Type::V128
-                    || res(0) != shape.lane_ty()
+                    || res(0) != shape.lane_type()
                     || lane as u32 >= shape.lanes())
                 .then(|| "extractlane types or lane".into()),
                 InstData::InsertLane { shape, lane, args } => (t(args[0]) != Type::V128
-                    || t(args[1]) != shape.lane_ty()
+                    || t(args[1]) != shape.lane_type()
                     || res(0) != Type::V128
                     || lane as u32 >= shape.lanes())
                 .then(|| "insertlane types or lane".into()),
@@ -534,7 +534,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     } else {
                         matches!(op, Iadd | Smin | Smax | Umin | Umax)
                     };
-                    if t(arg) != Type::V128 || res(0) != shape.lane_ty() {
+                    if t(arg) != Type::V128 || res(0) != shape.lane_type() {
                         Some("vreduce operand must be v128, result the lane type".into())
                     } else if !ok {
                         Some(format!("vreduce_{} on {shape}", op.name()))
@@ -637,7 +637,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::VFcmp { .. }
         | InstData::VSelect { .. }
         | InstData::Shuffle { .. } => &[Type::V128],
-        InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_ty()],
+        InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_type()],
         InstData::VBitmask { .. } => &[Type::I32],
         InstData::VariadicStart
         | InstData::StackAddr { .. }

@@ -102,7 +102,7 @@ fn trace(msg: &str) {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
@@ -120,7 +120,7 @@ fn git_dir(start: &Path) -> Option<PathBuf> {
 
 /// Whether `git status` finds the work tree clean, but for what is under the target directory. `None` when git fails.
 fn status_clean(git_root: &Path, target_rel: Option<&[u8]>) -> Option<bool> {
-    let status = git(git_root, &["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames"])?;
+    let status = run_git(git_root, &["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames"])?;
     Some(status.split(|&b| b == 0).filter(|e| !e.is_empty()).all(|entry| {
         let Some(path) = entry.strip_prefix(b"? ") else { return false };
         let path = path.strip_suffix(b"/").unwrap_or(path);
@@ -423,7 +423,7 @@ impl Replay {
         if names.is_empty() {
             return trace("not recorded: cargo named no artifact in the profile directory");
         }
-        match self.keep(&names, None) {
+        match self.record_build_artifacts(&names, None) {
             Ok(()) => trace(&format!("recorded {} artifact(s) in {:.1} ms", names.len(), t.elapsed().as_secs_f64() * 1e3)),
             Err(e) => trace(&format!("not recorded: {e}")),
         }
@@ -498,7 +498,7 @@ impl Replay {
         status_clean(&self.git_root, target_rel.as_deref()) == Some(true)
     }
 
-    fn keep(&self, names: &[String], async_guard: Option<&AsyncGuard>) -> Result<(), String> {
+    fn record_build_artifacts(&self, names: &[String], async_guard: Option<&AsyncGuard>) -> Result<(), String> {
         let root = self.git_root.to_string_lossy().into_owned();
         if let Some(g) = async_guard {
             g.verify_artifacts(&self.profile_dir, names)?;
@@ -515,9 +515,9 @@ impl Replay {
         let tree = self
             .head
             .as_deref()
-            .and_then(|c| git(&self.git_root, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{tree}}")]))
+            .and_then(|c| run_git(&self.git_root, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{tree}}")]))
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())
-            .filter(|t| is_oid(t));
+            .filter(|t| is_git_oid(t));
         if let Some(g) = async_guard {
             if !self.is_still_clean() {
                 return Err("work tree or HEAD changed during async recording".to_string());
@@ -620,7 +620,7 @@ impl Replay {
     /// What the key cannot see, in every target layout cargo has used: the files the artifacts were built from that
     /// git does not hold, and the environment variables the build read.
     fn unseen_inputs(&self, names: &[String], max_mtime_nanos: Option<u128>) -> Result<(Vec<(String, String)>, Vec<(String, Option<String>)>), String> {
-        let tracked: std::collections::HashSet<Vec<u8>> = git(&self.git_root, &["ls-files", "-z"])
+        let tracked: std::collections::HashSet<Vec<u8>> = run_git(&self.git_root, &["ls-files", "-z"])
             .ok_or("git ls-files failed")?
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
@@ -803,7 +803,7 @@ pub(crate) struct Kept {
     pub blobs: Vec<(PathBuf, String, SystemTime, u64)>,
 }
 
-pub(crate) fn kept(store_root: &Path) -> Kept {
+pub(crate) fn scan_replay_store(store_root: &Path) -> Kept {
     let root = store_root.join("replay");
     let mut kept = Kept { records: Vec::new(), blobs: Vec::new() };
     let entries = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
@@ -862,7 +862,7 @@ fn split_deps(deps: &str) -> Vec<String> {
     out
 }
 
-fn is_oid(s: &str) -> bool {
+fn is_git_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -882,15 +882,15 @@ impl Record {
             s += &format!("tree\t{t}\n");
         }
         for a in &self.artifacts {
-            s += &format!("artifact\t{}\t{}\t{}\t{}\n", esc(&a.rel), a.sha, a.size, if a.exec { "x" } else { "-" });
+            s += &format!("artifact\t{}\t{}\t{}\t{}\n", escape_record_field(&a.rel), a.sha, a.size, if a.exec { "x" } else { "-" });
         }
         for (p, sha) in &self.inputs {
-            s += &format!("input\t{}\t{sha}\n", esc(p));
+            s += &format!("input\t{}\t{sha}\n", escape_record_field(p));
         }
         for (name, value) in &self.env {
             match value {
-                Some(v) => s += &format!("env\t{}\t={}\n", esc(name), esc(v)),
-                None => s += &format!("env\t{}\t-\n", esc(name)),
+                Some(v) => s += &format!("env\t{}\t={}\n", escape_record_field(name), escape_record_field(v)),
+                None => s += &format!("env\t{}\t-\n", escape_record_field(name)),
             }
         }
         s
@@ -905,9 +905,9 @@ impl Record {
         for line in lines {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
-                ["tree", t] if is_oid(t) => rec.tree = Some(t.to_string()),
+                ["tree", t] if is_git_oid(t) => rec.tree = Some(t.to_string()),
                 ["artifact", rel, sha, size, exec] => {
-                    let rel = unesc(rel);
+                    let rel = unescape_record_field(rel);
                     // a name inside the profile directory, and a blob name that cannot lead out of the store
                     if rel.is_empty() || rel.contains('/') || rel.starts_with('.') || !crate::store::valid_blob_id(sha) {
                         return None;
@@ -917,9 +917,9 @@ impl Record {
                 ["input", path, value]
                     if *value == "-" || crate::store::valid_blob_id(value) || value.strip_prefix("dir:").is_some_and(crate::store::valid_blob_id) =>
                 {
-                    rec.inputs.push((unesc(path), value.to_string()))
+                    rec.inputs.push((unescape_record_field(path), value.to_string()))
                 }
-                ["env", name, value] => rec.env.push((unesc(name), value.strip_prefix('=').map(unesc))),
+                ["env", name, value] => rec.env.push((unescape_record_field(name), value.strip_prefix('=').map(unescape_record_field))),
                 _ => return None,
             }
         }
@@ -927,11 +927,11 @@ impl Record {
     }
 }
 
-fn esc(s: &str) -> String {
+fn escape_record_field(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
 }
 
-fn unesc(s: &str) -> String {
+fn unescape_record_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -1308,7 +1308,7 @@ pub fn run_worker(job_path: &Path) -> i32 {
         trace("async worker: cargo named no artifact in the profile directory");
         return 0;
     }
-    match replay.keep(&names, Some(&guard)) {
+    match replay.record_build_artifacts(&names, Some(&guard)) {
         Ok(()) => trace(&format!(
             "async worker: recorded {} artifact(s) in {:.1} ms",
             names.len(),

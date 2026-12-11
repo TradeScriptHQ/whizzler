@@ -23,13 +23,13 @@ impl Lower<'_> {
         self.c.uses[self.f.resolve(acc).index()] += 1;
         let rm = if let Some(byte) = byte {
             self.c.uses[self.f.resolve(byte).index()] += 1;
-            self.reg(byte)
+            self.value_reg(byte)
         } else {
-            zr()
+            zero_reg()
         };
         self.consume(a);
         self.consume(b);
-        let rn = self.reg(acc);
+        let rn = self.value_reg(acc);
         self.emit(MInst::AluRRR {
             op,
             sz: Size::W,

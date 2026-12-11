@@ -254,7 +254,7 @@ impl Budget {
         Budget { jobs: cores, threads, llvm_threads: threads, background: false }
     }
 
-    pub fn of(mode: Mode, machine: &impl Machine) -> Budget {
+    pub fn for_mode(mode: Mode, machine: &impl Machine) -> Budget {
         let cores = machine.cores().max(1);
         match mode {
             Mode::Max => Self::max_budget(cores),
@@ -310,14 +310,14 @@ impl Jobs {
         let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
         if let Some(v) = given(s.flag) {
             // (What cargo does not understand, it says so itself.)
-            return jobs(&v, cores).map_or(mode(false), |n| explicit(n, false));
+            return parse_job_count(&v, cores).map_or(mode(false), |n| explicit(n, false));
         }
         if let Some(v) = given(s.whizzler) {
-            let n = jobs(&v, cores).ok_or_else(|| format!("WHIZZLER_JOBS: `{v}` is not a number of jobs"))?;
+            let n = parse_job_count(&v, cores).ok_or_else(|| format!("WHIZZLER_JOBS: `{v}` is not a number of jobs"))?;
             return explicit(n, true);
         }
         match given(s.cargo) {
-            Some(v) => jobs(&v, cores).map_or(mode(false), |n| explicit(n, false)),
+            Some(v) => parse_job_count(&v, cores).map_or(mode(false), |n| explicit(n, false)),
             None => mode(true),
         }
     }
@@ -325,7 +325,7 @@ impl Jobs {
 
 /// A job count the way cargo reads it: negative ones are relative to the
 /// number of cores.
-fn jobs(v: &str, cores: usize) -> Option<usize> {
+fn parse_job_count(v: &str, cores: usize) -> Option<usize> {
     if v == "default" {
         return Some(cores);
     }
@@ -504,18 +504,18 @@ mod tests {
         let battery = Fake { battery: true, ..M4 };
         let ci = Fake { ci: true, ..M4 };
         let eco = Budget { jobs: 5, threads: 1, llvm_threads: 1, background: true };
-        assert_eq!(Budget::of(Mode::Eco, &M4), eco);
-        assert_eq!(Budget::of(Mode::Eco, &battery), eco);
-        assert_eq!(Budget::of(Mode::Eco, &ci), eco);
-        assert_eq!(Budget::of(Mode::Auto, &battery), eco);
-        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 11, threads: 2, llvm_threads: 2, background: false });
+        assert_eq!(Budget::for_mode(Mode::Eco, &M4), eco);
+        assert_eq!(Budget::for_mode(Mode::Eco, &battery), eco);
+        assert_eq!(Budget::for_mode(Mode::Eco, &ci), eco);
+        assert_eq!(Budget::for_mode(Mode::Auto, &battery), eco);
+        assert_eq!(Budget::for_mode(Mode::Auto, &M4), Budget { jobs: 11, threads: 2, llvm_threads: 2, background: false });
         let max = Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false };
-        assert_eq!(Budget::of(Mode::Max, &M4), max);
-        assert_eq!(Budget::of(Mode::Max, &battery), max);
-        assert_eq!(Budget::of(Mode::Auto, &ci), max);
+        assert_eq!(Budget::for_mode(Mode::Max, &M4), max);
+        assert_eq!(Budget::for_mode(Mode::Max, &battery), max);
+        assert_eq!(Budget::for_mode(Mode::Auto, &ci), max);
         // 16+ cores still cap the interactive reservation at RESERVED_CORES (4).
         let big = Fake { battery: false, ci: false, cores: 24, p_cores: 16 };
-        assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 2, background: false });
+        assert_eq!(Budget::for_mode(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 2, background: false });
     }
 
     #[test]
@@ -523,15 +523,15 @@ mod tests {
         for (cores, expected_auto_jobs) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4), (6, 5), (8, 6)] {
             let m = Fake { battery: false, ci: false, cores, p_cores: 1 };
             assert_eq!(
-                Budget::of(Mode::Auto, &m),
+                Budget::for_mode(Mode::Auto, &m),
                 Budget { jobs: expected_auto_jobs, threads: expected_auto_jobs.min(2), llvm_threads: expected_auto_jobs.min(2), background: false },
                 "cores={cores}"
             );
-            assert_eq!(Budget::of(Mode::Eco, &m).jobs, 1);
-            assert_eq!(Budget::of(Mode::Max, &m).jobs, cores);
-            assert_eq!(Budget::of(Mode::Max, &m).threads, cores.min(4));
+            assert_eq!(Budget::for_mode(Mode::Eco, &m).jobs, 1);
+            assert_eq!(Budget::for_mode(Mode::Max, &m).jobs, cores);
+            assert_eq!(Budget::for_mode(Mode::Max, &m).threads, cores.min(4));
             let ci = Fake { ci: true, ..m };
-            assert_eq!(Budget::of(Mode::Auto, &ci), Budget::of(Mode::Max, &ci), "ci cores={cores}");
+            assert_eq!(Budget::for_mode(Mode::Auto, &ci), Budget::for_mode(Mode::Max, &ci), "ci cores={cores}");
         }
     }
 
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn whizzler_threads_replaces_every_unit_s() {
-        let auto = Budget::of(Mode::Auto, &M4);
+        let auto = Budget::for_mode(Mode::Auto, &M4);
         let set = |v| auto.with_threads(Some(v)).map(|b| (b.threads, b.llvm_threads, b.jobs));
         assert_eq!(set("6"), Ok((6, 6, 11)));
         assert_eq!(set("0"), Ok((1, 1, 11)));
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn jobs_are_forwarded_unless_the_user_chose() {
-        let budget = Budget::of(Mode::Auto, &M4);
+        let budget = Budget::for_mode(Mode::Auto, &M4);
         let choose = |s: JobSettings| Jobs::choose(&s, &budget, 14).map(|j| (j.count, j.forward, j.explicit));
         let none = JobSettings::default;
         assert_eq!(choose(none()), Ok((11, true, false)));

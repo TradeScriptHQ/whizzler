@@ -139,10 +139,10 @@ fn swap_loads(f: &mut Function) -> bool {
             // Each pointer is read by one of the two loads whatever `c` is:
             // keep only the guarantees both loads had.
             let flags = flags.common(fl2);
-            let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p.0, offset: op }, ty);
-            let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q.0, offset: oq }, ty);
-            let (s1, v1) = make1(f, InstData::Select { cond, args: [vq, vp] }, ty);
-            let (s2, v2) = make1(f, InstData::Select { cond, args: [vp, vq] }, ty);
+            let (li_p, vp) = make_single_result_inst(f, InstData::Load { ty, flags, addr: p.0, offset: op }, ty);
+            let (li_q, vq) = make_single_result_inst(f, InstData::Load { ty, flags, addr: q.0, offset: oq }, ty);
+            let (s1, v1) = make_single_result_inst(f, InstData::Select { cond, args: [vq, vp] }, ty);
+            let (s2, v2) = make_single_result_inst(f, InstData::Select { cond, args: [vp, vq] }, ty);
             // x = *(c ? p : q) = c ? *p : *q ; y = *(c ? q : p)
             f.insts[s1.index()] = InstData::Select { cond, args: [vp, vq] };
             f.insts[s2.index()] = InstData::Select { cond, args: [vq, vp] };
@@ -273,7 +273,7 @@ fn loaded_before_cached(f: &Function, i: Inst, h: Block, an: &mut Option<Analyse
         return false;
     }
     let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
-    loaded_before_in(f, &ana.cfg, ana.dt(), i, h)
+    loaded_before_in(f, &ana.cfg, ana.dom_tree(), i, h)
 }
 
 /// [`loaded_before_cached`] with the CFG and dominator tree of `f` at hand.
@@ -365,7 +365,7 @@ pub fn ifconv(f: &mut Function) -> bool {
                 if a == b {
                     vals.push(a);
                 } else {
-                    let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                    let (si, sv) = make_single_result_inst(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
                     new_insts.push(si);
                     vals.push(sv);
                 }
@@ -421,7 +421,7 @@ pub fn ifconv(f: &mut Function) -> bool {
                 if a == b {
                     vals.push(a);
                 } else {
-                    let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                    let (si, sv) = make_single_result_inst(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
                     moved.push(si);
                     vals.push(sv);
                 }
@@ -500,7 +500,7 @@ pub fn ifconv(f: &mut Function) -> bool {
                 vals.push(a);
             } else {
                 let ty = f.value_type(a);
-                let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, ty);
+                let (si, sv) = make_single_result_inst(f, InstData::Select { cond, args: [a, b] }, ty);
                 moved.push(si);
                 vals.push(sv);
             }

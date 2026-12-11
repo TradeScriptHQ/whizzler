@@ -124,7 +124,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                 let base = match fx.tcx.global_alloc(alloc_id) {
                     GlobalAlloc::Memory(alloc) => {
                         if alloc.inner().len() == 0 {
-                            fx.bcx.iconst(fx.ptr_ty(), alloc.inner().align.bytes() as i64)
+                            fx.bcx.iconst(fx.pointer_type(), alloc.inner().align.bytes() as i64)
                         } else {
                             let id = data_id_for_alloc_id(fx.mcx, alloc_id, alloc.inner().mutability);
                             fx.symbol_addr(IrSym::Data(id))
@@ -152,7 +152,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                             let name = format!("__imp_{}", fx.mcx.module.decls.data(id).name);
                             let slot = fx.mcx.module.declare_data(&name, Linkage::Import, DataKind::ReadOnly);
                             let addr = fx.symbol_addr(IrSym::Data(slot));
-                            fx.bcx.load(fx.ptr_ty(), whizzler_ir::MemFlags::trusted(), addr, 0)
+                            fx.bcx.load(fx.pointer_type(), whizzler_ir::MemFlags::trusted(), addr, 0)
                         } else {
                             fx.symbol_addr(IrSym::Data(id))
                         }
@@ -168,7 +168,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
         }
         ConstValue::Slice { alloc_id, meta } => {
             let ptr = pointer_for_allocation(fx, alloc_id);
-            let len = fx.bcx.iconst(fx.ptr_ty(), meta as i64);
+            let len = fx.bcx.iconst(fx.pointer_type(), meta as i64);
             CValue::by_val_pair(ptr, len, layout)
         }
     }
@@ -248,7 +248,7 @@ fn weak_import_cell<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, na
         && let ty::FnPtr(sig, header) = args.type_at(0).kind()
     {
         let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_fn_ptr(sig.with(*header), ty::List::empty());
-        IrSym::Func(mcx.module.declare_func(name, crate::abi::sig_from_fn_abi(tcx, abi), Linkage::WeakImport))
+        IrSym::Func(mcx.module.declare_func(name, crate::abi::signature_from_fn_abi(tcx, abi), Linkage::WeakImport))
     } else {
         IrSym::Data(mcx.module.declare_data(name, Linkage::WeakImport, DataKind::ReadOnly))
     };
@@ -353,7 +353,7 @@ pub(crate) fn codegen_tls_ref<'tcx>(
     let ptr = if !def_id.is_local() && fx.tcx.needs_thread_local_shim(def_id) {
         let instance = ty::Instance { def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)), args: ty::GenericArgs::empty() };
         let id = fx.mcx.get_func(instance);
-        let inst = fx.bcx.call(id, &[], &[fx.ptr_ty()]);
+        let inst = fx.bcx.call(id, &[], &[fx.pointer_type()]);
         fx.bcx.func.first_result(inst)
     } else {
         let id = data_id_for_static(fx.mcx, def_id, false);

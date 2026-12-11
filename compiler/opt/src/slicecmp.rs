@@ -1,7 +1,7 @@
 //! Compare the first byte inline for lexicographic slice comparisons.
 //! Tree searches over strings often decide the ordering on this byte.
 
-use crate::{PassCtx, util::make1};
+use crate::{PassCtx, util::make_single_result_inst};
 use whizzler_ir::*;
 
 fn min_length(f: &Function, len: Value) -> bool {
@@ -33,7 +33,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let &[a, rhs, len] = f.list(args) else { continue };
         if f.num_results(i) == 1
             && f.value_type(f.first_result(i)) == Type::I32
-            && [a, rhs, len].iter().all(|&v| f.value_type(v) == f.ptr_ty())
+            && [a, rhs, len].iter().all(|&v| f.value_type(v) == f.pointer_type())
             && min_length(f, len)
             && !matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Invoke { .. }))
         {
@@ -48,7 +48,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // The inline short compare costs ~35 instructions per site: O3 only,
     // and not on wasm32, where it grows a module by kilobytes (every sort
     // of strings) and runs more instructions than the `memcmp` call.
-    let short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
+    let short = cx.level == crate::OptLevel::O3 && f.pointer_type() == Type::I64;
     for &(b, i, args) in sites.iter().rev() {
         expand(f, b, i, args, &uses, short);
     }
@@ -57,7 +57,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 fn emit(f: &mut Function, b: Block, data: InstData, ty: Type) -> Value {
-    let (i, v) = make1(f, data, ty);
+    let (i, v) = make_single_result_inst(f, data, ty);
     f.append_inst(b, i);
     v
 }
@@ -106,7 +106,7 @@ fn ordering_targets(f: &Function, after: &[Inst], cmp: Value, uses: &[u32]) -> O
     {
         return None;
     }
-    let (x, y, true, vals) = crate::instcombine::ord3(f, arg, 0)? else { return None };
+    let (x, y, true, vals) = crate::instcombine::match_three_way_cmp(f, arg, 0)? else { return None };
     let outcomes = if x == cmp && f.iconst_value(y) == Some(0) {
         [vals[0], vals[2]]
     } else if y == cmp && f.iconst_value(x) == Some(0) {
@@ -207,7 +207,7 @@ fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], use
                 }
                 f.append_inst(tail_block, t.extend);
             }
-            let (slow_inst, slow_result) = make1(f, *f.inst(last), ty);
+            let (slow_inst, slow_result) = make_single_result_inst(f, *f.inst(last), ty);
             f.append_inst(tail_block, slow_inst);
             copy_loc(f, last, slow_inst);
             slow_result
@@ -236,7 +236,7 @@ const SHORT_MAX: i64 = 16;
 /// joins both paths and its parameter, which stands for `memcmp`'s result
 /// (only its sign is meaningful).
 fn short_compare(f: &mut Function, entry: Block, call: Inst, [a, rhs, len]: [Value; 3]) -> (Block, Value) {
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     let rty = f.value_type(f.first_result(call));
     let [slow, small, le8, w8, w4, order, join] = [(); 7].map(|_| f.create_block());
     let at = f.layout.iter().position(|&blk| blk == entry).unwrap() + 1;
@@ -286,7 +286,7 @@ fn short_compare(f: &mut Function, entry: Block, call: Inst, [a, rhs, len]: [Val
     let dest = f.block_call(join, &[sign]);
     finish(f, order, InstData::Jump { dest });
 
-    let (slow_call, slow_raw) = make1(f, *f.inst(call), rty);
+    let (slow_call, slow_raw) = make_single_result_inst(f, *f.inst(call), rty);
     f.append_inst(slow, slow_call);
     copy_loc(f, call, slow_call);
     let dest = f.block_call(join, &[slow_raw]);

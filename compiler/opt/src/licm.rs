@@ -35,7 +35,7 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
     match *d {
         InstData::Iconst { .. } | InstData::Fconst { .. } => false,
         InstData::Binary { op, args: [_, b] } if op.can_trap() => match iconst_of(f, b) {
-            Some((ty, k)) => k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, k) != -1),
+            Some((ty, k)) => k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sign_extend(ty, k) != -1),
             None => false,
         },
         InstData::Load { flags, .. } => {
@@ -106,15 +106,15 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let removed = remove_unreachable_blocks(f);
     let mut ana = crate::util::analyses_loops(f);
-    if ana.li().loops.is_empty() {
+    if ana.loop_info().loops.is_empty() {
         return removed;
     }
     let mut changed = removed;
-    if make_preheaders(f, &ana.cfg, ana.li()) {
+    if make_preheaders(f, &ana.cfg, ana.loop_info()) {
         changed = true;
         ana = crate::util::analyses_loops(f);
     }
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     let mut iblock = inst_blocks(f);
     // Entry params with their dereferenceable bytes.
     let deref: SmallVec<[(Value, i64); 4]> = match f.entry_block() {
@@ -337,7 +337,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                     let cd = *f.value_inst_data(c).unwrap();
                     let ty = f.value_type(c);
-                    let (ci, cv) = make1(f, cd, ty);
+                    let (ci, cv) = make_single_result_inst(f, cd, ty);
                     if iblock.len() <= ci.index() {
                         iblock.resize(ci.index() + 1, Block::INVALID);
                     }

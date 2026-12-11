@@ -87,7 +87,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut changed = false;
     for (d, arms, prefix, loose) in todo {
         if !dt.is_reachable(d) {

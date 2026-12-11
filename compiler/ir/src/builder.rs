@@ -261,7 +261,7 @@ impl<'a> FunctionBuilder<'a> {
     // ------------------------------------------------------------ emission
 
     /// Appends an instruction to the current block and returns it.
-    pub fn ins(&mut self, data: InstData, result_tys: &[Type]) -> Inst {
+    pub fn emit_inst(&mut self, data: InstData, result_tys: &[Type]) -> Inst {
         let b = self.cur.expect("no current block");
         debug_assert!(self.func.terminator(b).is_none(), "appending to a terminated block {b}");
         let inst = self.func.make_inst(data, result_tys);
@@ -276,36 +276,36 @@ impl<'a> FunctionBuilder<'a> {
         inst
     }
 
-    fn ins1(&mut self, data: InstData, ty: Type) -> Value {
-        let i = self.ins(data, &[ty]);
+    fn emit_value(&mut self, data: InstData, ty: Type) -> Value {
+        let i = self.emit_inst(data, &[ty]);
         self.func.first_result(i)
     }
 
     #[inline]
-    pub fn ty(&self, v: Value) -> Type {
+    pub fn value_type(&self, v: Value) -> Type {
         self.func.value_type(v)
     }
 
     pub fn iconst(&mut self, ty: Type, imm: i64) -> Value {
         let imm = if ty.bits() < 64 { (imm as u64 & ty.mask()) as i64 } else { imm };
-        self.ins1(InstData::Iconst { ty, imm }, ty)
+        self.emit_value(InstData::Iconst { ty, imm }, ty)
     }
     pub fn f32const(&mut self, x: f32) -> Value {
-        self.ins1(InstData::Fconst { ty: Type::F32, bits: x.to_bits() as u64 }, Type::F32)
+        self.emit_value(InstData::Fconst { ty: Type::F32, bits: x.to_bits() as u64 }, Type::F32)
     }
     pub fn f64const(&mut self, x: f64) -> Value {
-        self.ins1(InstData::Fconst { ty: Type::F64, bits: x.to_bits() }, Type::F64)
+        self.emit_value(InstData::Fconst { ty: Type::F64, bits: x.to_bits() }, Type::F64)
     }
     pub fn fconst_bits(&mut self, ty: Type, bits: u64) -> Value {
-        self.ins1(InstData::Fconst { ty, bits }, ty)
+        self.emit_value(InstData::Fconst { ty, bits }, ty)
     }
     pub fn unary(&mut self, op: UnaryOp, ty: Type, arg: Value) -> Value {
-        self.ins1(InstData::Unary { op, ty, arg }, ty)
+        self.emit_value(InstData::Unary { op, ty, arg }, ty)
     }
     pub fn binary(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {
-        let ty = self.ty(a);
-        debug_assert_eq!(ty, self.ty(b), "{} operand types differ", op.name());
-        self.ins1(InstData::Binary { op, args: [a, b] }, ty)
+        let ty = self.value_type(a);
+        debug_assert_eq!(ty, self.value_type(b), "{} operand types differ", op.name());
+        self.emit_value(InstData::Binary { op, args: [a, b] }, ty)
     }
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {
         self.binary(BinaryOp::Iadd, a, b)
@@ -338,7 +338,7 @@ impl<'a> FunctionBuilder<'a> {
         if imm == 0 {
             return a;
         }
-        let ty = self.ty(a);
+        let ty = self.value_type(a);
         let c = self.iconst(ty, imm);
         self.iadd(a, c)
     }
@@ -346,77 +346,77 @@ impl<'a> FunctionBuilder<'a> {
         if imm == 1 {
             return a;
         }
-        let ty = self.ty(a);
+        let ty = self.value_type(a);
         let c = self.iconst(ty, imm);
         self.imul(a, c)
     }
     pub fn band_imm(&mut self, a: Value, imm: i64) -> Value {
-        let ty = self.ty(a);
+        let ty = self.value_type(a);
         let c = self.iconst(ty, imm);
         self.band(a, c)
     }
     pub fn overflow(&mut self, op: OverflowOp, a: Value, b: Value) -> (Value, Value) {
-        let ty = self.ty(a);
-        let i = self.ins(InstData::Overflow { op, args: [a, b] }, &[ty, Type::I8]);
+        let ty = self.value_type(a);
+        let i = self.emit_inst(InstData::Overflow { op, args: [a, b] }, &[ty, Type::I8]);
         (self.func.result(i, 0), self.func.result(i, 1))
     }
     pub fn icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Value {
-        debug_assert_eq!(self.ty(a), self.ty(b), "icmp operand types differ");
-        self.ins1(InstData::Icmp { cc, args: [a, b] }, Type::I8)
+        debug_assert_eq!(self.value_type(a), self.value_type(b), "icmp operand types differ");
+        self.emit_value(InstData::Icmp { cc, args: [a, b] }, Type::I8)
     }
     pub fn icmp_imm(&mut self, cc: IntCC, a: Value, imm: i64) -> Value {
-        let ty = self.ty(a);
+        let ty = self.value_type(a);
         let c = self.iconst(ty, imm);
         self.icmp(cc, a, c)
     }
     pub fn fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Value {
-        self.ins1(InstData::Fcmp { cc, args: [a, b] }, Type::I8)
+        self.emit_value(InstData::Fcmp { cc, args: [a, b] }, Type::I8)
     }
     pub fn select(&mut self, cond: Value, a: Value, b: Value) -> Value {
-        let ty = self.ty(a);
-        self.ins1(InstData::Select { cond, args: [a, b] }, ty)
+        let ty = self.value_type(a);
+        self.emit_value(InstData::Select { cond, args: [a, b] }, ty)
     }
     // ---- 128-bit vectors (see `VecShape` for the ops allowed per shape) ----
     pub fn vconst(&mut self, bits: u128) -> Value {
-        self.ins1(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, Type::V128)
+        self.emit_value(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, Type::V128)
     }
     pub fn splat(&mut self, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::Splat { shape, arg }, Type::V128)
+        self.emit_value(InstData::Splat { shape, arg }, Type::V128)
     }
     pub fn extract_lane(&mut self, shape: VecShape, v: Value, lane: u8) -> Value {
-        self.ins1(InstData::ExtractLane { shape, lane, arg: v }, shape.lane_ty())
+        self.emit_value(InstData::ExtractLane { shape, lane, arg: v }, shape.lane_type())
     }
     pub fn insert_lane(&mut self, shape: VecShape, v: Value, lane: u8, x: Value) -> Value {
-        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128)
+        self.emit_value(InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128)
     }
     pub fn vunary(&mut self, op: UnaryOp, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::VUnary { op, shape, arg }, Type::V128)
+        self.emit_value(InstData::VUnary { op, shape, arg }, Type::V128)
     }
     pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, Type::V128)
+        self.emit_value(InstData::VBinary { op, shape, args: [a, b] }, Type::V128)
     }
     pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.emit_value(InstData::VIcmp { cc, shape, args: [a, b] }, Type::V128)
     }
     pub fn vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.emit_value(InstData::VFcmp { cc, shape, args: [a, b] }, Type::V128)
     }
     pub fn vselect(&mut self, mask: Value, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VSelect { args: [mask, a, b] }, Type::V128)
+        self.emit_value(InstData::VSelect { args: [mask, a, b] }, Type::V128)
     }
     pub fn shuffle(&mut self, a: Value, b: Value, idx: [u8; 16]) -> Value {
-        self.ins1(InstData::Shuffle { args: [a, b], idx }, Type::V128)
+        self.emit_value(InstData::Shuffle { args: [a, b], idx }, Type::V128)
     }
     /// Sign bit of every lane, lane 0 in bit 0, as an `i32`.
     pub fn vbitmask(&mut self, shape: VecShape, v: Value) -> Value {
-        self.ins1(InstData::VBitmask { shape, arg: v }, Type::I32)
+        self.emit_value(InstData::VBitmask { shape, arg: v }, Type::I32)
     }
     pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
-        self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
+        self.emit_value(InstData::VReduce { op, shape, arg: v }, shape.lane_type())
     }
     /// Converts an integer to `ty` by sign/zero extension or truncation.
     pub fn int_cast(&mut self, v: Value, ty: Type, signed: bool) -> Value {
-        let from = self.ty(v);
+        let from = self.value_type(v);
         match from.bits().cmp(&ty.bits()) {
             std::cmp::Ordering::Equal => v,
             std::cmp::Ordering::Less => self.unary(if signed { UnaryOp::Sext } else { UnaryOp::Uext }, ty, v),
@@ -424,74 +424,74 @@ impl<'a> FunctionBuilder<'a> {
         }
     }
     pub fn load(&mut self, ty: Type, flags: MemFlags, addr: Value, offset: i32) -> Value {
-        self.ins1(InstData::Load { ty, flags, addr, offset }, ty)
+        self.emit_value(InstData::Load { ty, flags, addr, offset }, ty)
     }
     pub fn store(&mut self, flags: MemFlags, value: Value, addr: Value, offset: i32) {
-        self.ins(InstData::Store { flags, value, addr, offset }, &[]);
+        self.emit_inst(InstData::Store { flags, value, addr, offset }, &[]);
     }
     pub fn variadic_start(&mut self) -> Value {
-        let ptr = self.func.ptr_ty();
-        self.ins1(InstData::VariadicStart, ptr)
+        let ptr = self.func.pointer_type();
+        self.emit_value(InstData::VariadicStart, ptr)
     }
     pub fn stack_addr(&mut self, slot: StackSlot, offset: i32) -> Value {
-        let ptr = self.func.ptr_ty();
-        self.ins1(InstData::StackAddr { slot, offset }, ptr)
+        let ptr = self.func.pointer_type();
+        self.emit_value(InstData::StackAddr { slot, offset }, ptr)
     }
     pub fn lifetime_start(&mut self, slot: StackSlot) {
-        self.ins(InstData::LifetimeStart { slot }, &[]);
+        self.emit_inst(InstData::LifetimeStart { slot }, &[]);
     }
     pub fn lifetime_end(&mut self, slot: StackSlot) {
-        self.ins(InstData::LifetimeEnd { slot }, &[]);
+        self.emit_inst(InstData::LifetimeEnd { slot }, &[]);
     }
     pub fn symbol_addr(&mut self, sym: Symbol, offset: i32) -> Value {
-        let ptr = self.func.ptr_ty();
-        self.ins1(InstData::SymbolAddr { sym, offset }, ptr)
+        let ptr = self.func.pointer_type();
+        self.emit_value(InstData::SymbolAddr { sym, offset }, ptr)
     }
     pub fn tls_addr(&mut self, data: DataId) -> Value {
-        let ptr = self.func.ptr_ty();
-        self.ins1(InstData::TlsAddr { data }, ptr)
+        let ptr = self.func.pointer_type();
+        self.emit_value(InstData::TlsAddr { data }, ptr)
     }
     /// Direct call; `ret_tys` must match the callee's declared returns.
     pub fn call(&mut self, callee: FuncId, args: &[Value], ret_tys: &[Type]) -> Inst {
         let args = self.func.make_list(args);
-        self.ins(InstData::Call { callee, args }, ret_tys)
+        self.emit_inst(InstData::Call { callee, args }, ret_tys)
     }
     pub fn call_indirect(&mut self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
         let ret_tys: SmallVec<[Type; 2]> = self.func.sigs[sig.index()].returns.iter().map(|p| p.ty).collect();
         let args = self.func.make_list(args);
-        self.ins(InstData::CallIndirect { sig, callee, args }, &ret_tys)
+        self.emit_inst(InstData::CallIndirect { sig, callee, args }, &ret_tys)
     }
     pub fn memop(&mut self, kind: MemOpKind, dst: Value, src: Value, len: Value) {
-        self.ins(InstData::MemOp { kind, args: [dst, src, len] }, &[]);
+        self.emit_inst(InstData::MemOp { kind, args: [dst, src, len] }, &[]);
     }
     pub fn atomic_load(&mut self, ty: Type, order: AtomicOrdering, addr: Value) -> Value {
-        self.ins1(InstData::AtomicLoad { ty, order, addr }, ty)
+        self.emit_value(InstData::AtomicLoad { ty, order, addr }, ty)
     }
     pub fn atomic_store(&mut self, order: AtomicOrdering, value: Value, addr: Value) {
-        self.ins(InstData::AtomicStore { order, value, addr }, &[]);
+        self.emit_inst(InstData::AtomicStore { order, value, addr }, &[]);
     }
     pub fn atomic_rmw(&mut self, op: AtomicRmwOp, order: AtomicOrdering, addr: Value, value: Value) -> Value {
-        let ty = self.ty(value);
-        self.ins1(InstData::AtomicRmw { op, ty, order, addr, value }, ty)
+        let ty = self.value_type(value);
+        self.emit_value(InstData::AtomicRmw { op, ty, order, addr, value }, ty)
     }
     pub fn atomic_cas(&mut self, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value) -> Value {
-        let ty = self.ty(expected);
-        self.ins1(InstData::AtomicCas { ty, order, addr, expected, replacement }, ty)
+        let ty = self.value_type(expected);
+        self.emit_value(InstData::AtomicCas { ty, order, addr, expected, replacement }, ty)
     }
     pub fn fence(&mut self, order: AtomicOrdering) {
-        self.ins(InstData::Fence { order }, &[]);
+        self.emit_inst(InstData::Fence { order }, &[]);
     }
 
     // ---------------------------------------------------------- terminators
 
     pub fn jump(&mut self, block: Block, args: &[Value]) {
         let dest = self.func.block_call(block, args);
-        self.ins(InstData::Jump { dest }, &[]);
+        self.emit_inst(InstData::Jump { dest }, &[]);
     }
     pub fn brif(&mut self, cond: Value, t: Block, targs: &[Value], e: Block, eargs: &[Value]) {
         let then_dest = self.func.block_call(t, targs);
         let else_dest = self.func.block_call(e, eargs);
-        self.ins(InstData::Brif { cond, then_dest, else_dest }, &[]);
+        self.emit_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
     }
     /// Multi-way branch on `arg`. Targets take no block arguments here;
     /// SSA variables flowing into them get params added automatically.
@@ -499,25 +499,25 @@ impl<'a> FunctionBuilder<'a> {
         let cases = cases.iter().map(|&(v, b)| (v, BlockCall { block: b, args: ValueList::EMPTY })).collect();
         let table =
             self.func.create_switch(SwitchData { cases, default: BlockCall { block: default, args: ValueList::EMPTY } });
-        self.ins(InstData::Switch { arg, table }, &[]);
+        self.emit_inst(InstData::Switch { arg, table }, &[]);
     }
     /// Ends the block after its invoking call (see [`InstData::Invoke`]).
     pub fn invoke(&mut self, normal: Block, unwind: Block, catch: bool) {
         let normal = self.func.block_call(normal, &[]);
         let unwind = self.func.block_call(unwind, &[]);
-        self.ins(InstData::Invoke { normal, unwind, catch }, &[]);
+        self.emit_inst(InstData::Invoke { normal, unwind, catch }, &[]);
     }
     /// The exception pointer at the start of an unwind destination.
     pub fn landingpad(&mut self) -> Value {
-        let ptr = self.func.ptr_ty();
-        self.ins1(InstData::LandingPad, ptr)
+        let ptr = self.func.pointer_type();
+        self.emit_value(InstData::LandingPad, ptr)
     }
     pub fn ret(&mut self, args: &[Value]) {
         let args = self.func.make_list(args);
-        self.ins(InstData::Return { args }, &[]);
+        self.emit_inst(InstData::Return { args }, &[]);
     }
     pub fn trap(&mut self, code: u16) {
-        self.ins(InstData::Trap { code: TrapCode(code) }, &[]);
+        self.emit_inst(InstData::Trap { code: TrapCode(code) }, &[]);
     }
 
     /// Finishes construction: seals remaining blocks and removes trivial

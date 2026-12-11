@@ -279,11 +279,11 @@ struct Plan {
 }
 
 impl Plan {
-    fn vf(&self) -> u32 {
+    fn vector_factor(&self) -> u32 {
         128 / self.w
     }
-    fn vw(&self) -> u32 {
-        self.vf() * self.uf
+    fn unrolled_lanes(&self) -> u32 {
+        self.vector_factor() * self.uf
     }
 }
 
@@ -318,7 +318,7 @@ impl Analyzer<'_> {
     }
 
     /// Classifies `v` (memoized). `None` = cannot vectorize.
-    fn cls(&mut self, v: Value, depth: u32) -> Option<Kind> {
+    fn classify_value(&mut self, v: Value, depth: u32) -> Option<Kind> {
         let f = self.f;
         let v = f.resolve(v);
         if let Some(&k) = self.kinds.get(&v) {
@@ -339,7 +339,7 @@ impl Analyzer<'_> {
                 if r != 0 {
                     return None;
                 }
-                self.cls_inst(i, v, depth)?
+                self.classify_inst(i, v, depth)?
             }
             ValueDef::Alias(_) => unreachable!(),
         };
@@ -353,7 +353,7 @@ impl Analyzer<'_> {
     /// The vector form of operand `v` can be produced (vector value, or a
     /// scalar of lane width `W` to splat).
     fn vec_operand(&mut self, v: Value, depth: u32) -> Option<()> {
-        match self.cls(v, depth + 1)? {
+        match self.classify_value(v, depth + 1)? {
             Kind::Vec => Some(()),
             Kind::Mask => None,
             Kind::Uni { stride, .. } => {
@@ -367,15 +367,15 @@ impl Analyzer<'_> {
         }
     }
 
-    fn cls_inst(&mut self, i: Inst, v: Value, depth: u32) -> Option<Kind> {
+    fn classify_inst(&mut self, i: Inst, v: Value, depth: u32) -> Option<Kind> {
         let f = self.f;
         let ty = f.value_type(v);
         let uni = |s: Option<i64>, h: bool| s.map(|stride| Kind::Uni { stride, hoist: h });
         match *f.inst(i) {
             InstData::Iconst { .. } | InstData::Fconst { .. } => Some(Kind::Uni { stride: 0, hoist: true }),
             InstData::Binary { op, args: [a, b] } => {
-                let ka = self.cls(a, depth + 1)?;
-                let kb = self.cls(b, depth + 1)?;
+                let ka = self.classify_value(a, depth + 1)?;
+                let kb = self.classify_value(b, depth + 1)?;
                 if let (Kind::Uni { stride: sa, hoist: ha }, Kind::Uni { stride: sb, hoist: hb }) = (ka, kb) {
                     let both0 = sa == 0 && sb == 0;
                     let s = if both0 {
@@ -383,7 +383,7 @@ impl Analyzer<'_> {
                     } else if !ty.is_int() {
                         None
                     } else {
-                        let c = |x: Value| iconst_of(f, x).map(|(_, k)| sext(f.value_type(x), k) as i64);
+                        let c = |x: Value| iconst_of(f, x).map(|(_, k)| sign_extend(f.value_type(x), k) as i64);
                         match op {
                             BinaryOp::Iadd => sa.checked_add(sb),
                             BinaryOp::Isub => sa.checked_sub(sb),
@@ -414,7 +414,7 @@ impl Analyzer<'_> {
                 Some(Kind::Vec)
             }
             InstData::Unary { op, ty: rt, arg } => {
-                let ka = self.cls(arg, depth + 1)?;
+                let ka = self.classify_value(arg, depth + 1)?;
                 if let Kind::Uni { stride, hoist } = ka {
                     let s = match op {
                         _ if stride == 0 => Some(0),
@@ -439,8 +439,8 @@ impl Analyzer<'_> {
                 Some(Kind::Vec)
             }
             InstData::Icmp { args: [a, b], .. } | InstData::Fcmp { args: [a, b], .. } => {
-                let ka = self.cls(a, depth + 1)?;
-                let kb = self.cls(b, depth + 1)?;
+                let ka = self.classify_value(a, depth + 1)?;
+                let kb = self.classify_value(b, depth + 1)?;
                 if let (Kind::Uni { stride: 0, hoist: ha }, Kind::Uni { stride: 0, hoist: hb }) = (ka, kb) {
                     return Some(Kind::Uni { stride: 0, hoist: ha && hb });
                 }
@@ -452,9 +452,9 @@ impl Analyzer<'_> {
                 Some(Kind::Mask)
             }
             InstData::Select { cond, args: [a, b] } => {
-                let kc = self.cls(cond, depth + 1)?;
-                let ka = self.cls(a, depth + 1)?;
-                let kb = self.cls(b, depth + 1)?;
+                let kc = self.classify_value(cond, depth + 1)?;
+                let ka = self.classify_value(a, depth + 1)?;
+                let kb = self.classify_value(b, depth + 1)?;
                 match (kc, ka, kb) {
                     (Kind::Uni { stride: 0, hoist: h0 }, Kind::Uni { stride: 0, hoist: h1 }, Kind::Uni { stride: 0, hoist: h2 }) => {
                         Some(Kind::Uni { stride: 0, hoist: h0 && h1 && h2 })
@@ -474,7 +474,7 @@ impl Analyzer<'_> {
                     return None;
                 }
                 Self::shape(lt)?;
-                match self.cls(addr, depth + 1)? {
+                match self.classify_value(addr, depth + 1)? {
                     Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
                     Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
                     _ => return None,
@@ -716,7 +716,7 @@ fn side_guard(f: &Function, an: &mut Analyzer, t: Inst, next: Block) -> Option<S
     let invariant = |k: Kind| matches!(k, Kind::Uni { stride: 0, .. });
     match *f.inst(t) {
         InstData::Switch { arg, table } => {
-            if !invariant(an.cls(arg, 0)?) {
+            if !invariant(an.classify_value(arg, 0)?) {
                 return None;
             }
             let sw = &f.switches[table.index()];
@@ -736,7 +736,7 @@ fn side_guard(f: &Function, an: &mut Analyzer, t: Inst, next: Block) -> Option<S
             let cond = f.resolve(cond);
             if let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) {
                 let cc = if want { cc } else { cc.inverse() };
-                let (ka, kb) = (an.cls(a, 0)?, an.cls(b, 0)?);
+                let (ka, kb) = (an.classify_value(a, 0)?, an.classify_value(b, 0)?);
                 return match (ka, kb) {
                     _ if invariant(ka) && invariant(kb) => Some(SideGuard::Truth { v: cond, want }),
                     (Kind::Uni { stride, .. }, _) if invariant(kb) => range(f, a, stride, Some(b), cc),
@@ -745,7 +745,7 @@ fn side_guard(f: &Function, an: &mut Analyzer, t: Inst, next: Block) -> Option<S
                 };
             }
             // A branch on the value itself: on a strided one (a pointer iterator's `Option`), `x != 0`.
-            match an.cls(cond, 0)? {
+            match an.classify_value(cond, 0)? {
                 k if invariant(k) => Some(SideGuard::Truth { v: cond, want }),
                 Kind::Uni { stride, .. } => range(f, cond, stride, None, if want { IntCC::Ne } else { IntCC::Eq }),
                 _ => None,
@@ -890,7 +890,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             if let Some(o) = other
                 && let Some((_, s)) = iconst_of(f, o)
             {
-                params.push(ParamKind::Ind { step: sext(ty, s) as i64 });
+                params.push(ParamKind::Ind { step: sign_extend(ty, s) as i64 });
                 continue;
             }
         }
@@ -928,7 +928,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
 
     let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, rev: Vec::new() };
     // The bound must be loop invariant.
-    match an.cls(bound, 0)? {
+    match an.classify_value(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
         _ => return None,
     }
@@ -943,7 +943,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
                 }
                 let ty = f.value_type(value);
                 Analyzer::shape(ty)?;
-                match an.cls(addr, 0)? {
+                match an.classify_value(addr, 0)? {
                     Kind::Uni { stride, .. } if stride == ty.bytes() as i64 => {}
                     _ => return None,
                 }
@@ -1088,12 +1088,12 @@ enum Ctx {
 }
 
 fn push(f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type) -> Value {
-    let (i, v) = make1(f, d, ty);
+    let (i, v) = make_single_result_inst(f, d, ty);
     out.push(i);
     v
 }
 
-fn konst(f: &mut Function, out: &mut Vec<Inst>, ty: Type, bits: u128) -> Value {
+fn emit_const(f: &mut Function, out: &mut Vec<Inst>, ty: Type, bits: u128) -> Value {
     let (i, v) = make_const(f, ty, bits).expect("scalar constant");
     out.push(i);
     v
@@ -1109,7 +1109,7 @@ impl Emitter<'_> {
     }
 
     /// Scalar value of `v` (lane 0 in the vector loop) in context `cx`.
-    fn uni(&mut self, f: &mut Function, v: Value, cx: Ctx) -> Value {
+    fn emit_scalar(&mut self, f: &mut Function, v: Value, cx: Ctx) -> Value {
         let v = f.resolve(v);
         let kind = self.plan.kinds.get(&v).copied();
         let h = self.plan.h;
@@ -1141,9 +1141,9 @@ impl Emitter<'_> {
         let i = f.value_inst(v).unwrap();
         let d = *f.inst(i);
         let args = f.inst_args(i);
-        let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
+        let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.emit_scalar(f, a, cx)).collect();
         let ty = f.value_type(v);
-        let (ni, nv) = make1(f, d, ty);
+        let (ni, nv) = make_single_result_inst(f, d, ty);
         let mut k = 0;
         f.map_args(ni, |_| {
             k += 1;
@@ -1159,7 +1159,7 @@ impl Emitter<'_> {
     }
 
     /// Vector value of `v` for part `u` (in the vector loop).
-    fn vec(&mut self, f: &mut Function, v: Value, u: u32) -> Value {
+    fn emit_vector(&mut self, f: &mut Function, v: Value, u: u32) -> Value {
         let v = f.resolve(v);
         if let Some(p) = self.vecs.get(&v) {
             return p[u as usize];
@@ -1180,19 +1180,19 @@ impl Emitter<'_> {
                 self.vph_insts.push(i);
                 s
             } else {
-                let x = self.uni(f, v, Ctx::Hoist);
+                let x = self.emit_scalar(f, v, Ctx::Hoist);
                 push(f, &mut self.vph_insts, InstData::Splat { shape, arg: x }, Type::V128)
             };
             self.splat_h.insert(v, s);
             return s;
         }
         // Lane k of part u = lane0 + (u * VF + k) * stride.
-        let x = self.uni(f, v, Ctx::Body);
+        let x = self.emit_scalar(f, v, Ctx::Body);
         let s = push(f, &mut self.vb_insts, InstData::Splat { shape, arg: x }, Type::V128);
         if stride == 0 {
             return s;
         }
-        let vf = self.plan.vf();
+        let vf = self.plan.vector_factor();
         let key = (stride, ty, u);
         let st = match self.steps.get(&key) {
             Some(&c) => c,
@@ -1221,7 +1221,7 @@ impl Emitter<'_> {
         for u in 0..uf {
             let nv = match d {
                 InstData::Load { ty: lt, flags, addr, offset } => {
-                    let a = self.uni(f, addr, Ctx::Body);
+                    let a = self.emit_scalar(f, addr, Ctx::Body);
                     let flags = flags.widened();
                     if self.plan.rev.contains(&i) {
                         // Lanes u*VF .. u*VF+VF-1 sit below lane 0, highest first.
@@ -1242,11 +1242,11 @@ impl Emitter<'_> {
                 }
                 InstData::Binary { op, args: [a, b] } => {
                     let shape = VecShape::from_lane(ty).unwrap();
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    let (va, vb) = (self.emit_vector(f, a, u), self.emit_vector(f, b, u));
                     push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, Type::V128)
                 }
                 InstData::Unary { op, ty: rt, arg } => {
-                    let va = self.vec(f, arg, u);
+                    let va = self.emit_vector(f, arg, u);
                     match op {
                         UnaryOp::NonNull | UnaryOp::Bitcast => va,
                         _ => {
@@ -1257,17 +1257,17 @@ impl Emitter<'_> {
                 }
                 InstData::Icmp { cc, args: [a, b] } => {
                     let shape = VecShape::from_lane(f.value_type(a)).unwrap();
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    let (va, vb) = (self.emit_vector(f, a, u), self.emit_vector(f, b, u));
                     push(f, &mut self.vb_insts, InstData::VIcmp { cc, shape, args: [va, vb] }, Type::V128)
                 }
                 InstData::Fcmp { cc, args: [a, b] } => {
                     let shape = VecShape::from_lane(f.value_type(a)).unwrap();
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    let (va, vb) = (self.emit_vector(f, a, u), self.emit_vector(f, b, u));
                     push(f, &mut self.vb_insts, InstData::VFcmp { cc, shape, args: [va, vb] }, Type::V128)
                 }
                 InstData::Select { cond, args: [a, b] } => {
                     let m = self.vecs[&f.resolve(cond)][u as usize];
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    let (va, vb) = (self.emit_vector(f, a, u), self.emit_vector(f, b, u));
                     push(f, &mut self.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128)
                 }
                 _ => unreachable!("not vectorizable: {d:?}"),
@@ -1288,13 +1288,13 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
     };
     match *g {
         SideGuard::Truth { v, want } => {
-            let c = em.uni(f, v, Ctx::Guard);
+            let c = em.emit_scalar(f, v, Ctx::Guard);
             let t = f.value_type(c);
-            let z = konst(f, &mut em.g_insts, t, 0);
+            let z = emit_const(f, &mut em.g_insts, t, 0);
             icmp(f, em, if want { IntCC::Ne } else { IntCC::Eq }, c, z)
         }
         SideGuard::Cases { v, ref cases, default } => {
-            let c = em.uni(f, v, Ctx::Guard);
+            let c = em.emit_scalar(f, v, Ctx::Guard);
             let t = f.value_type(c);
             let mut acc: Option<Value> = None;
             for &k in cases {
@@ -1302,7 +1302,7 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
                 if t.bits() < 64 && k >> t.bits() != 0 {
                     continue;
                 }
-                let kc = konst(f, &mut em.g_insts, t, k as u128);
+                let kc = emit_const(f, &mut em.g_insts, t, k as u128);
                 let e = icmp(f, em, if default { IntCC::Ne } else { IntCC::Eq }, c, kc);
                 let op = if default { BinaryOp::Band } else { BinaryOp::Bor };
                 acc = Some(match acc {
@@ -1310,23 +1310,23 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
                     Some(a) => push(f, &mut em.g_insts, InstData::Binary { op, args: [a, e] }, Type::I8),
                 });
             }
-            acc.unwrap_or_else(|| konst(f, &mut em.g_insts, Type::I8, default as u128))
+            acc.unwrap_or_else(|| emit_const(f, &mut em.g_insts, Type::I8, default as u128))
         }
         SideGuard::Range { x, stride, l, cc } => {
             // x takes x0 + k * stride for k < K: x0 must pass, and (K - 1) * stride must fit in the room x0 has.
-            let x0 = em.uni(f, x, Ctx::Guard);
+            let x0 = em.emit_scalar(f, x, Ctx::Guard);
             let t = f.value_type(x0);
             let l0 = match l {
-                Some(l) => em.uni(f, l, Ctx::Guard),
-                None => konst(f, &mut em.g_insts, t, 0),
+                Some(l) => em.emit_scalar(f, l, Ctx::Guard),
+                None => emit_const(f, &mut em.g_insts, t, 0),
             };
             let lg = stride.trailing_zeros();
-            let one = konst(f, &mut em.g_insts, ivt, 1);
+            let one = emit_const(f, &mut em.g_insts, ivt, 1);
             let km1 = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [kv, one] }, ivt);
             let lim = mask(t, u128::MAX) >> lg;
             let mut fits = None;
             if lim < mask(ivt, u128::MAX) {
-                let lc = konst(f, &mut em.g_insts, ivt, lim);
+                let lc = emit_const(f, &mut em.g_insts, ivt, lim);
                 fits = Some(icmp(f, em, IntCC::Ule, km1, lc));
             }
             let kt = if t == ivt {
@@ -1339,7 +1339,7 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
             let span = if lg == 0 {
                 kt
             } else {
-                let sh = konst(f, &mut em.g_insts, t, lg as u128);
+                let sh = emit_const(f, &mut em.g_insts, t, lg as u128);
                 push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [kt, sh] }, t)
             };
             // Below `l` all the way up (`first` holds at x0, the span fits under l), or above it without wrapping.
@@ -1351,7 +1351,7 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
                     }
                     _ => {
                         let top = if first.is_signed() { mask(t, u128::MAX) >> 1 } else { mask(t, u128::MAX) };
-                        let top = konst(f, &mut em.g_insts, t, top);
+                        let top = emit_const(f, &mut em.g_insts, t, top);
                         (push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, x0] }, t), IntCC::Ule)
                     }
                 };
@@ -1378,8 +1378,8 @@ fn transform(f: &mut Function, plan: &Plan) {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
-    let vf = plan.vf();
-    let vw = plan.vw();
+    let vf = plan.vector_factor();
+    let vw = plan.unrolled_lanes();
     let uf = plan.uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
 
@@ -1436,7 +1436,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     let ivt = ptys[plan.iv];
     let ParamKind::Ind { step } = plan.params[plan.iv] else { unreachable!() };
     let p0 = em.gparams[plan.iv];
-    let n = em.uni(f, plan.bound, Ctx::Guard);
+    let n = em.emit_scalar(f, plan.bound, Ctx::Guard);
     let gi = &mut em.g_insts;
     let d = match plan.cc {
         IntCC::Ult | IntCC::Slt => {
@@ -1450,22 +1450,22 @@ fn transform(f: &mut Function, plan: &Plan) {
     let trips = if step == 1 {
         d
     } else {
-        let sh = konst(f, gi, ivt, lg);
+        let sh = emit_const(f, gi, ivt, lg);
         let q = push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt);
         if plan.cc == IntCC::Ne {
             q
         } else {
-            let mk = konst(f, gi, ivt, step as u128 - 1);
+            let mk = emit_const(f, gi, ivt, step as u128 - 1);
             let rem = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [d, mk] }, ivt);
-            let z = konst(f, gi, ivt, 0);
+            let z = emit_const(f, gi, ivt, 0);
             let nz = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [rem, z] }, Type::I8);
             let nz = if ivt == Type::I8 { nz } else { push(f, gi, InstData::Unary { op: UnaryOp::Uext, ty: ivt, arg: nz }, ivt) };
             push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
         }
     };
-    let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
+    let negvw = emit_const(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
     let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [trips, negvw] }, ivt);
-    let z = konst(f, gi, ivt, 0);
+    let z = emit_const(f, gi, ivt, 0);
     let mut guard = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8);
     // End value of every induction after K iterations: p0 + K*step.
     let mut ind_end = vec![Value::INVALID; hparams.len()];
@@ -1479,7 +1479,7 @@ fn transform(f: &mut Function, plan: &Plan) {
             } else {
                 push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: t, arg: kv }, t)
             };
-            let sc = konst(f, &mut em.g_insts, t, mask(t, step as i128 as u128));
+            let sc = emit_const(f, &mut em.g_insts, t, mask(t, step as i128 as u128));
             let adv = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Imul, args: [kk, sc] }, t);
             ind_end[k] = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], adv] }, t);
         }
@@ -1491,11 +1491,11 @@ fn transform(f: &mut Function, plan: &Plan) {
     if !plan.checks.is_empty() {
         // Byte length of every accessed range: K * W/8 (as a pointer-sized
         // integer: i64, or i32 on wasm32).
-        let pt = f.ptr_ty();
+        let pt = f.pointer_type();
         let k64 = if ivt == pt {
             if f.ptr_32 && plan.w > 8 {
                 // `K << esz` must not wrap the 32-bit pointer type either.
-                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
+                let lim = emit_const(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
                 guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             }
@@ -1505,12 +1505,12 @@ fn transform(f: &mut Function, plan: &Plan) {
         } else {
             // A 64-bit count on a 32-bit target: the byte length must fit
             // the pointer type, or the overlap tests below would wrap.
-            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
+            let lim = emit_const(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
             let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
         };
-        let esz = konst(f, &mut em.g_insts, pt, (plan.w / 8).trailing_zeros() as u128);
+        let esz = emit_const(f, &mut em.g_insts, pt, (plan.w / 8).trailing_zeros() as u128);
         let len = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, pt);
         let mut starts: FxHashMap<Inst, (Value, Value)> = FxHashMap::default();
         let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value) {
@@ -1521,16 +1521,16 @@ fn transform(f: &mut Function, plan: &Plan) {
                 InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => (addr, offset),
                 _ => unreachable!(),
             };
-            let a = em.uni(f, addr, Ctx::Guard);
+            let a = em.emit_scalar(f, addr, Ctx::Guard);
             let lo = if offset != 0 {
-                let o = konst(f, &mut em.g_insts, pt, offset as i64 as u64 as u128);
+                let o = emit_const(f, &mut em.g_insts, pt, offset as i64 as u64 as u128);
                 push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [a, o] }, pt)
             } else {
                 a
             };
             let (lo, hi) = if plan.rev.contains(&i) {
                 // Lane 0 is the top element: [lo + W - len, lo + W).
-                let wb = konst(f, &mut em.g_insts, pt, (plan.w / 8) as u128);
+                let wb = emit_const(f, &mut em.g_insts, pt, (plan.w / 8) as u128);
                 let top = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, wb] }, pt);
                 let bot = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, len] }, pt);
                 (bot, top)
@@ -1555,10 +1555,10 @@ fn transform(f: &mut Function, plan: &Plan) {
     for &i in &plan.body {
         match *f.inst(i) {
             InstData::Store { flags, value, addr, offset } => {
-                let a = em.uni(f, addr, Ctx::Body);
+                let a = em.emit_scalar(f, addr, Ctx::Body);
                 let flags = flags.widened();
                 for u in 0..uf {
-                    let v = em.vec(f, value, u);
+                    let v = em.emit_vector(f, value, u);
                     let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
                     em.vb_insts.push(si);
                 }
@@ -1581,7 +1581,7 @@ fn transform(f: &mut Function, plan: &Plan) {
             let t = lane_ty_of(f, upd);
             let shape = VecShape::from_lane(t).unwrap();
             for u in 0..uf {
-                let vx = em.vec(f, x, u);
+                let vx = em.emit_vector(f, x, u);
                 vacc_next[k][u as usize] =
                     push(f, &mut em.vb_insts, InstData::VBinary { op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
             }
@@ -1603,7 +1603,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     for (k, pk) in plan.params.iter().enumerate() {
         if let ParamKind::Ind { step } = *pk {
             let t = ptys[k];
-            let inc = konst(f, &mut em.vb_insts, t, mask(t, (step as i128 * vw as i128) as u128));
+            let inc = emit_const(f, &mut em.vb_insts, t, mask(t, (step as i128 * vw as i128) as u128));
             next_iv[k] = push(f, &mut em.vb_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.vparams[k], inc] }, t);
         }
     }

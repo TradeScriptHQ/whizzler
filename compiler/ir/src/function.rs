@@ -241,7 +241,7 @@ impl Function {
     }
 
     #[inline]
-    pub fn ptr_ty(&self) -> Type {
+    pub fn pointer_type(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
     }
 
@@ -485,7 +485,7 @@ impl Function {
 
     /// Calls `f` for every value operand of `inst` (including branch args).
     pub fn for_each_arg(&self, inst: Inst, mut f: impl FnMut(Value)) {
-        let lst = |l: ValueList, f: &mut dyn FnMut(Value)| {
+        let map_value_list = |l: ValueList, f: &mut dyn FnMut(Value)| {
             for &v in self.list(l) {
                 f(v)
             }
@@ -541,30 +541,30 @@ impl Function {
                 f(*expected);
                 f(*replacement)
             }
-            InstData::Call { args, .. } => lst(*args, &mut f),
+            InstData::Call { args, .. } => map_value_list(*args, &mut f),
             InstData::CallIndirect { callee, args, .. } => {
                 f(*callee);
-                lst(*args, &mut f)
+                map_value_list(*args, &mut f)
             }
             InstData::MemOp { args, .. } => args.iter().for_each(|&v| f(v)),
-            InstData::Jump { dest } => lst(dest.args, &mut f),
+            InstData::Jump { dest } => map_value_list(dest.args, &mut f),
             InstData::Brif { cond, then_dest, else_dest } => {
                 f(*cond);
-                lst(then_dest.args, &mut f);
-                lst(else_dest.args, &mut f)
+                map_value_list(then_dest.args, &mut f);
+                map_value_list(else_dest.args, &mut f)
             }
             InstData::Switch { arg, table } => {
                 f(*arg);
                 let t = &self.switches[table.index()];
                 for (_, bc) in &t.cases {
-                    lst(bc.args, &mut f)
+                    map_value_list(bc.args, &mut f)
                 }
-                lst(t.default.args, &mut f)
+                map_value_list(t.default.args, &mut f)
             }
-            InstData::Return { args } => lst(*args, &mut f),
+            InstData::Return { args } => map_value_list(*args, &mut f),
             InstData::Invoke { normal, unwind, .. } => {
-                lst(normal.args, &mut f);
-                lst(unwind.args, &mut f)
+                map_value_list(normal.args, &mut f);
+                map_value_list(unwind.args, &mut f)
             }
         }
     }
@@ -578,7 +578,7 @@ impl Function {
 
     /// Rewrites every value operand of `inst` (including branch args).
     pub fn map_args(&mut self, inst: Inst, mut f: impl FnMut(Value) -> Value) {
-        fn lst(pool: &mut [Value], l: ValueList, f: &mut dyn FnMut(Value) -> Value) {
+        fn map_value_list(pool: &mut [Value], l: ValueList, f: &mut dyn FnMut(Value) -> Value) {
             for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
                 *v = f(*v)
             }
@@ -635,30 +635,30 @@ impl Function {
                 *expected = f(*expected);
                 *replacement = f(*replacement)
             }
-            InstData::Call { args, .. } => lst(pool, *args, &mut f),
+            InstData::Call { args, .. } => map_value_list(pool, *args, &mut f),
             InstData::CallIndirect { callee, args, .. } => {
                 *callee = f(*callee);
-                lst(pool, *args, &mut f)
+                map_value_list(pool, *args, &mut f)
             }
             InstData::MemOp { args, .. } => args.iter_mut().for_each(|v| *v = f(*v)),
-            InstData::Jump { dest } => lst(pool, dest.args, &mut f),
+            InstData::Jump { dest } => map_value_list(pool, dest.args, &mut f),
             InstData::Brif { cond, then_dest, else_dest } => {
                 *cond = f(*cond);
-                lst(pool, then_dest.args, &mut f);
-                lst(pool, else_dest.args, &mut f)
+                map_value_list(pool, then_dest.args, &mut f);
+                map_value_list(pool, else_dest.args, &mut f)
             }
             InstData::Switch { arg, table } => {
                 *arg = f(*arg);
                 let t = &self.switches[table.index()];
                 for (_, bc) in &t.cases {
-                    lst(pool, bc.args, &mut f)
+                    map_value_list(pool, bc.args, &mut f)
                 }
-                lst(pool, t.default.args, &mut f)
+                map_value_list(pool, t.default.args, &mut f)
             }
-            InstData::Return { args } => lst(pool, *args, &mut f),
+            InstData::Return { args } => map_value_list(pool, *args, &mut f),
             InstData::Invoke { normal, unwind, .. } => {
-                lst(pool, normal.args, &mut f);
-                lst(pool, unwind.args, &mut f)
+                map_value_list(pool, normal.args, &mut f);
+                map_value_list(pool, unwind.args, &mut f)
             }
         }
     }

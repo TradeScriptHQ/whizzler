@@ -95,7 +95,7 @@ fn ult_run(f: &mut Function) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     // Blocks where each fact holds.
     let mut holds: Vec<SmallVec<[(Value, Value); 2]>> = vec![SmallVec::new(); f.blocks.len()];
     let mut budget: usize = 100_000;
@@ -222,7 +222,7 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut changed = false;
     let mut budget: usize = 200_000;
     for (target, x, _cond, ty, k) in facts {
@@ -363,7 +363,7 @@ fn value_eq_run(f: &mut Function) -> bool {
         return false;
     }
     let ana = analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut changed = false;
     let mut budget = 200_000usize;
     'facts: for (target, from, to) in facts {
@@ -526,7 +526,7 @@ fn niche_eq_run(f: &mut Function) -> bool {
             };
         }
         if proven {
-            let (cmp, value) = make1(f, InstData::Icmp { cc, args: [x.raw, y.raw] }, Type::I8);
+            let (cmp, value) = make_single_result_inst(f, InstData::Icmp { cc, args: [x.raw, y.raw] }, Type::I8);
             let insts = &mut f.blocks[block.index()].insts;
             insts.insert(insts.len() - 1, cmp);
             f.insts[term.index()] = InstData::Brif { cond: value, then_dest, else_dest };
@@ -623,7 +623,7 @@ fn neq_switch_run(f: &mut Function) -> bool {
         return false;
     }
     let ana = analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut changed = false;
     let mut budget = 100_000usize;
     for (target, x, excluded) in facts {

@@ -508,7 +508,7 @@ fn replay(f: &mut Function, a: &Cand, b: &Cand) -> bool {
 
 fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     if li.loops.len() < 2 {
         return false;
     }

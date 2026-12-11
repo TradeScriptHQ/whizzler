@@ -441,7 +441,7 @@ fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(Blo
         return None;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let per_call = unwind_call_cost();
     let mut best: Option<Partial> = None;
     for s in [then_dest.block, else_dest.block] {
@@ -501,7 +501,7 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(B
         return None;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut targets = f.successors(entry);
     targets.sort_unstable();
     targets.dedup();
@@ -958,7 +958,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             for f in loop_cands {
                 let body = m.bodies[f].as_ref().unwrap();
                 let ana = crate::util::analyses_loops(body);
-                let li = ana.li();
+                let li = ana.loop_info();
                 if li.loops.is_empty() {
                     continue;
                 }
@@ -986,7 +986,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     }
                     let body = bodies_ref[loop_cands[k]].as_ref().unwrap();
                     let ana = crate::util::analyses_loops(body);
-                    let li = ana.li();
+                    let li = ana.loop_info();
                     if li.loops.is_empty() {
                         continue;
                     }
@@ -1698,7 +1698,7 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
     // Which blocks are in a loop of `f`, when the caller asks (`loops`).
     let mut in_loop: Vec<bool> = if loops && crate::util::may_have_loops(f) {
         let ana = crate::util::analyses_loops(f);
-        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b)) > 0).collect()
+        (0..f.blocks.len()).map(|b| ana.loop_info().loop_depth(Block::new(b)) > 0).collect()
     } else {
         Vec::new()
     };
@@ -1717,7 +1717,7 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        let (mut blocks, cont) = inline_call_with_partial(f, b, pos, call, body, None, Some(decls));
         if !in_loop.is_empty() {
             // The body runs as often as its call did.
             in_loop.resize(f.blocks.len(), looped);
@@ -2307,7 +2307,7 @@ fn costly_to_duplicate(f: &Function, decls: &ModuleDecls, grew: bool) -> bool {
             _ => {}
         }
     }
-    costly || (crate::util::may_have_loops(f) && !crate::util::analyses_loops(f).li().loops.is_empty())
+    costly || (crate::util::may_have_loops(f) && !crate::util::analyses_loops(f).loop_info().loops.is_empty())
 }
 
 /// A caller of this size (its own code and what it has taken so far, about
@@ -2881,7 +2881,7 @@ fn inline_into(
     // Without a backward edge in the layout there is no loop.
     let mut depth: Vec<u32> = if crate::util::may_have_loops(f) {
         let ana = crate::util::analyses_loops(f);
-        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b))).collect()
+        (0..f.blocks.len()).map(|b| ana.loop_info().loop_depth(Block::new(b))).collect()
     } else {
         vec![0; f.blocks.len()]
     };
@@ -3321,7 +3321,7 @@ fn inline_into(
         if cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always {
             *repeats.entry(callee).or_insert(0) += 1;
         }
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        let (mut blocks, cont) = inline_call_with_partial(f, b, pos, call, body, slow, Some(decls));
         // The calls of the body that are waiting for `inline_late_calls`
         // wait here now.
         for &g in &dn.late {
@@ -3382,7 +3382,7 @@ fn inline_into(
                 let li = crate::util::analyses_loops(body);
                 // A full copy clones the callee's layout in order.
                 for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
-                    real_depth.insert(nb, d + li.li().loop_depth(cb));
+                    real_depth.insert(nb, d + li.loop_info().loop_depth(cb));
                 }
             }
         }
@@ -3437,7 +3437,7 @@ fn inline_into(
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
-    inline_call_ex(f, b, pos, call, callee, None, None)
+    inline_call_with_partial(f, b, pos, call, callee, None, None)
 }
 
 #[derive(Default)]
@@ -3459,7 +3459,7 @@ thread_local! {
     };
 }
 
-fn inline_call_ex(
+fn inline_call_with_partial(
     f: &mut Function,
     b: Block,
     pos: usize,
@@ -3558,7 +3558,7 @@ fn inline_call_ex(
             builder.switch_to_block(b);
             builder.lifetime_start(slot);
             let copy = builder.stack_addr(slot, 0);
-            let ptr_ty = builder.func.ptr_ty();
+            let ptr_ty = builder.func.pointer_type();
             let len = builder.iconst(ptr_ty, i64::from(size));
             builder.memop(MemOpKind::Copy, copy, a, len);
             copy

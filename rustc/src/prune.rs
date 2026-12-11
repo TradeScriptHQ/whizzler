@@ -34,7 +34,7 @@ fn prune_cache() -> &'static RwLock<FxHashMap<PruneCacheKey, Arc<String>>> {
     CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
-fn canonical_or_norm(path: &Path) -> PathBuf {
+fn canonical_or_normalized_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -80,7 +80,7 @@ impl FileLoader for PruningFileLoader {
     }
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
-        let canon = canonical_or_norm(path);
+        let canon = canonical_or_normalized_path(path);
         if self.should_skip_path(path, &canon) {
             return RealFileLoader.read_file(path);
         }
@@ -333,7 +333,7 @@ enum BlockKind {
     Other,
 }
 
-fn find_matching_delim(toks: &[Tok<'_>], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+fn find_matching_delimiter(toks: &[Tok<'_>], open_idx: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
         if tok.kind == TokKind::Punct(open) {
@@ -364,17 +364,17 @@ fn skip_generics(toks: &[Tok<'_>], mut idx: usize) -> usize {
                 }
             }
             TokKind::Punct(b'(') => {
-                if let Some(end) = find_matching_delim(toks, idx, b'(', b')') {
+                if let Some(end) = find_matching_delimiter(toks, idx, b'(', b')') {
                     idx = end;
                 }
             }
             TokKind::Punct(b'[') => {
-                if let Some(end) = find_matching_delim(toks, idx, b'[', b']') {
+                if let Some(end) = find_matching_delimiter(toks, idx, b'[', b']') {
                     idx = end;
                 }
             }
             TokKind::Punct(b'{') => {
-                if let Some(end) = find_matching_delim(toks, idx, b'{', b'}') {
+                if let Some(end) = find_matching_delimiter(toks, idx, b'{', b'}') {
                     idx = end;
                 }
             }
@@ -414,7 +414,7 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                 j += 1;
             }
             if toks.get(j).map(|x| x.kind) == Some(TokKind::Punct(b'['))
-                && let Some(end) = find_matching_delim(&toks, j, b'[', b']')
+                && let Some(end) = find_matching_delimiter(&toks, j, b'[', b']')
             {
                 let text = &src[toks[j].start..toks[end].end];
                 if text.contains("proc_macro") {
@@ -458,7 +458,7 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                     j += 1;
                 }
                 if toks.get(j).map(|t| t.kind) == Some(TokKind::Punct(b'['))
-                    && let Some(end) = find_matching_delim(&toks, j, b'[', b']')
+                    && let Some(end) = find_matching_delimiter(&toks, j, b'[', b']')
                 {
                     if !is_inner && attr_forbids_pruning(src, &toks, j, end) {
                         saw_forbid_attr = true;
@@ -477,9 +477,9 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                     j += 1;
                 }
                 let next_i = match toks.get(j).map(|t| t.kind) {
-                    Some(TokKind::Punct(b'{')) => find_matching_delim(&toks, j, b'{', b'}').map(|e| e + 1),
-                    Some(TokKind::Punct(b'(')) => find_matching_delim(&toks, j, b'(', b')').map(|e| e + 1),
-                    Some(TokKind::Punct(b'[')) => find_matching_delim(&toks, j, b'[', b']').map(|e| e + 1),
+                    Some(TokKind::Punct(b'{')) => find_matching_delimiter(&toks, j, b'{', b'}').map(|e| e + 1),
+                    Some(TokKind::Punct(b'(')) => find_matching_delimiter(&toks, j, b'(', b')').map(|e| e + 1),
+                    Some(TokKind::Punct(b'[')) => find_matching_delimiter(&toks, j, b'[', b']').map(|e| e + 1),
                     _ => None,
                 };
                 saw_const = false;
@@ -533,7 +533,7 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                     let mut j = i + 2;
                     j = skip_generics(&toks, j);
                     if toks.get(j).map(|t| t.kind) == Some(TokKind::Punct(b'('))
-                        && let Some(rparen) = find_matching_delim(&toks, j, b'(', b')')
+                        && let Some(rparen) = find_matching_delimiter(&toks, j, b'(', b')')
                     {
                         // Scan between `)` and body `{` (or `;`) for `impl` (RPIT).
                         let mut k = rparen + 1;
@@ -547,12 +547,12 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                                     break;
                                 }
                                 TokKind::Punct(b'(') => {
-                                    if let Some(end) = find_matching_delim(&toks, k, b'(', b')') {
+                                    if let Some(end) = find_matching_delimiter(&toks, k, b'(', b')') {
                                         k = end;
                                     }
                                 }
                                 TokKind::Punct(b'[') => {
-                                    if let Some(end) = find_matching_delim(&toks, k, b'[', b']') {
+                                    if let Some(end) = find_matching_delimiter(&toks, k, b'[', b']') {
                                         k = end;
                                     }
                                 }
@@ -564,7 +564,7 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                             k += 1;
                         }
                         if let Some(open_idx) = body_open
-                            && let Some(close_idx) = find_matching_delim(&toks, open_idx, b'{', b'}')
+                            && let Some(close_idx) = find_matching_delimiter(&toks, open_idx, b'{', b'}')
                         {
                             let body_start = toks[open_idx].start;
                             let body_end = toks[close_idx].end;
@@ -579,14 +579,14 @@ pub fn prune_rust_source(src: &str) -> Option<String> {
                 i += 1;
             }
             TokKind::Punct(b'(') => {
-                if let Some(end) = find_matching_delim(&toks, i, b'(', b')') {
+                if let Some(end) = find_matching_delimiter(&toks, i, b'(', b')') {
                     i = end + 1;
                 } else {
                     i += 1;
                 }
             }
             TokKind::Punct(b'[') => {
-                if let Some(end) = find_matching_delim(&toks, i, b'[', b']') {
+                if let Some(end) = find_matching_delimiter(&toks, i, b'[', b']') {
                     i = end + 1;
                 } else {
                     i += 1;

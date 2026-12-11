@@ -23,7 +23,7 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_HASHTYPE_SHA256: u8 = 2;
 
 #[inline]
-fn rd_be32(buf: &[u8], off: usize) -> Result<u32, String> {
+fn read_be_u32(buf: &[u8], off: usize) -> Result<u32, String> {
     let b: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or_else(|| format!("codesign: out-of-bounds u32 at {off:#x}"))?
@@ -33,7 +33,7 @@ fn rd_be32(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 #[inline]
-fn rd_be64(buf: &[u8], off: usize) -> Result<u64, String> {
+fn read_be_u64(buf: &[u8], off: usize) -> Result<u64, String> {
     let b: [u8; 8] = buf
         .get(off..off + 8)
         .ok_or_else(|| format!("codesign: out-of-bounds u64 at {off:#x}"))?
@@ -43,7 +43,7 @@ fn rd_be64(buf: &[u8], off: usize) -> Result<u64, String> {
 }
 
 #[inline]
-fn rd_le32(buf: &[u8], off: usize) -> Result<u32, String> {
+fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
     let b: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or_else(|| format!("codesign: out-of-bounds le32 at {off:#x}"))?
@@ -66,11 +66,11 @@ pub(crate) struct CodeDirInfo {
 /// `LC_CODE_SIGNATURE` load command. Fails closed if the binary is not ad-hoc
 /// signed with SHA-256 page hashes.
 pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, String> {
-    if buf.len() < 32 || rd_le32(buf, 0)? != macho::MH_MAGIC_64 {
+    if buf.len() < 32 || read_le_u32(buf, 0)? != macho::MH_MAGIC_64 {
         return Err("codesign: not a 64-bit little-endian Mach-O".into());
     }
-    let ncmds = rd_le32(buf, 16)? as usize;
-    let sizeofcmds = rd_le32(buf, 20)? as usize;
+    let ncmds = read_le_u32(buf, 16)? as usize;
+    let sizeofcmds = read_le_u32(buf, 20)? as usize;
     if 32 + sizeofcmds > buf.len() {
         return Err("codesign: load commands exceed file length".into());
     }
@@ -79,8 +79,8 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
     let mut sig_size = 0usize;
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_le32(buf, pos)?;
-        let cmdsize = rd_le32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         if cmdsize < 8 || pos + cmdsize > 32 + sizeofcmds {
             return Err("codesign: invalid load command".into());
         }
@@ -88,8 +88,8 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
             if cmdsize < 16 {
                 return Err("codesign: truncated LC_CODE_SIGNATURE".into());
             }
-            sig_off = Some(rd_le32(buf, pos + 8)? as usize);
-            sig_size = rd_le32(buf, pos + 12)? as usize;
+            sig_off = Some(read_le_u32(buf, pos + 8)? as usize);
+            sig_size = read_le_u32(buf, pos + 12)? as usize;
             break;
         }
         pos += cmdsize;
@@ -100,11 +100,11 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
         return Err("codesign: LC_CODE_SIGNATURE out of bounds".into());
     }
 
-    if rd_be32(buf, dataoff)? != CSMAGIC_EMBEDDED_SIGNATURE {
+    if read_be_u32(buf, dataoff)? != CSMAGIC_EMBEDDED_SIGNATURE {
         return Err("codesign: not an embedded SuperBlob".into());
     }
-    let sb_len = rd_be32(buf, dataoff + 4)? as usize;
-    let count = rd_be32(buf, dataoff + 8)? as usize;
+    let sb_len = read_be_u32(buf, dataoff + 4)? as usize;
+    let count = read_be_u32(buf, dataoff + 8)? as usize;
     if sb_len > sig_size || 12 + count * 8 > sb_len {
         return Err("codesign: truncated SuperBlob".into());
     }
@@ -112,15 +112,15 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
     let mut dirs = Vec::new();
     for i in 0..count {
         let idx_off = dataoff + 12 + i * 8;
-        let slot_type = rd_be32(buf, idx_off)?;
-        let blob_rel = rd_be32(buf, idx_off + 4)? as usize;
+        let slot_type = read_be_u32(buf, idx_off)?;
+        let blob_rel = read_be_u32(buf, idx_off + 4)? as usize;
         if blob_rel + 8 > sb_len {
             return Err("codesign: blob index out of bounds".into());
         }
         let blob_off = dataoff + blob_rel;
         if slot_type == CSSLOT_CMS_SIGNATURE {
             // An ad-hoc signature has either no CMS blob or an empty 8-byte wrapper.
-            let cms_len = rd_be32(buf, blob_off + 4)? as usize;
+            let cms_len = read_be_u32(buf, blob_off + 4)? as usize;
             if cms_len > 8 {
                 return Err("codesign: binary has non-ad-hoc CMS signature".into());
             }
@@ -129,7 +129,7 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
         if slot_type == CSSLOT_CODEDIRECTORY
             || (CSSLOT_ALTERNATE_MIN..=CSSLOT_ALTERNATE_MAX).contains(&slot_type)
         {
-            dirs.push(parse_one_codedir(buf, blob_off, dataoff + sb_len)?);
+            dirs.push(parse_code_directory(buf, blob_off, dataoff + sb_len)?);
         }
     }
 
@@ -139,25 +139,25 @@ pub(crate) fn parse_code_directories(buf: &[u8]) -> Result<Vec<CodeDirInfo>, Str
     Ok(dirs)
 }
 
-fn parse_one_codedir(buf: &[u8], cd_off: usize, limit: usize) -> Result<CodeDirInfo, String> {
+fn parse_code_directory(buf: &[u8], cd_off: usize, limit: usize) -> Result<CodeDirInfo, String> {
     if cd_off + 44 > limit {
         return Err("codesign: truncated CodeDirectory header".into());
     }
-    if rd_be32(buf, cd_off)? != CSMAGIC_CODEDIRECTORY {
+    if read_be_u32(buf, cd_off)? != CSMAGIC_CODEDIRECTORY {
         return Err("codesign: invalid CodeDirectory magic".into());
     }
-    let cd_len = rd_be32(buf, cd_off + 4)? as usize;
+    let cd_len = read_be_u32(buf, cd_off + 4)? as usize;
     if cd_off + cd_len > limit {
         return Err("codesign: CodeDirectory exceeds SuperBlob".into());
     }
-    let version = rd_be32(buf, cd_off + 8)?;
-    let flags = rd_be32(buf, cd_off + 12)?;
+    let version = read_be_u32(buf, cd_off + 8)?;
+    let flags = read_be_u32(buf, cd_off + 12)?;
     if (flags & CS_ADHOC) == 0 {
         return Err(format!("codesign: CodeDirectory is not ad-hoc (flags={flags:#x})"));
     }
-    let hash_offset = rd_be32(buf, cd_off + 16)? as usize;
-    let n_code_slots = rd_be32(buf, cd_off + 28)? as usize;
-    let code_limit_32 = rd_be32(buf, cd_off + 32)? as usize;
+    let hash_offset = read_be_u32(buf, cd_off + 16)? as usize;
+    let n_code_slots = read_be_u32(buf, cd_off + 28)? as usize;
+    let code_limit_32 = read_be_u32(buf, cd_off + 32)? as usize;
     let hash_size = buf[cd_off + 36];
     let hash_type = buf[cd_off + 37];
     let page_shift = buf[cd_off + 39] as u32;
@@ -171,7 +171,7 @@ fn parse_one_codedir(buf: &[u8], cd_off: usize, limit: usize) -> Result<CodeDirI
         return Err(format!("codesign: unsupported page_shift={page_shift}"));
     }
     if version >= 0x20100 && cd_off + 48 <= cd_off + cd_len {
-        let scatter_offset = rd_be32(buf, cd_off + 44)?;
+        let scatter_offset = read_be_u32(buf, cd_off + 44)?;
         if scatter_offset != 0 {
             return Err("codesign: scatter vectors are not supported".into());
         }
@@ -179,7 +179,7 @@ fn parse_one_codedir(buf: &[u8], cd_off: usize, limit: usize) -> Result<CodeDirI
     let code_limit = if code_limit_32 != 0 {
         code_limit_32
     } else if version >= 0x20300 && cd_off + 56 <= cd_off + cd_len {
-        rd_be64(buf, cd_off + 48)? as usize
+        read_be_u64(buf, cd_off + 48)? as usize
     } else {
         return Err("codesign: missing codeLimit".into());
     };

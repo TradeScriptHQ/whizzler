@@ -6,7 +6,7 @@
 
 use whizzler_ir::*;
 
-use crate::util::{mask, sext};
+use crate::util::{mask, sign_extend};
 
 fn smin_of(ty: Type) -> i128 {
     if ty.bits() == 128 { i128::MIN } else { -(1i128 << (ty.bits() - 1)) }
@@ -15,10 +15,10 @@ fn smax_of(ty: Type) -> i128 {
     if ty.bits() == 128 { i128::MAX } else { (1i128 << (ty.bits() - 1)) - 1 }
 }
 
-fn f32b(b: u128) -> f32 {
+fn f32_from_bits(b: u128) -> f32 {
     f32::from_bits(b as u32)
 }
-fn f64b(b: u128) -> f64 {
+fn f64_from_bits(b: u128) -> f64 {
     f64::from_bits(b as u64)
 }
 
@@ -41,16 +41,16 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
     // The NaN of an invalid operation is the target's (see `binary`).
     if op == Sqrt {
         let (nan_in, nan_out) = if from == Type::F32 {
-            (f32b(x).is_nan(), f32b(x).sqrt().is_nan())
+            (f32_from_bits(x).is_nan(), f32_from_bits(x).sqrt().is_nan())
         } else {
-            (f64b(x).is_nan(), f64b(x).sqrt().is_nan())
+            (f64_from_bits(x).is_nan(), f64_from_bits(x).sqrt().is_nan())
         };
         if nan_out && !nan_in {
             return None;
         }
     }
     let fl = |r32: fn(f32) -> f32, r64: fn(f64) -> f64| -> u128 {
-        if from == Type::F32 { r32(f32b(x)).to_bits() as u128 } else { r64(f64b(x)).to_bits() as u128 }
+        if from == Type::F32 { r32(f32_from_bits(x)).to_bits() as u128 } else { r64(f64_from_bits(x)).to_bits() as u128 }
     };
     Some(match op {
         Ineg => mask(to, x.wrapping_neg()),
@@ -66,7 +66,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
         Popcnt => x.count_ones() as u128,
         Bswap => x.swap_bytes() >> (128 - w),
         Bitrev => x.reverse_bits() >> (128 - w),
-        Sext => mask(to, sext(from, x) as u128),
+        Sext => mask(to, sign_extend(from, x) as u128),
         Uext => x,
         Trunc => mask(to, x),
         NonNull => x,
@@ -79,7 +79,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
         Nearest => fl(f32::round_ties_even, f64::round_ties_even),
         Round => fl(f32::round, f64::round),
         SToF => {
-            let s = sext(from, x);
+            let s = sign_extend(from, x);
             if to == Type::F32 { (s as f32).to_bits() as u128 } else { (s as f64).to_bits() as u128 }
         }
         UToF => {
@@ -90,7 +90,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
             }
         }
         FToSSat | FToUSat => {
-            let v = if from == Type::F32 { f32b(x) as f64 } else { f64b(x) };
+            let v = if from == Type::F32 { f32_from_bits(x) as f64 } else { f64_from_bits(x) };
             let signed = op == FToSSat;
             match (to, signed) {
                 (Type::I8, true) => v as i8 as u8 as u128,
@@ -106,8 +106,8 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
                 _ => return None,
             }
         }
-        FPromote => (f32b(x) as f64).to_bits() as u128,
-        FDemote => (f64b(x) as f32).to_bits() as u128,
+        FPromote => (f32_from_bits(x) as f64).to_bits() as u128,
+        FDemote => (f64_from_bits(x) as f32).to_bits() as u128,
         Bitcast => {
             if to.is_float() {
                 x
@@ -134,7 +134,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         // to run time (the sign is observable: `fcopysign`, `bitcast`).
         if matches!(op, Fadd | Fsub | Fmul | Fdiv) {
             let (nx, ny, nr) = if ty == Type::F32 {
-                let (x, y) = (f32b(a), f32b(b));
+                let (x, y) = (f32_from_bits(a), f32_from_bits(b));
                 let r = match op {
                     Fadd => x + y,
                     Fsub => x - y,
@@ -143,7 +143,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
             } else {
-                let (x, y) = (f64b(a), f64b(b));
+                let (x, y) = (f64_from_bits(a), f64_from_bits(b));
                 let r = match op {
                     Fadd => x + y,
                     Fsub => x - y,
@@ -157,7 +157,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
             }
         }
         let r = if ty == Type::F32 {
-            let (x, y) = (f32b(a), f32b(b));
+            let (x, y) = (f32_from_bits(a), f32_from_bits(b));
             (match op {
                 Fadd => x + y,
                 Fsub => x - y,
@@ -167,7 +167,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
             })
             .to_bits() as u128
         } else {
-            let (x, y) = (f64b(a), f64b(b));
+            let (x, y) = (f64_from_bits(a), f64_from_bits(b));
             (match op {
                 Fadd => x + y,
                 Fsub => x - y,
@@ -180,7 +180,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         return Some(r);
     }
     let (a, b) = (mask(ty, a), mask(ty, b));
-    let (sa, sb) = (sext(ty, a), sext(ty, b));
+    let (sa, sb) = (sign_extend(ty, a), sign_extend(ty, b));
     let amt = (b % w as u128) as u32;
     Some(match op {
         Iadd => mask(ty, a.wrapping_add(b)),
@@ -265,7 +265,7 @@ pub fn overflow(op: OverflowOp, ty: Type, a: u128, b: u128) -> (u128, bool) {
     use OverflowOp::*;
     let w = ty.bits();
     let (a, b) = (mask(ty, a), mask(ty, b));
-    let (sa, sb) = (sext(ty, a), sext(ty, b));
+    let (sa, sb) = (sign_extend(ty, a), sign_extend(ty, b));
     let sfit = |v: i128| v < smin_of(ty) || v > smax_of(ty);
     if w == 128 {
         return match op {
@@ -313,7 +313,7 @@ pub fn overflow(op: OverflowOp, ty: Type, a: u128, b: u128) -> (u128, bool) {
 
 pub fn icmp(cc: IntCC, ty: Type, a: u128, b: u128) -> bool {
     let (a, b) = (mask(ty, a), mask(ty, b));
-    let (sa, sb) = (sext(ty, a), sext(ty, b));
+    let (sa, sb) = (sign_extend(ty, a), sign_extend(ty, b));
     match cc {
         IntCC::Eq => a == b,
         IntCC::Ne => a != b,
@@ -379,9 +379,9 @@ pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
     let (x, y) = if ty == Type::F16 {
         (half(a), half(b))
     } else if ty == Type::F32 {
-        (f32b(a) as f64, f32b(b) as f64)
+        (f32_from_bits(a) as f64, f32_from_bits(b) as f64)
     } else {
-        (f64b(a), f64b(b))
+        (f64_from_bits(a), f64_from_bits(b))
     };
     match cc {
         FloatCC::Eq => x == y,
@@ -412,14 +412,14 @@ pub fn signed_max_bits(ty: Type) -> u128 {
 /// Lane `i` of `v` viewed as `shape` (zero-extended bits).
 #[inline]
 pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
-    mask(shape.lane_ty(), v >> (i * shape.lane_bits()))
+    mask(shape.lane_type(), v >> (i * shape.lane_bits()))
 }
 
 /// `v` with lane `i` replaced by `x`.
 #[inline]
 pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
     let w = shape.lane_bits();
-    let m = mask(shape.lane_ty(), u128::MAX) << (i * w);
+    let m = mask(shape.lane_type(), u128::MAX) << (i * w);
     (v & !m) | ((x << (i * w)) & m)
 }
 
@@ -443,7 +443,7 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> Option<u128> {
         UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float()?,
         _ => shape,
     };
-    lanewise(shape, |i| unary(op, from.lane_ty(), shape.lane_ty(), lane(from, x, i)))
+    lanewise(shape, |i| unary(op, from.lane_type(), shape.lane_type(), lane(from, x, i)))
 }
 
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> {
@@ -456,17 +456,17 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> 
             Some(if k < 16 { lane(shape, a, k as u32) } else { 0 })
         });
     }
-    lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
+    lanewise(shape, |i| binary(op, shape.lane_type(), lane(shape, a, i), lane(shape, b, i)))
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
-    let t = shape.lane_ty();
+    let t = shape.lane_type();
     let ones = mask(t, u128::MAX);
     lanewise(shape, |i| Some(if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
 }
 
 pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
-    let t = shape.lane_ty();
+    let t = shape.lane_type();
     let ones = mask(t, u128::MAX);
     lanewise(shape, |i| Some(if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
 }
@@ -487,7 +487,7 @@ pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
 
 /// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
 pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> Option<u128> {
-    let t = shape.lane_ty();
+    let t = shape.lane_type();
     let mut acc = lane(shape, v, 0);
     for i in 1..shape.lanes() {
         acc = binary(op, t, acc, lane(shape, v, i))?;

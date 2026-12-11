@@ -17,15 +17,15 @@ type LaneOp<'a, 'op> = dyn FnMut(&mut Lower<'a>, Reg, Reg, Option<Reg>) -> R<()>
 impl<'a> Lower<'a> {
     pub(super) fn lower_vector(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
-        let rd = self.vreg(f.first_result(inst));
+        let rd = self.value_vreg(f.first_result(inst));
         match *f.inst(inst) {
             InstData::Vconst { bits } => self.emit(MInst::VConst { rd, bits }),
             InstData::Splat { shape, arg } => {
-                let rn = self.reg(arg);
+                let rn = self.value_reg(arg);
                 self.splat(shape, rd, rn);
             }
             InstData::ExtractLane { shape, lane, arg } => {
-                let rn = self.reg(arg);
+                let rn = self.value_reg(arg);
                 self.extract_lane(shape, lane, rd, rn);
             }
             InstData::InsertLane { shape, lane, args } => {
@@ -35,20 +35,20 @@ impl<'a> Lower<'a> {
                     && lane == 1
                     && let Some(d) = self.fusable(args[0], inst)
                     && let InstData::Splat { shape: VecShape::F64x2, arg } = *f.inst(d)
-                    && self.ty(arg) == Type::F64
+                    && self.value_type(arg) == Type::F64
                 {
                     self.fuse(d);
-                    let rn = self.reg(arg);
-                    let rm = self.reg(args[1]);
+                    let rn = self.value_reg(arg);
+                    let rm = self.value_reg(args[1]);
                     self.emit(MInst::VAlu { op: sse::MOVLHPS, comm: false, rd, rn, rm });
                     return Ok(());
                 }
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
+                let rn = self.value_reg(args[0]);
+                let rm = self.value_reg(args[1]);
                 self.insert_lane(shape, lane, rd, rn, rm);
             }
             InstData::VUnary { op, shape, arg } => {
-                let rn = self.reg(arg);
+                let rn = self.value_reg(arg);
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
@@ -59,7 +59,7 @@ impl<'a> Lower<'a> {
                     let k = (k % shape.lane_bits() as u64) as u8;
                     if k == 0 {
                         self.consume(args[1]);
-                        let rn = self.reg(args[0]);
+                        let rn = self.value_reg(args[0]);
                         self.emit(MInst::VMov { rd, rn });
                         return Ok(());
                     }
@@ -70,7 +70,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     if let Some(grp) = grp {
-                        let rn = self.reg(args[0]);
+                        let rn = self.value_reg(args[0]);
                         self.consume(args[1]);
                         let ext = match op {
                             BinaryOp::Ishl => 6,
@@ -95,25 +95,25 @@ impl<'a> Lower<'a> {
                 {
                     self.fuse(d1);
                     self.fuse(d2);
-                    let rn = self.reg(x);
-                    let rm = self.reg(y);
+                    let rn = self.value_reg(x);
+                    let rm = self.value_reg(y);
                     self.consume(x2);
                     self.consume(y2);
                     self.emit(MInst::VAlu { op: sse::HADDPD, comm: false, rd, rn, rm });
                     return Ok(());
                 }
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
+                let rn = self.value_reg(args[0]);
+                let rm = self.value_reg(args[1]);
                 self.vbinary(op, shape, rd, rn, rm)?;
             }
             InstData::VIcmp { cc, shape, args } => {
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
+                let rn = self.value_reg(args[0]);
+                let rm = self.value_reg(args[1]);
                 self.vicmp(cc, shape, rd, rn, rm);
             }
             InstData::VFcmp { cc, shape, args } => {
-                let ra = self.reg(args[0]);
-                let rb = self.reg(args[1]);
+                let ra = self.value_reg(args[0]);
+                let rb = self.value_reg(args[1]);
                 let op = if shape == VecShape::F32x4 { sse::CMPPS } else { sse::CMPPD };
                 let (rn, rm, imm) = match cc {
                     FloatCC::Eq => (ra, rb, 0),
@@ -128,9 +128,9 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
             }
             InstData::VSelect { args } => {
-                let m = self.reg(args[0]);
-                let a = self.reg(args[1]);
-                let b = self.reg(args[2]);
+                let m = self.value_reg(args[0]);
+                let a = self.value_reg(args[1]);
+                let b = self.value_reg(args[2]);
                 self.vselect(rd, m, a, b);
             }
             InstData::Shuffle { args, idx } => {
@@ -141,7 +141,7 @@ impl<'a> Lower<'a> {
                     && (0..16).all(|i| idx[i & !3] % 4 == 0 && idx[i] == idx[i & !3] + (i & 3) as u8)
                 {
                     self.consume(args[1 - source]);
-                    let rn = self.reg(args[source]);
+                    let rn = self.value_reg(args[source]);
                     let imm = (0..4).fold(0, |k, i| k | ((idx[i * 4] / 4) & 3) << (2 * i));
                     if imm == 0xe4 {
                         self.emit(MInst::VMov { rd, rn });
@@ -150,8 +150,8 @@ impl<'a> Lower<'a> {
                     }
                     return Ok(());
                 }
-                let a = self.reg(args[0]);
-                let b = self.reg(args[1]);
+                let a = self.value_reg(args[0]);
+                let b = self.value_reg(args[1]);
                 // The low (or high) 64-bit lane of each input.
                 if (0..16).all(|i| idx[i] == idx[i & 8] + (i as u8 & 7)) && idx[0] % 8 == 0 && idx[8] % 8 == 0 {
                     let (l0, l1) = (idx[0] / 8, idx[8] / 8);
@@ -197,7 +197,7 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VBitmask { shape, arg } => {
-                let rn = self.reg(arg);
+                let rn = self.value_reg(arg);
                 match shape {
                     VecShape::I8x16 => self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn }),
                     VecShape::I32x4 | VecShape::F32x4 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPS, rd, rn }),
@@ -213,8 +213,8 @@ impl<'a> Lower<'a> {
             }
             InstData::VReduce { op, shape, arg } => {
                 // Fold the lanes in order with the scalar operation.
-                let rn = self.reg(arg);
-                let lt = shape.lane_ty();
+                let rn = self.value_reg(arg);
+                let lt = shape.lane_type();
                 let mut acc = self.new_vreg(class_of(lt));
                 self.extract_lane(shape, 0, acc, rn);
                 for lane in 1..shape.lanes() {
@@ -243,10 +243,10 @@ impl<'a> Lower<'a> {
             if let Some((v, z)) = pair && self.splat_const(z, VecShape::I8x16) == Some(0) {
                 self.fuse(i);
                 self.consume(z);
-                return self.reg(v);
+                return self.value_reg(v);
             }
         }
-        self.reg(arg)
+        self.value_reg(arg)
     }
 
     /// The constant every lane of `v` holds when read as `shape`, if it is
@@ -260,7 +260,7 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         let lb = shape.lane_bits();
-        let mask = shape.lane_ty().mask();
+        let mask = shape.lane_type().mask();
         let lane = |i: u32| (bits[(i * lb / 64) as usize] >> (i * lb % 64)) & mask;
         (1..shape.lanes()).all(|i| lane(i) == lane(0)).then(|| lane(0))
     }
@@ -351,7 +351,7 @@ impl<'a> Lower<'a> {
         let mut v = 0u64;
         let mut i = 0;
         while i < 64 {
-            v |= (lane & shape.lane_ty().mask()) << i;
+            v |= (lane & shape.lane_type().mask()) << i;
             i += lb;
         }
         [v, v]
@@ -417,14 +417,14 @@ impl<'a> Lower<'a> {
             UnaryOp::SToF if f32s => self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd, rn }),
             UnaryOp::SToF | UnaryOp::UToF => {
                 let from = shape.as_int();
-                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_ty(), shape.lane_ty(), r, x))?;
+                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_type(), shape.lane_type(), r, x))?;
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
                 let from = shape.as_float().unwrap();
-                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_ty(), shape.lane_ty(), r, x))?;
+                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_type(), shape.lane_type(), r, x))?;
             }
             _ => {
-                let lt = shape.lane_ty();
+                let lt = shape.lane_type();
                 self.lanewise(shape, shape, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, lt, lt, r, x))?;
             }
         }
@@ -500,7 +500,7 @@ impl<'a> Lower<'a> {
                 self.vselect(rd, sign, rm, rn);
             }
             _ => {
-                let lt = shape.lane_ty();
+                let lt = shape.lane_type();
                 self.lanewise(shape, shape, rd, rn, Some(rm), &mut |me, r, x, y| me.binary_rrr(op, lt, r, x, y.unwrap()))?;
             }
         }
@@ -527,7 +527,7 @@ impl<'a> Lower<'a> {
         if let Some(b) = b {
             self.emit(MInst::Store { op: StoreOp::V128, rs: b, mem: AMode::Slot { slot: sb, off: 0 } });
         }
-        let (ft, tt) = (from.lane_ty(), to.lane_ty());
+        let (ft, tt) = (from.lane_type(), to.lane_type());
         for lane in 0..to.lanes() {
             let off = (lane * ft.bytes()) as i32;
             let x = self.new_vreg(class_of(ft));

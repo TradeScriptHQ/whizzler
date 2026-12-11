@@ -151,7 +151,7 @@ fn decided_chain(
 fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     for l in &li.loops {
         let h = l.header;
         if h == entry || skip.contains(&h) {
@@ -251,7 +251,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
             for &i in body {
                 let data = *f.inst(i);
                 let r = f.first_result(i);
-                let (ni, nv) = make1(f, data, f.value_type(r));
+                let (ni, nv) = make_single_result_inst(f, data, f.value_type(r));
                 resolve_args(f, ni);
                 f.map_args(ni, |a| lookup(&sub, a));
                 f.blocks[at.index()].insts.push(ni);

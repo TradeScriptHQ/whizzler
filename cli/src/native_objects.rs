@@ -211,7 +211,7 @@ fn prefixes(cwd: &Path, debug: bool) -> Vec<(String, &'static str)> {
     found
 }
 
-fn shared(text: &str, prefixes: &[(String, &'static str)]) -> String {
+fn relativize_prefixes(text: &str, prefixes: &[(String, &'static str)]) -> String {
     prefixes.iter().fold(text.to_string(), |text, (path, name)| text.replace(path.as_str(), name))
 }
 
@@ -263,7 +263,7 @@ fn names_the_clock(text: &[u8]) -> bool {
 }
 
 /// Tells a file from the one that takes its name, or its contents, later.
-fn written(file: &Path) -> Option<(u64, u64, i64, i64)> {
+fn file_write_stamp(file: &Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     let md = fs::symlink_metadata(file).ok()?;
     Some((md.dev(), md.ino(), md.mtime(), md.mtime_nsec()))
@@ -281,7 +281,7 @@ struct Key {
     moved: BTreeSet<OsString>,
 }
 
-fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(String, &'static str)], cwd: &Path) -> Option<Key> {
+fn compute_cache_key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(String, &'static str)], cwd: &Path) -> Option<Key> {
     if opaque_source(text) {
         return None;
     }
@@ -307,7 +307,7 @@ fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(Stri
     // Diagnostics can name the working directory where no argument does.
     h_exact.field(cwd.as_os_str().as_encoded_bytes());
     for arg in std::iter::once(&c.source).chain(&c.options) {
-        h_shared.field(shared(arg, prefixes));
+        h_shared.field(relativize_prefixes(arg, prefixes));
         h_exact.field(arg);
     }
     let mut body: [Vec<u8>; 2] = [Vec::with_capacity(text.len()), Vec::with_capacity(text.len())];
@@ -317,7 +317,7 @@ fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(Stri
             Some((before, path, after)) => {
                 let path = unescape(path)?;
                 body[0].extend_from_slice(before);
-                let portable = shared(&path, prefixes);
+                let portable = relativize_prefixes(&path, prefixes);
                 body[0].extend_from_slice(portable.as_bytes());
                 if c.debug && portable != path {
                     moved.extend(Path::new(&path).file_name().map(OsStr::to_owned));
@@ -363,7 +363,7 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
         eprintln!("whizzler: {}: compiler not found", driver.display());
         return 127;
     };
-    if let Some(status) = cached(&compiler, driver, args) {
+    if let Some(status) = try_compile_cached(&compiler, driver, args) {
         return status;
     }
     let error = Command::new(&compiler).args(args).exec();
@@ -372,7 +372,7 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
 }
 
 /// `None`: nothing was done, the compiler is to be run with these arguments.
-fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
+fn try_compile_cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let root = PathBuf::from(std::env::var_os(STORE).filter(|v| !v.is_empty())?);
     let started = SystemTime::now();
     let c = parse(args)?;
@@ -394,7 +394,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         out.status.success().then_some(out.stdout)?
     };
     let prefixes = prefixes(&cwd, c.debug);
-    let key = key(&c, &identity, driver.to_str()?, &text, &prefixes, &cwd)?;
+    let key = compute_cache_key(&c, &identity, driver.to_str()?, &text, &prefixes, &cwd)?;
     drop(text);
     // The text has the macros' values: their names are in the sources.
     if !c.plain_asm
@@ -412,7 +412,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         }
     }
 
-    let before = written(&output);
+    let before = file_write_stamp(&output);
     let clock = Instant::now();
     let out = Command::new(compiler).args(args).stdin(Stdio::inherit()).output().ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
@@ -425,7 +425,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     // The compiler read the files again after they were preprocessed.
     let unchanged = key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
     // An object that was there already is not this compilation's.
-    let new = written(&output).is_some_and(|now| Some(now) != before);
+    let new = file_write_stamp(&output).is_some_and(|now| Some(now) != before);
     if out.stdout.is_empty() && unchanged && new {
         let _ = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64);
     }
@@ -594,7 +594,7 @@ mod tests {
             if !c.debug {
                 prefixes.push((cwd.to_str().unwrap().to_string(), "$WHIZZLER{CWD}"));
             }
-            key(&c, "clang", "cc", text.as_bytes(), &prefixes, &cwd)
+            compute_cache_key(&c, "clang", "cc", text.as_bytes(), &prefixes, &cwd)
         };
         let text = |worktree: &str| format!("# 1 \"/work/{worktree}/target/gen/a.h\" 1\nint a;\n");
         let (one, two) = (hash("one", "-O2", &text("one")).unwrap(), hash("two", "-O2", &text("two")).unwrap());

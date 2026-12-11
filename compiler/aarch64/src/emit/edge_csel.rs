@@ -50,7 +50,7 @@
 
 use whizzler_codegen::{Edit, Loc, PReg, Reg};
 
-use super::edge_hoist::{Consts, EdgeMoves, edge_moves, is_candidate_edge_block, live_in, succs};
+use super::edge_hoist::{Consts, EdgeMoves, edge_moves, is_candidate_edge_block, live_in, terminator_successors};
 use super::{NONE, copyable_test};
 use crate::inst::*;
 use crate::lower::LowerCtx;
@@ -106,10 +106,10 @@ impl Select {
         let d = Reg::preg(self.dst);
         let (op, cond, rn, rm) = match self.src {
             SelSrc::Reg(s) | SelSrc::Temp(s, _) => (CselOp::Csel, self.cond, Reg::preg(s), d),
-            SelSrc::Zero => (CselOp::Csel, self.cond, zr(), d),
+            SelSrc::Zero => (CselOp::Csel, self.cond, zero_reg(), d),
             // `!cond ? dst : zr + 1`, `!cond ? dst : ~zr`
-            SelSrc::One => (CselOp::Csinc, self.cond.invert(), d, zr()),
-            SelSrc::Ones => (CselOp::Csinv, self.cond.invert(), d, zr()),
+            SelSrc::One => (CselOp::Csinc, self.cond.invert(), d, zero_reg()),
+            SelSrc::Ones => (CselOp::Csinv, self.cond.invert(), d, zero_reg()),
         };
         MInst::CSel { op, sz: Size::X, cond, rd: d, rn, rm }
     }
@@ -126,11 +126,11 @@ fn selects_of(lc: &LowerCtx, remat_def: &[u32], m: &EdgeMoves, gap: u32, cond: C
     let mut out = smallvec::SmallVec::new();
     for mv in &m.moves {
         let Loc::Reg(dst) = mv.to else { return None };
-        if is_fpr(dst) || !is_ra_preg(dst) {
+        if is_fpr(dst) || !is_allocatable_preg(dst) {
             return None;
         }
         let src = match mv.from {
-            Loc::Reg(s) if !is_fpr(s) && is_ra_preg(s) => SelSrc::Reg(s),
+            Loc::Reg(s) if !is_fpr(s) && is_allocatable_preg(s) => SelSrc::Reg(s),
             Loc::Remat(v) => {
                 let d = *remat_def.get(v as usize)?;
                 match *lc.insts.get(d as usize)? {
@@ -145,7 +145,7 @@ fn selects_of(lc: &LowerCtx, remat_def: &[u32], m: &EdgeMoves, gap: u32, cond: C
                         }
                         let t = pick.trailing_zeros() as u8;
                         free &= !(1 << t);
-                        SelSrc::Temp(x(t), v)
+                        SelSrc::Temp(gpr(t), v)
                     }
                     _ => return None,
                 }
@@ -254,7 +254,7 @@ pub(super) fn convert_with_live(
         if let MInst::Jump { target } = last {
             jumped_to[forward[target as usize] as usize] = true;
         }
-        if succs(&last, &lc.jt_targets, &mut tmp).is_some() {
+        if terminator_successors(&last, &lc.jt_targets, &mut tmp).is_some() {
             for &t in &tmp {
                 refs[forward[t as usize] as usize] += 1;
             }

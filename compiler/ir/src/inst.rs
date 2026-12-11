@@ -414,7 +414,7 @@ pub enum VecShape {
 impl VecShape {
     pub const ALL: &'static [VecShape] =
         &[VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2, VecShape::F32x4, VecShape::F64x2];
-    pub fn lane_ty(self) -> Type {
+    pub fn lane_type(self) -> Type {
         match self {
             VecShape::I8x16 => Type::I8,
             VecShape::I16x8 => Type::I16,
@@ -426,7 +426,7 @@ impl VecShape {
     }
     #[inline]
     pub fn lane_bits(self) -> u32 {
-        self.lane_ty().bits()
+        self.lane_type().bits()
     }
     #[inline]
     pub fn lanes(self) -> u32 {

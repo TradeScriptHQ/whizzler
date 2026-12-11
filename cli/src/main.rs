@@ -174,21 +174,21 @@ fn main() -> ExitCode {
     match argv.first().map(String::as_str) {
         None | Some("-h" | "--help") => return usage(),
         Some("help") if argv.len() == 1 => return usage(),
-        Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
-        Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
+        Some("store") => return child_exit_code(front::run_store(&argv[1..])),
+        Some("du") => return child_exit_code(front::run_disk_usage(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
-        Some("self-update") => return child_exit_code(self_update::cmd(&argv[1..])),
+        Some("self-update") => return child_exit_code(self_update::run(&argv[1..])),
         Some("--whizzler-version") => {
             println!("{}", self_update::BuildInfo::current().describe());
             return ExitCode::SUCCESS;
         }
-        Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
-        Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
-        Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
-        Some("daemon") => return child_exit_code(daemon::cmd(&argv[1..])),
+        Some("setup") => return child_exit_code(front::run_setup(&argv[1..])),
+        Some("timings") => return child_exit_code(timings::run(&argv[1..])),
+        Some("watch") => return child_exit_code(watch::run(&argv[1..])),
+        Some("daemon") => return child_exit_code(daemon::run(&argv[1..])),
         Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
             let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
-            return child_exit_code(timings::cmd(&args));
+            return child_exit_code(timings::run(&args));
         }
         Some(_) => child_exit_code(front::cargo(&argv)),
     }

@@ -78,7 +78,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
         return false;
     }
     let p = hp[0];
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     if f.value_type(p) != pty {
         return false;
     }
@@ -212,7 +212,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
         h
     } else {
         let m = f.create_block();
-        let (ci, cv) = make1(f, InstData::Icmp { cc: if ne_form { IntCC::Ne } else { IntCC::Ult }, args: [p0, n] }, Type::I8);
+        let (ci, cv) = make_single_result_inst(f, InstData::Icmp { cc: if ne_form { IntCC::Ne } else { IntCC::Ult }, args: [p0, n] }, Type::I8);
         f.append_inst(h, ci);
         let mc = f.block_call(m, &[]);
         let ec = f.block_call(exit.block, &exit_args);
@@ -226,7 +226,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let mut mi: Vec<Inst> = Vec::new();
     let k = byte.materialize(f, &mut mi);
     let mut ins = |f: &mut Function, d: InstData, ty: Type| {
-        let (i, v) = make1(f, d, ty);
+        let (i, v) = make_single_result_inst(f, d, ty);
         mi.push(i);
         v
     };
@@ -259,7 +259,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
 /// `c`, `B` decrements it.
 fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     let hp = f.block_params(h).to_vec();
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     if hp.len() != 2 || hp.iter().any(|&p| f.value_type(p) != pty) || matches!(f.entry_block(), Some(e) if e == h || e == b) {
         return false;
     }
@@ -406,7 +406,7 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     let mut gi: Vec<Inst> = Vec::new();
     let k = byte.materialize(f, &mut gi);
     let mut ins = |f: &mut Function, d: InstData, ty: Type| {
-        let (i, v) = make1(f, d, ty);
+        let (i, v) = make_single_result_inst(f, d, ty);
         gi.push(i);
         v
     };
@@ -511,12 +511,12 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
         x
     } else {
         let (ci, cv) = make_const(f, ty, base as u128).unwrap();
-        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, cv] }, ty);
+        let (si, sv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Isub, args: [x, cv] }, ty);
         new.extend([ci, si]);
         sv
     };
     let (ki, kv) = make_const(f, ty, top as u128).unwrap();
-    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [d, kv] }, Type::I8);
+    let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ule, args: [d, kv] }, Type::I8);
     new.extend([ki, qi]);
     let tb = f.create_block();
     f.blocks[tb.index()].cold = f.blocks[b.index()].cold;
@@ -532,7 +532,7 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
     let d64 = if ty == wty {
         d
     } else {
-        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: wty, arg: d }, wty);
+        let (i, v) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Uext, ty: wty, arg: d }, wty);
         f.append_inst(tb, i);
         v
     };
@@ -543,17 +543,17 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
     } else {
         let (si, high) = make_const(f, Type::I64, set >> 64).unwrap();
         let (ki, limit) = make_const(f, ty, 64).unwrap();
-        let (ci, first) = make1(f, InstData::Icmp { cc: IntCC::Ult, args: [d, limit] }, Type::I8);
-        let (wi, word) = make1(f, InstData::Select { cond: first, args: [low, high] }, Type::I64);
+        let (ci, first) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ult, args: [d, limit] }, Type::I8);
+        let (wi, word) = make_single_result_inst(f, InstData::Select { cond: first, args: [low, high] }, Type::I64);
         for i in [si, ki, ci, wi] {
             f.append_inst(tb, i);
         }
         word
     };
     // Integer shifts in whizzler reduce the count modulo the word width.
-    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, wty);
+    let (hi, hv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, wty);
     let (oi, ov) = make_const(f, wty, 1).unwrap();
-    let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, wty);
+    let (bi, bv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, wty);
     for i in [hi, oi, bi] {
         f.append_inst(tb, i);
     }
@@ -566,7 +566,7 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
 }
 
 /// The values `v` can have, when they are few: a constant, a three-way
-/// comparison (`instcombine::ord3`), or a block parameter that only
+/// comparison (`instcombine::match_three_way_cmp`), or a block parameter that only
 /// receives such values (`depth` levels of parameters). False if unknown.
 fn few_values(f: &Function, v: Value, cfg: &mut Option<whizzler_ir::analysis::Cfg>, depth: u32, out: &mut Vec<u128>) -> bool {
     let v = f.resolve(v);
@@ -579,7 +579,7 @@ fn few_values(f: &Function, v: Value, cfg: &mut Option<whizzler_ir::analysis::Cf
         add(out, c);
         return true;
     }
-    if let Some((_, _, _, vals)) = crate::instcombine::ord3(f, v, 0) {
+    if let Some((_, _, _, vals)) = crate::instcombine::match_three_way_cmp(f, v, 0) {
         vals.iter().for_each(|&x| add(out, x));
         return true;
     }
@@ -728,7 +728,7 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         // (A switch of fewer cases is a compare tree in the backend, as
         // good as branches, unless it tests a three-way comparison: its
         // branches then compare the operands.)
-        if data.cases.len() < 4 && crate::instcombine::ord3(f, arg, 0).is_none() {
+        if data.cases.len() < 4 && crate::instcombine::match_three_way_cmp(f, arg, 0).is_none() {
             continue;
         }
         let ty = f.value_type(arg);
@@ -780,13 +780,13 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             // compare of its operands; no `instcombine` runs after this.
             let ord = crate::instcombine::ord_test(f, arg, |v| (lo as u128..=hi as u128).contains(&v));
             let cond = if let Some(Err(cmp)) = ord {
-                let (qi, qv) = make1(f, cmp, Type::I8);
+                let (qi, qv) = make_single_result_inst(f, cmp, Type::I8);
                 new.push(qi);
                 qv
             } else if lo == hi {
                 let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
                 new.push(ci);
-                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
+                let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
                 new.push(qi);
                 qv
             } else {
@@ -795,13 +795,13 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
                 } else {
                     let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
                     new.push(ci);
-                    let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
+                    let (si, sv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
                     new.push(si);
                     sv
                 };
                 let (ki, kv) = make_const(f, ty, (hi - lo) as u128).unwrap();
                 new.push(ki);
-                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [sv, kv] }, Type::I8);
+                let (qi, qv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Ule, args: [sv, kv] }, Type::I8);
                 new.push(qi);
                 qv
             };

@@ -20,7 +20,7 @@ use whizzler_codegen::{CodegenError, PReg};
 use whizzler_ir::{ArgPurpose, Signature, Type};
 use smallvec::SmallVec;
 
-use crate::regs::{X8, v, x};
+use crate::regs::{X8, fpr, gpr};
 
 /// The platform's flavour of the AArch64 procedure call standard.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -95,7 +95,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
             let reg = if fp { &mut nsrn } else { &mut ngrn };
             if !stack_vararg && *reg + members <= 8 {
                 for _ in group {
-                    info.args.push(ArgLoc::Reg(if fp { v(*reg) } else { x(*reg) }));
+                    info.args.push(ArgLoc::Reg(if fp { fpr(*reg) } else { gpr(*reg) }));
                     *reg += 1;
                 }
             } else {
@@ -142,7 +142,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
                 ngrn = (ngrn + 1) & !1;
             }
             if ngrn + 2 <= 8 {
-                info.args.push(ArgLoc::RegPair(x(ngrn), x(ngrn + 1)));
+                info.args.push(ArgLoc::RegPair(gpr(ngrn), gpr(ngrn + 1)));
                 ngrn += 2;
             } else {
                 ngrn = 8;
@@ -155,10 +155,10 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
         let in_reg = if fp { nsrn < 8 } else { ngrn < 8 };
         if in_reg {
             if fp {
-                info.args.push(ArgLoc::Reg(v(nsrn)));
+                info.args.push(ArgLoc::Reg(fpr(nsrn)));
                 nsrn += 1;
             } else {
-                info.args.push(ArgLoc::Reg(x(ngrn)));
+                info.args.push(ArgLoc::Reg(gpr(ngrn)));
                 ngrn += 1;
             }
         } else {
@@ -176,19 +176,19 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
             if ri + 2 > 8 {
                 return Err(CodegenError::Abi("too many integer return values".into()));
             }
-            info.rets.push(ArgLoc::RegPair(x(ri), x(ri + 1)));
+            info.rets.push(ArgLoc::RegPair(gpr(ri), gpr(ri + 1)));
             ri += 2;
         } else if r.ty.uses_fp_regs() {
             if rf >= 8 {
                 return Err(CodegenError::Abi("more than 8 float return values".into()));
             }
-            info.rets.push(ArgLoc::Reg(v(rf)));
+            info.rets.push(ArgLoc::Reg(fpr(rf)));
             rf += 1;
         } else {
             if ri >= 8 {
                 return Err(CodegenError::Abi("more than 8 integer return values".into()));
             }
-            info.rets.push(ArgLoc::Reg(x(ri)));
+            info.rets.push(ArgLoc::Reg(gpr(ri)));
             ri += 1;
         }
     }

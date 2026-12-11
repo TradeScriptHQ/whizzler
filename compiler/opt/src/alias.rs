@@ -191,7 +191,7 @@ fn has_loop_pointer(f: &Function, rpo: &[Block]) -> bool {
                 continue;
             }
             for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
-                if f.value_type(p) == f.ptr_ty() {
+                if f.value_type(p) == f.pointer_type() {
                     let bits = fed.entry(p).or_default();
                     *bits |= if fed_back(p, a) { 1 } else { 2 };
                     if *bits == 3 {
@@ -223,7 +223,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
     // A constant from 0 to `max` (a signed `i32` with 32-bit addresses).
     let const_upto = |v: Value, max: u64| -> bool {
         if p32 {
-            crate::util::iconst_sext(f, v).is_some_and(|k| (0..=max as i64).contains(&k))
+            crate::util::iconst_signed(f, v).is_some_and(|k| (0..=max as i64).contains(&k))
         } else {
             iconst_of(f, v).is_some_and(|(_, k)| k <= u128::from(max))
         }
@@ -367,7 +367,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             }
             let r = f.first_result(i);
             defb[r.index()] = b;
-            if f.value_type(r) != f.ptr_ty() {
+            if f.value_type(r) != f.pointer_type() {
                 continue;
             }
             let off = |w: (Value, i64, bool), k: Option<i64>| match k {
@@ -510,7 +510,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                 continue;
             }
             let a = ana.get_or_insert_with(|| crate::util::analyses_dom(f));
-            if a.dt().dominates(rb, pb) {
+            if a.dom_tree().dominates(rb, pb) {
                 iv.insert(p, (root, lo));
                 added = true;
             }
@@ -564,7 +564,7 @@ fn span_of(f: &Function, spans: &Spans, v: Value) -> Option<Span> {
 /// assumed of the object the base points to.
 ///
 /// The walk goes one block and instruction at a time, along with the other
-/// walks of [`AliasInfo::compute_with_order_cx`].
+/// walks of [`AliasInfo::compute_with_order_and_ctx`].
 struct SpanWalk {
     spans: Spans,
     /// Per block: the edges into it seen so far and their number (empty
@@ -648,7 +648,7 @@ impl SpanWalk {
 
     #[inline]
     fn carries(f: &Function, entry: Option<Block>, b: Block) -> bool {
-        Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == f.ptr_ty())
+        Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == f.pointer_type())
     }
 
     fn bound(f: &Function, v: Value) -> Option<i64> {
@@ -698,7 +698,7 @@ impl SpanWalk {
         let s = match *d {
             InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                 let r = f.first_result(i);
-                if f.value_type(r) != f.ptr_ty() || is_iconst(f, y) || is_iconst(f, x) {
+                if f.value_type(r) != f.pointer_type() || is_iconst(f, y) || is_iconst(f, x) {
                     return;
                 }
                 let (root, m) = match (Self::bound(f, y), op) {
@@ -714,7 +714,7 @@ impl SpanWalk {
                 // magnitude here.)
                 span_of(f, &self.spans, root).map(|(base, lo, hi)| (base, lo - down, hi + up))
             }
-            InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == f.ptr_ty() => {
+            InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == f.pointer_type() => {
                 match (span_of(f, &self.spans, x), span_of(f, &self.spans, y)) {
                     (Some(x), Some(y)) => Self::hull(x, y),
                     _ => None,
@@ -745,7 +745,7 @@ impl SpanWalk {
             let Some(&p) = ps.get(k) else { continue };
             let pi = p.index();
             let st = self.joined_state[pi];
-            if st == 2 || f.value_type(p) != f.ptr_ty() {
+            if st == 2 || f.value_type(p) != f.pointer_type() {
                 continue;
             }
             let s = span_of(f, &self.spans, a);
@@ -769,7 +769,7 @@ impl SpanWalk {
 }
 
 #[inline(always)]
-fn res<const RESOLVED: bool>(f: &Function, v: Value) -> Value {
+fn resolve_value<const RESOLVED: bool>(f: &Function, v: Value) -> Value {
     if RESOLVED {
         debug_assert!(!matches!(f.values[v.index()].def, ValueDef::Alias(_)));
         v
@@ -786,7 +786,7 @@ const ROOT_MIXED: u32 = u32::MAX - 1; // several roots, or a root and something 
 /// `select` and block params agreeing on one root), as a param index.
 ///
 /// The rounds go one block and instruction at a time: the first one along
-/// with the other walks of [`AliasInfo::compute_with_order_cx`], the others
+/// with the other walks of [`AliasInfo::compute_with_order_and_ctx`], the others
 /// (if any) in [`RootWalk::finish`].
 struct RootWalk {
     root: Vec<u32>,
@@ -828,23 +828,23 @@ impl RootWalk {
     #[inline(always)]
     fn of<const RESOLVED: bool>(f: &Function, root: &[u32], d: &InstData) -> Option<u32> {
         Some(match *d {
-            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[res::<RESOLVED>(f, arg).index()],
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[resolve_value::<RESOLVED>(f, arg).index()],
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                let (rx, ry) = (root[res::<RESOLVED>(f, x).index()], root[res::<RESOLVED>(f, y).index()]);
+                let (rx, ry) = (root[resolve_value::<RESOLVED>(f, x).index()], root[resolve_value::<RESOLVED>(f, y).index()]);
                 match (rx, ry) {
                     (ROOT_NONE, r) | (r, ROOT_NONE) => r,
                     _ => ROOT_MIXED,
                 }
             }
             InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                if root[res::<RESOLVED>(f, y).index()] == ROOT_NONE {
-                    root[res::<RESOLVED>(f, x).index()]
+                if root[resolve_value::<RESOLVED>(f, y).index()] == ROOT_NONE {
+                    root[resolve_value::<RESOLVED>(f, x).index()]
                 } else {
                     ROOT_MIXED
                 }
             }
             InstData::Select { args: [x, y], .. } => {
-                let (rx, ry) = (root[res::<RESOLVED>(f, x).index()], root[res::<RESOLVED>(f, y).index()]);
+                let (rx, ry) = (root[resolve_value::<RESOLVED>(f, x).index()], root[resolve_value::<RESOLVED>(f, y).index()]);
                 if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { Self::join(rx, ry) }
             }
             _ => return None,
@@ -871,7 +871,7 @@ impl RootWalk {
         let ps = f.block_params(bc.block);
         for (k, &a) in f.list(bc.args).iter().enumerate() {
             let pv = ps[k];
-            let ra = self.root[res::<RESOLVED>(f, a).index()];
+            let ra = self.root[resolve_value::<RESOLVED>(f, a).index()];
             let cur = self.root[pv.index()];
             self.rooted |= (cur & ra) != ROOT_NONE;
             if cur == ROOT_MIXED || ra == cur {
@@ -924,7 +924,7 @@ impl RootWalk {
                 f.for_each_dest(t, |bc| {
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
                         let pv = f.block_params(bc.block)[k];
-                        if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[res::<RESOLVED>(f, a).index()] == ROOT_NONE {
+                        if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[resolve_value::<RESOLVED>(f, a).index()] == ROOT_NONE {
                             root[pv.index()] = ROOT_MIXED;
                             mixed_any = true;
                         }
@@ -949,7 +949,7 @@ impl RootWalk {
                         f.for_each_dest(t, |bc| {
                             for (k, &a) in f.list(bc.args).iter().enumerate() {
                                 let pv = f.block_params(bc.block)[k];
-                                if root[res::<RESOLVED>(f, a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
+                                if root[resolve_value::<RESOLVED>(f, a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
                                     root[pv.index()] = ROOT_MIXED;
                                     changed = true;
                                 }
@@ -982,7 +982,7 @@ impl RootWalk {
 /// the same memory while one of them writes it.
 ///
 /// The rounds go one block and instruction at a time: the first one along
-/// with the other walks of [`AliasInfo::compute_with_order_cx`], the others
+/// with the other walks of [`AliasInfo::compute_with_order_and_ctx`], the others
 /// (if any) in [`TaintWalk::finish`].
 struct TaintWalk<'a> {
     cx: Option<&'a crate::PassCtx<'a>>,
@@ -1035,7 +1035,7 @@ impl<'a> TaintWalk<'a> {
         let cx = self.cx;
         let taint = &mut self.taint;
         let captured = &mut self.captured;
-        let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
+        let t = |taint: &[u32], v: Value| taint[resolve_value::<RESOLVED>(f, v).index()];
         match *d {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
@@ -1086,7 +1086,7 @@ impl<'a> TaintWalk<'a> {
                 f.for_each_dest(i, |bc| {
                     let ps = f.block_params(bc.block);
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
-                        let ta = taint[res::<RESOLVED>(f, a).index()];
+                        let ta = taint[resolve_value::<RESOLVED>(f, a).index()];
                         let Some(&pv) = ps.get(k) else { continue };
                         if ta & !taint[pv.index()] != 0 {
                             taint[pv.index()] |= ta;
@@ -1098,19 +1098,19 @@ impl<'a> TaintWalk<'a> {
                 });
             }
             InstData::Unary { arg, .. } => {
-                let ta = taint[res::<RESOLVED>(f, arg).index()];
+                let ta = taint[resolve_value::<RESOLVED>(f, arg).index()];
                 if ta != 0 {
                     taint[f.first_result(i).index()] |= ta;
                 }
             }
             InstData::Binary { args: [a, b], .. } => {
-                let ta = taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
+                let ta = taint[resolve_value::<RESOLVED>(f, a).index()] | taint[resolve_value::<RESOLVED>(f, b).index()];
                 if ta != 0 {
                     taint[f.first_result(i).index()] |= ta;
                 }
             }
             InstData::Select { cond, args: [a, b] } => {
-                let ta = taint[res::<RESOLVED>(f, cond).index()] | taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
+                let ta = taint[resolve_value::<RESOLVED>(f, cond).index()] | taint[resolve_value::<RESOLVED>(f, a).index()] | taint[resolve_value::<RESOLVED>(f, b).index()];
                 if ta != 0 {
                     taint[f.first_result(i).index()] |= ta;
                 }
@@ -1120,11 +1120,11 @@ impl<'a> TaintWalk<'a> {
                 if f.num_results(i) == 0 {
                     // Any other consumer (a return aside: nothing
                     // runs after it) is taken to keep the value.
-                    f.for_each_arg(i, |v| *captured |= taint[res::<RESOLVED>(f, v).index()]);
+                    f.for_each_arg(i, |v| *captured |= taint[resolve_value::<RESOLVED>(f, v).index()]);
                     return;
                 }
                 let mut ta = 0;
-                f.for_each_arg(i, |v| ta |= taint[res::<RESOLVED>(f, v).index()]);
+                f.for_each_arg(i, |v| ta |= taint[resolve_value::<RESOLVED>(f, v).index()]);
                 if ta != 0 {
                     for r in f.inst_results(i) {
                         taint[r.index()] |= ta;
@@ -1337,7 +1337,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
     (obj, captured)
 }
 
-/// The first walk of [`AliasInfo::compute_with_order_cx`]: the slots whose
+/// The first walk of [`AliasInfo::compute_with_order_and_ctx`]: the slots whose
 /// address escapes, those of them that may be kept, the slot each value
 /// points into, and the results of allocation calls (with their definition
 /// number and block, unsorted). The escaped slots and the slot of a value
@@ -1357,7 +1357,7 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, captures
 }
 
 /// The walk of [`slot_facts`], one block and instruction at a time, so that
-/// [`AliasInfo::compute_with_order_cx`] can make it along with the others.
+/// [`AliasInfo::compute_with_order_and_ctx`] can make it along with the others.
 struct SlotWalk<'a> {
     cx: Option<&'a crate::PassCtx<'a>>,
     escaped: BitSet,
@@ -1468,7 +1468,7 @@ impl<'a> SlotWalk<'a> {
         let SlotWalk { cx, escaped, captured, soft, slot_of, fresh, seq, walked, .. } = self;
         let cx = *cx;
         let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
-            let s = slot_of[res::<RESOLVED>(f, v).index()];
+            let s = slot_of[resolve_value::<RESOLVED>(f, v).index()];
             s.is_valid().then_some(s)
         };
         let mut esc = |slot_of: &[StackSlot], v: Value| {
@@ -1754,7 +1754,7 @@ pub(crate) fn forget_shared() {
 }
 
 impl AliasInfo {
-    /// [`Self::compute_with_order_cx`] with the attributes of `cx`, for one
+    /// [`Self::compute_with_order_and_ctx`] with the attributes of `cx`, for one
     /// of the [`SHARING`] passes: the facts the pass before it computed, if
     /// the function has not changed since. `untouched` says that the
     /// calling pass has not changed the function yet either.
@@ -1771,15 +1771,15 @@ impl AliasInfo {
                 if let Some(slot) = &mut *c {
                     *slot = None;
                 }
-                return SharedAlias(std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx))));
+                return SharedAlias(std::rc::Rc::new(Self::compute_with_order_and_ctx(f, rpo, Some(cx))));
             }
             if let Some(Some(a)) = &*c {
                 if crate::options().verify_each {
-                    assert!(**a == Self::compute_lb::<false>(f, rpo, Some(cx), false), "whizzler-opt: stale shared alias facts of {}", f.name);
+                    assert!(**a == Self::compute_with_bounds::<false>(f, rpo, Some(cx), false), "whizzler-opt: stale shared alias facts of {}", f.name);
                 }
                 return a.clone();
             }
-            let a = SharedAlias(std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx))));
+            let a = SharedAlias(std::rc::Rc::new(Self::compute_with_order_and_ctx(f, rpo, Some(cx))));
             if let Some(slot) = &mut *c {
                 *slot = Some(a.clone());
             }
@@ -1830,21 +1830,21 @@ impl AliasInfo {
     }
 
     /// [`Self::compute`] with the function attributes of `cx`.
-    pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
+    pub fn compute_with_ctx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
-        Self::compute_with_order_cx(f, ana.rpo(), Some(cx))
+        Self::compute_with_order_and_ctx(f, ana.rpo(), Some(cx))
     }
 
     /// `order` must list every reachable block with dominators first (RPO).
     pub fn compute_with_order(f: &Function, rpo: &[Block]) -> AliasInfo {
-        Self::compute_with_order_cx(f, rpo, None)
+        Self::compute_with_order_and_ctx(f, rpo, None)
     }
 
-    pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
+    pub fn compute_with_order_and_ctx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
         Self::compute_dispatch(f, rpo, cx, false)
     }
 
-    /// [`Self::compute_cx`] with the lower bounds of loop pointers (see
+    /// [`Self::compute_with_ctx`] with the lower bounds of loop pointers (see
     /// [`lower_bounds`]), for LICM: they keep a load of `v[0]` apart from
     /// the stores of a loop over `v[1..]`. Other passes go without them:
     /// they never changed what those passes do, and cost a third of the
@@ -1861,17 +1861,17 @@ impl AliasInfo {
 
     fn compute_dispatch(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
-            let res = Self::compute_lb::<true>(f, rpo, cx, lb);
+            let res = Self::compute_with_bounds::<true>(f, rpo, cx, lb);
             if crate::options().verify_each {
-                assert!(res == Self::compute_lb::<false>(f, rpo, cx, lb), "whizzler-opt: resolved alias fast path diverged in {}", f.name);
+                assert!(res == Self::compute_with_bounds::<false>(f, rpo, cx, lb), "whizzler-opt: resolved alias fast path diverged in {}", f.name);
             }
             res
         } else {
-            Self::compute_lb::<false>(f, rpo, cx, lb)
+            Self::compute_with_bounds::<false>(f, rpo, cx, lb)
         }
     }
 
-    fn compute_lb<const RESOLVED: bool>(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
+    fn compute_with_bounds<const RESOLVED: bool>(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
         let mut scratch = ALIAS_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
         // The first walks of `slot_facts`, `RootWalk`, `TaintWalk` and
@@ -2134,8 +2134,8 @@ impl AliasInfo {
 
     /// The access `a` of slot `s` is before whatever is accessed as `b`
     /// based on `v`, by the lower bounds of [`lower_bounds`].
-    fn slot_lb_apart(&self, s: StackSlot, a: &Loc, v: Value, b: &Loc) -> bool {
-        if a.size == u64::MAX || b.size == u64::MAX || !self.lb_window(a, b) {
+    fn slot_lower_bounds_apart(&self, s: StackSlot, a: &Loc, v: Value, b: &Loc) -> bool {
+        if a.size == u64::MAX || b.size == u64::MAX || !self.lower_bound_window(a, b) {
             return false;
         }
         let Some(&w) = self.lb.walk.get(v.index()) else { return false };
@@ -2166,8 +2166,8 @@ impl AliasInfo {
         match (a.base, b.base) {
             (Unknown, _) | (_, Unknown) => true,
             (Slot(x), Slot(y)) => x == y && a.overlaps(b, self.ptr_32),
-            (Slot(s), Val(v)) if self.slot_lb_apart(s, a, v, b) => false,
-            (Val(v), Slot(s)) if self.slot_lb_apart(s, b, v, a) => false,
+            (Slot(s), Val(v)) if self.slot_lower_bounds_apart(s, a, v, b) => false,
+            (Val(v), Slot(s)) if self.slot_lower_bounds_apart(s, b, v, a) => false,
             (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none() && self.private_root(v) == 0,
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b, self.ptr_32),
@@ -2181,7 +2181,7 @@ impl AliasInfo {
                         && !self.fresh_apart(y, x)
                         && !self.root_apart(x, y)
                         && !self.root_apart(y, x)
-                        && !self.lb_apart(x, a, y, b)
+                        && !self.lower_bounds_apart(x, a, y, b)
                 } else {
                     a.overlaps(b, self.ptr_32)
                 }
@@ -2208,9 +2208,9 @@ impl AliasInfo {
         match (object(a), object(b)) {
             (Ok(None), Ok(None)) => None,
             (Ok(Some(x)), Ok(Some(y))) if x == y => Some(match (a.base, b.base) {
-                (Slot(s), Val(v)) => !self.slot_lb_apart(s, a, v, b),
-                (Val(v), Slot(s)) => !self.slot_lb_apart(s, b, v, a),
-                (Val(x), Val(y)) => !self.lb_apart(x, a, y, b),
+                (Slot(s), Val(v)) => !self.slot_lower_bounds_apart(s, a, v, b),
+                (Val(v), Slot(s)) => !self.slot_lower_bounds_apart(s, b, v, a),
+                (Val(x), Val(y)) => !self.lower_bounds_apart(x, a, y, b),
                 _ => true,
             }),
             (Ok(_), Ok(_)) => Some(false),
@@ -2225,13 +2225,13 @@ impl AliasInfo {
     /// and the other one starts at or past its end.
     /// With 32-bit addresses, both accesses are small enough for the lower
     /// bounds to compare them (see [`lower_bounds`]).
-    fn lb_window(&self, a: &Loc, b: &Loc) -> bool {
+    fn lower_bound_window(&self, a: &Loc, b: &Loc) -> bool {
         let small = |l: &Loc| l.off.unsigned_abs() <= MAX_SPAN_32 as u64 && l.size <= MAX_SPAN_32 as u64;
         !self.ptr_32 || (small(a) && small(b))
     }
 
-    fn lb_apart(&self, x: Value, a: &Loc, y: Value, b: &Loc) -> bool {
-        if self.lb.walk.is_empty() || a.size == u64::MAX || b.size == u64::MAX || !self.lb_window(a, b) {
+    fn lower_bounds_apart(&self, x: Value, a: &Loc, y: Value, b: &Loc) -> bool {
+        if self.lb.walk.is_empty() || a.size == u64::MAX || b.size == u64::MAX || !self.lower_bound_window(a, b) {
             return false;
         }
         let cands = |v: Value| -> SmallVec<[(Value, i64, bool); 3]> {

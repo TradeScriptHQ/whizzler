@@ -51,7 +51,7 @@ pub fn check(work_tree: &Path, git_dir: &Path, tree: &str, skip: &[Vec<u8>]) -> 
     if file.read_to_end(&mut data).is_err() {
         return (Verdict::Unknown, 0);
     }
-    let entries = match parse(&data) {
+    let entries = match parse_git_index(&data) {
         Ok(e) => e,
         Err(v) => return (v, 0),
     };
@@ -105,7 +105,7 @@ pub fn check(work_tree: &Path, git_dir: &Path, tree: &str, skip: &[Vec<u8>]) -> 
 }
 
 /// The entries of a git index, versions 2 to 4, in their order. `Err` for what this reader does not know.
-fn parse(data: &[u8]) -> Result<Vec<Entry>, Verdict> {
+fn parse_git_index(data: &[u8]) -> Result<Vec<Entry>, Verdict> {
     use Verdict::*;
     if data.len() < 32 {
         return Err(Unknown);
@@ -149,7 +149,7 @@ fn parse(data: &[u8]) -> Result<Vec<Entry>, Verdict> {
         }
         let path = if version == 4 {
             // the previous entry's path, less some bytes at its end, then this entry's own
-            let (strip, n) = varint(body.get(off..).ok_or(Unknown)?).ok_or(Unknown)?;
+            let (strip, n) = decode_offset_varint(body.get(off..).ok_or(Unknown)?).ok_or(Unknown)?;
             off += n;
             let rest = body.get(off..).ok_or(Unknown)?;
             let nul = memchr::memchr(0, rest).ok_or(Unknown)?;
@@ -193,7 +193,7 @@ fn parse(data: &[u8]) -> Result<Vec<Entry>, Verdict> {
 }
 
 /// git's offset varint (index version 4): `None` when malformed. Returns the value and the bytes it took.
-fn varint(b: &[u8]) -> Option<(usize, usize)> {
+fn decode_offset_varint(b: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     let mut c = *b.first()?;
     let mut val = (c & 127) as usize;

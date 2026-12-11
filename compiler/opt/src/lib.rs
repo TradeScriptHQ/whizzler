@@ -159,7 +159,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "eqprop", run: eqprop::run },
-    Pass { name: "ro_args", run: |f, _| util::mark_ro_arg_loads(f) },
+    Pass { name: "ro_args", run: |f, _| util::mark_readonly_arg_loads(f) },
     Pass { name: "branch_dup", run: |f, _| thread::branch_tail_dup(f) },
     Pass { name: "unroll", run: unroll::run },
     Pass { name: "runroll", run: runroll::run },

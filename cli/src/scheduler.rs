@@ -263,7 +263,7 @@ impl Scheduler {
         }
         let number = |name: &str| std::env::var(name).ok()?.parse().ok();
         let build = std::env::var_os(BUILD).map(PathBuf::from).zip(number(JOBS));
-        let alive = build.as_ref().and_then(|(dir, _)| keep(dir));
+        let alive = build.as_ref().and_then(|(dir, _)| pin_build_dir(dir));
         let build = build.as_ref().filter(|_| alive.is_some()).map(|(dir, n)| (dir.as_path(), *n));
         Some((Scheduler::new(Path::new(&std::env::var_os(DIR)?), number(SLOTS)?, build), alive))
     }
@@ -321,7 +321,7 @@ impl Scheduler {
 }
 
 /// Keeps the directory of a build from being removed. None: it was.
-fn keep(dir: &Path) -> Option<Slot> {
+fn pin_build_dir(dir: &Path) -> Option<Slot> {
     let owner = dir.join("owner");
     let file = File::options().read(true).write(true).open(&owner).ok()?;
     let slot = Handle::new(file).lock_shared().ok()?;
@@ -373,13 +373,13 @@ impl Lease {
     /// Waits for a slot, for a rustc this wrapper is about to start.
     pub fn acquire() -> Lease {
         match Scheduler::from_env() {
-            Some((scheduler, alive)) => Lease::of(&scheduler, alive, std::env::var_os(JOBSERVER).is_some()),
+            Some((scheduler, alive)) => Lease::from_scheduler(&scheduler, alive, std::env::var_os(JOBSERVER).is_some()),
             None => Lease::default(),
         }
     }
 
     /// `jobserver`: rustc has one that is not cargo's own.
-    fn of(scheduler: &Scheduler, alive: Option<Slot>, jobserver: bool) -> Lease {
+    fn from_scheduler(scheduler: &Scheduler, alive: Option<Slot>, jobserver: bool) -> Lease {
         let Ok(permit) = scheduler.acquire() else { return Lease::default() };
         // Targets where rustc's FIFO is known to behave; elsewhere, rustc
         // keeps the jobserver of cargo.
@@ -851,7 +851,7 @@ mod tests {
         let Some(dir) = std::env::var_os(HOLDER) else { return };
         let dir = Path::new(&dir);
         let build = Build::start(dir, 2, 2).unwrap();
-        let mut lease = Lease::of(&build.scheduler(), keep(&build.dir), false);
+        let mut lease = Lease::from_scheduler(&build.scheduler(), pin_build_dir(&build.dir), false);
         let mut compiler = lease.spawn(this_test_binary("helper_compiles_until_told").env(ORPHAN, dir)).unwrap();
         while cfg!(any(target_vendor = "apple", target_os = "linux", target_os = "android")) && !dir.join("token").exists() {
             std::thread::sleep(Duration::from_millis(5));
@@ -930,7 +930,7 @@ mod tests {
         let dir = crate::store::test_dir("scheduler-alive");
         let build = Build::start(&dir, 2, 2).unwrap();
         let path = build.dir.clone();
-        let wrapper = keep(&path).unwrap();
+        let wrapper = pin_build_dir(&path).unwrap();
         // Cargo ended before its wrapper, and so did the front-end.
         drop(build);
         assert!(path.join("owner").exists());
@@ -939,7 +939,7 @@ mod tests {
         drop(wrapper);
         drop(Build::start(&dir, 2, 2).unwrap());
         assert!(!path.exists());
-        assert!(keep(&path).is_none());
+        assert!(pin_build_dir(&path).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -410,7 +410,7 @@ const DW_LR: u8 = 30;
 const CODE_ALIGN: u8 = 4;
 const DATA_ALIGN: i64 = -8;
 
-fn uleb(out: &mut Vec<u8>, mut v: u64) {
+fn push_uleb128(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -429,9 +429,9 @@ fn cfa_offset(out: &mut Vec<u8>, reg: u8, below: u32) {
         out.push(DW_CFA_OFFSET | reg);
     } else {
         out.push(DW_CFA_OFFSET_EXTENDED);
-        uleb(out, reg as u64);
+        push_uleb128(out, reg as u64);
     }
-    uleb(out, factored);
+    push_uleb128(out, factored);
 }
 
 /// The DWARF register number of the first register of a callee-saved pair
@@ -478,7 +478,7 @@ fn aarch64_cfi(enc: u32) -> Option<Vec<u8>> {
     // After the first instruction: sp moved by the whole register area.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA_OFFSET);
-    uleb(&mut out, (16 + cs) as u64);
+    push_uleb128(&mut out, (16 + cs) as u64);
     if n == 0 {
         save_fp_lr(&mut out);
     } else {
@@ -493,8 +493,8 @@ fn aarch64_cfi(enc: u32) -> Option<Vec<u8>> {
     // After `add x29, sp, #cs`.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA);
-    uleb(&mut out, DW_FP as u64);
-    uleb(&mut out, 16);
+    push_uleb128(&mut out, DW_FP as u64);
+    push_uleb128(&mut out, 16);
     Some(out)
 }
 
@@ -528,12 +528,12 @@ fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
     // After `push rbp`.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA_OFFSET);
-    uleb(&mut out, 16);
+    push_uleb128(&mut out, 16);
     cfa_offset(&mut out, DW_X86_RBP, 16);
     // After `mov rbp, rsp`.
     out.push(DW_CFA_ADVANCE_LOC | 3);
     out.push(DW_CFA_DEF_CFA_REGISTER);
-    uleb(&mut out, DW_X86_RBP as u64);
+    push_uleb128(&mut out, DW_X86_RBP as u64);
     let n = (enc >> 16) & 0xff;
     if n > 5 {
         return None;
@@ -553,7 +553,7 @@ fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn pad8(out: &mut Vec<u8>, start: usize) {
+fn pad_to_8_bytes(out: &mut Vec<u8>, start: usize) {
     while (out.len() - start) % 8 != 0 {
         out.push(DW_CFA_NOP);
     }
@@ -563,36 +563,36 @@ fn pad8(out: &mut Vec<u8>, start: usize) {
 /// `CFA = rsp + 8` with the return address at CFA - 8). With
 /// `personality`, the augmentation is "zPLR" and the offset of the
 /// personality pointer (to relocate) is returned; otherwise it is "zR".
-fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
+fn emit_cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
     let start = data.len();
     let mut at = None;
     data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
     data.extend_from_slice(&0u32.to_le_bytes()); // CIE id
     data.push(1); // version
     data.extend_from_slice(if personality { &b"zPLR\0"[..] } else { &b"zR\0"[..] });
-    uleb(data, if x86 { 1 } else { CODE_ALIGN as u64 });
+    push_uleb128(data, if x86 { 1 } else { CODE_ALIGN as u64 });
     data.push((DATA_ALIGN & 0x7f) as u8); // sleb128(-8)
-    uleb(data, if x86 { DW_X86_RA } else { DW_LR } as u64); // return address register
+    push_uleb128(data, if x86 { DW_X86_RA } else { DW_LR } as u64); // return address register
     if personality {
-        uleb(data, 7); // augmentation data length
+        push_uleb128(data, 7); // augmentation data length
         data.push(PERSONALITY_ENC);
         at = Some(data.len() as u64);
         data.extend_from_slice(&0u32.to_le_bytes()); // personality pointer slot (relocated)
         data.push(PTR_ENC); // LSDA pointers
     } else {
-        uleb(data, 1); // augmentation data length
+        push_uleb128(data, 1); // augmentation data length
     }
     data.push(PTR_ENC); // FDE pointers
     data.push(DW_CFA_DEF_CFA);
     if x86 {
-        uleb(data, DW_X86_RSP as u64);
-        uleb(data, 8);
+        push_uleb128(data, DW_X86_RSP as u64);
+        push_uleb128(data, 8);
         cfa_offset(data, DW_X86_RA, 8);
     } else {
-        uleb(data, DW_SP as u64);
-        uleb(data, 0);
+        push_uleb128(data, DW_SP as u64);
+        push_uleb128(data, 0);
     }
-    pad8(data, start);
+    pad_to_8_bytes(data, start);
     let len = (data.len() - start - 4) as u32;
     data[start..start + 4].copy_from_slice(&len.to_le_bytes());
     at
@@ -619,10 +619,10 @@ fn eh_frame<'a>(
     x86: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
-    cie(&mut data, false, x86);
+    emit_cie(&mut data, false, x86);
     let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && matches!(cf.unwind, UnwindInfo::CompactUnwind(_));
     let lsda_cie = data.len();
-    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true, x86) } else { None };
+    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { emit_cie(&mut data, true, x86) } else { None };
 
     let mut tables = rustc_hash::FxHashMap::default();
     // (offset in .eh_frame, section the 32-bit pc-relative field points to)
@@ -661,7 +661,7 @@ fn eh_frame<'a>(
             data.push(0); // augmentation data length
         }
         data.extend_from_slice(&cfi);
-        pad8(&mut data, start);
+        pad_to_8_bytes(&mut data, start);
         let len = (data.len() - start - 4) as u32;
         data[start..start + 4].copy_from_slice(&len.to_le_bytes());
     }

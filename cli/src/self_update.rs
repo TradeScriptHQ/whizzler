@@ -244,11 +244,11 @@ fn latest_tag(repo: &str) -> Result<String, String> {
 }
 
 fn manifest_sha(json: &str) -> Option<String> {
-    Json::parse(json)?.str("git_sha").map(String::from)
+    Json::parse(json)?.get_str("git_sha").map(String::from)
 }
 
 fn manifest_toolchain(json: &str) -> Option<String> {
-    Json::parse(json)?.str("rustc_toolchain").map(str::trim).filter(|t| !t.is_empty()).map(String::from)
+    Json::parse(json)?.get_str("rustc_toolchain").map(str::trim).filter(|t| !t.is_empty()).map(String::from)
 }
 
 /// `owner/repo` with GitHub's name charset.
@@ -262,7 +262,7 @@ fn valid_toolchain(tc: &str) -> bool {
     !tc.is_empty() && !tc.starts_with('-') && tc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-pub fn cmd(args: &[String]) -> i32 {
+pub fn run(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(o) => o,
         Err(e) => {
@@ -273,7 +273,7 @@ pub fn cmd(args: &[String]) -> i32 {
             return if e.is_empty() { 0 } else { 2 };
         }
     };
-    match run(&opts) {
+    match execute(&opts) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("whizzler self-update: {e}");
@@ -282,7 +282,7 @@ pub fn cmd(args: &[String]) -> i32 {
     }
 }
 
-fn run(opts: &Options) -> Result<(), String> {
+fn execute(opts: &Options) -> Result<(), String> {
     let repo = std::env::var("WHIZZLER_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
     if !valid_repo(&repo) {
         return Err(format!("WHIZZLER_REPO must look like owner/repo, got {repo:?}"));

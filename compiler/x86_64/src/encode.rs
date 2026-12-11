@@ -32,7 +32,7 @@ impl Mem {
 }
 
 #[inline]
-fn put_opc(code: &mut Vec<u8>, opc: u32) {
+fn emit_opcode(code: &mut Vec<u8>, opc: u32) {
     if opc > 0xffff {
         code.push((opc >> 16) as u8);
     }
@@ -46,7 +46,7 @@ fn put_opc(code: &mut Vec<u8>, opc: u32) {
 /// mandatory/operand-size prefix (0 for none), `w` is REX.W. `byte` forces
 /// a REX prefix when an operand is one of spl/bpl/sil/dil: bit 0 says
 /// `reg` is a byte register, bit 1 says `rm` is.
-pub fn rr(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, rm: u8, byte: u8) {
+pub fn encode_rr(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, rm: u8, byte: u8) {
     if pfx != 0 {
         code.push(pfx);
     }
@@ -55,14 +55,14 @@ pub fn rr(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, rm: u8, byte:
     if rex != 0x40 || force {
         code.push(rex);
     }
-    put_opc(code, opc);
+    emit_opcode(code, opc);
     code.push(0xC0 | (reg & 7) << 3 | (rm & 7));
 }
 
 /// Register-memory form: ModRM.reg = `reg`, r/m = `m`. Returns the offset
 /// of the 32-bit displacement for RIP-relative operands (to be patched or
 /// relocated), 0 otherwise. `byte`: `reg` is a byte register.
-pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte: bool) -> usize {
+pub fn encode_rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte: bool) -> usize {
     if pfx != 0 {
         code.push(pfx);
     }
@@ -71,7 +71,7 @@ pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte:
     if rex != 0x40 || (byte && (4..8).contains(&reg)) {
         code.push(rex);
     }
-    put_opc(code, opc);
+    emit_opcode(code, opc);
     modrm_mem(code, reg, m)
 }
 
@@ -138,26 +138,26 @@ pub fn rm_index_only(code: &mut Vec<u8>, w: bool, opc: u32, reg: u8, index: u8, 
     if rex != 0x40 {
         code.push(rex);
     }
-    put_opc(code, opc);
+    emit_opcode(code, opc);
     code.push((reg & 7) << 3 | 4);
     code.push(shift << 6 | (index & 7) << 3 | 5);
     code.extend_from_slice(&disp.to_le_bytes());
 }
 
 #[inline]
-pub fn imm8(code: &mut Vec<u8>, v: i32) {
+pub fn emit_imm8(code: &mut Vec<u8>, v: i32) {
     code.push(v as u8);
 }
 #[inline]
-pub fn imm16(code: &mut Vec<u8>, v: i32) {
+pub fn emit_imm16(code: &mut Vec<u8>, v: i32) {
     code.extend_from_slice(&(v as u16).to_le_bytes());
 }
 #[inline]
-pub fn imm32(code: &mut Vec<u8>, v: i32) {
+pub fn emit_imm32(code: &mut Vec<u8>, v: i32) {
     code.extend_from_slice(&v.to_le_bytes());
 }
 #[inline]
-pub fn imm64(code: &mut Vec<u8>, v: u64) {
+pub fn emit_imm64(code: &mut Vec<u8>, v: u64) {
     code.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -168,5 +168,5 @@ pub fn op_plus_reg(code: &mut Vec<u8>, w: bool, opc: u32, reg: u8) {
     if rex != 0x40 {
         code.push(rex);
     }
-    put_opc(code, opc + (reg & 7) as u32);
+    emit_opcode(code, opc + (reg & 7) as u32);
 }

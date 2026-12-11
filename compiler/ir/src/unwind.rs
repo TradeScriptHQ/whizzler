@@ -175,7 +175,7 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
             converted.push(u);
             let lp = f.blocks[u.index()].insts.iter().copied().find(|&i| matches!(f.insts[i.index()], InstData::LandingPad));
             if let Some(lp) = lp {
-                let p = f.append_block_param(u, f.ptr_ty());
+                let p = f.append_block_param(u, f.pointer_type());
                 let r = f.first_result(lp);
                 f.replace_uses(r, p);
                 f.blocks[u.index()].insts.retain(|&i| i != lp);
@@ -187,7 +187,7 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         if !f.emit_order.is_empty() {
             f.emit_order.push(s);
         }
-        let lp = f.make_inst(InstData::LandingPad, &[f.ptr_ty()]);
+        let lp = f.make_inst(InstData::LandingPad, &[f.pointer_type()]);
         f.append_inst(s, lp);
         let mut args: Vec<Value> = f.list(unwind.args).to_vec();
         if exc_param[u.index()].is_some() {
@@ -216,7 +216,7 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
             if short.is_empty() {
                 continue;
             }
-            let ptr_ty = f.ptr_ty();
+            let ptr_ty = f.pointer_type();
             let z = f.make_inst(InstData::Iconst { ty: ptr_ty, imm: 0 }, &[ptr_ty]);
             let n = f.blocks[b.index()].insts.len();
             let at = if f.invoking_call(b).is_some() { n - 2 } else { n - 1 };

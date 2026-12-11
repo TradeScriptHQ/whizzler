@@ -491,7 +491,7 @@ pub fn sroa(f: &mut Function) -> bool {
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     let dom_ana = crate::util::analyses_dom(f);
-    ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
+    ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dom_tree(), &regions);
     kept_derived = an.derived;
     if kept_derived.capacity() <= (1 << 16) {
         let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
@@ -621,11 +621,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                         if ty == Type::I8 {
                                             byte
                                         } else {
-                                            let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
+                                            let (ei, ev) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
                                             out.push(ei);
                                             let (ci, cv) = make_const(f, ty, splat(ty.bytes())).unwrap();
                                             out.push(ci);
-                                            let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [ev, cv] }, ty);
+                                            let (mi, mv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Imul, args: [ev, cv] }, ty);
                                             out.push(mi);
                                             mv
                                         }
@@ -640,7 +640,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             let flags_of = |ty: Type| if ty == Type::V128 { MemFlags::NOTRAP } else { fl };
                             let mut vals = Vec::with_capacity(chunks.len());
                             for &(off, ty) in &chunks {
-                                let (li, lv) = make1(f, InstData::Load { ty, flags: flags_of(ty), addr: src, offset: off as i32 }, ty);
+                                let (li, lv) = make_single_result_inst(f, InstData::Load { ty, flags: flags_of(ty), addr: src, offset: off as i32 }, ty);
                                 out.push(li);
                                 vals.push(lv);
                             }
@@ -925,7 +925,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             && su.accesses.iter().all(|a| a.store)
         {
             let analysis = loops.get_or_insert_with(|| crate::util::analyses_loops(f));
-            if su.accesses.iter().all(|a| analysis.li().block_loop[a.block.index()].is_none()) {
+            if su.accesses.iter().all(|a| analysis.loop_info().block_loop[a.block.index()].is_none()) {
                 continue;
             }
         }
@@ -1122,7 +1122,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 // No vector constants in the IR: bitcast an i128 zero.
                 let (i, z) = make_const(f, Type::I128, 0).unwrap();
                 entry_prefix.push(i);
-                let (bi, bz) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: z }, ty);
+                let (bi, bz) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: z }, ty);
                 entry_prefix.push(bi);
                 bz
             } else {
@@ -1382,8 +1382,8 @@ fn append_store_backs(f: &mut Function, b: Block, fields: &[FieldBack]) {
         let a = match addr {
             Some((s0, a)) if s0 == slot => a,
             _ => {
-                let ptr_ty = f.ptr_ty();
-                let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
+                let ptr_ty = f.pointer_type();
+                let (ai, a) = make_single_result_inst(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                 f.append_inst(b, ai);
                 addr = Some((slot, a));
                 a
@@ -1480,7 +1480,7 @@ fn insert_store_backs(f: &mut Function, mut todo: Vec<StoreBack>) {
 }
 
 fn push1(f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type) -> Value {
-    let (i, v) = make1(f, d, ty);
+    let (i, v) = make_single_result_inst(f, d, ty);
     out.push(i);
     v
 }

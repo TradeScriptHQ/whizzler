@@ -55,7 +55,7 @@ pub fn propagate_constant_args(m: &mut Module) -> usize {
 /// (Every use of an address counts as a replaced parameter.)
 pub(crate) fn propagate_constant_args_marked(m: &mut Module, touched: &mut whizzler_ir::BitSet, ints: bool, syms: bool, direct: &mut Vec<(FuncId, FuncId)>) -> usize {
     let nf = m.decls.funcs.len();
-    let ptr_ty = m.decls.ptr_ty();
+    let ptr_ty = m.decls.pointer_type();
     m.bodies.resize_with(nf, || None);
     let mut cand: Vec<Option<Vec<Arg>>> = (0..nf)
         .map(|i| {
@@ -241,7 +241,7 @@ type Returned = SmallVec<[Option<(Symbol, i32)>; 2]>;
 /// other definition can take their place). Empty when there is none.
 fn returned_symbols(m: &Module) -> Vec<Returned> {
     let nf = m.decls.funcs.len();
-    let ptr_ty = m.decls.ptr_ty();
+    let ptr_ty = m.decls.pointer_type();
     let mut st: Vec<Option<SmallVec<[Arg; 2]>>> = (0..nf)
         .map(|i| {
             let d = &m.decls.funcs[i];
@@ -337,7 +337,7 @@ fn use_symbols(body: &mut Function, decls: &ModuleDecls, known: &FxHashMap<Value
             let inst = body.blocks[b.index()].insts[k];
             k += 1;
             let addr = |body: &mut Function, k: &mut usize, (sym, offset): (Symbol, i32)| {
-                let ty = body.ptr_ty();
+                let ty = body.pointer_type();
                 let i: Inst = body.make_inst(InstData::SymbolAddr { sym, offset }, &[ty]);
                 body.blocks[b.index()].insts.insert(*k - 1, i);
                 *k += 1;

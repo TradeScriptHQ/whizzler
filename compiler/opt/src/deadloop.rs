@@ -81,7 +81,7 @@ fn body_is_acyclic(f: &Function, header: Block, blocks: &[Block], in_loop: &BitS
 
 fn remove_one(f: &mut Function) -> bool {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, dt, li) = (&ana.cfg, ana.dom_tree(), ana.loop_info());
     'loops: for l in li.loops.iter().rev() {
         let h = l.header;
         let mut in_loop = BitSet::new(f.blocks.len());
@@ -110,7 +110,7 @@ fn remove_one(f: &mut Function) -> bool {
                     InstData::Trap { .. } => false,
                     // a division cannot trap: not by 0, and a signed one not by -1 (MIN / -1 overflows)
                     InstData::Binary { op: op @ (BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem), args: [_, y] } => {
-                        iconst_of(f, *y).is_some_and(|(ty, c)| c != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, c) != -1))
+                        iconst_of(f, *y).is_some_and(|(ty, c)| c != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sign_extend(ty, c) != -1))
                     }
                     d if d.is_terminator() => true,
                     d => !d.writes_memory() && !d.is_call() && !d.reads_memory(),
@@ -263,9 +263,9 @@ fn remove_one(f: &mut Function) -> bool {
                     IntCC::Ult | IntCC::Slt => step == 1,
                     IntCC::Ugt | IntCC::Sgt => step == umax,
                     IntCC::Ule => step == 1 && iconst_of(f, bound).is_some_and(|(_, c)| mask(ty, c) < umax),
-                    IntCC::Sle => step == 1 && iconst_of(f, bound).is_some_and(|(_, c)| sext(ty, c) < smax),
+                    IntCC::Sle => step == 1 && iconst_of(f, bound).is_some_and(|(_, c)| sign_extend(ty, c) < smax),
                     IntCC::Uge => step == umax && iconst_of(f, bound).is_some_and(|(_, c)| mask(ty, c) > 0),
-                    IntCC::Sge => step == umax && iconst_of(f, bound).is_some_and(|(_, c)| sext(ty, c) > smin),
+                    IntCC::Sge => step == umax && iconst_of(f, bound).is_some_and(|(_, c)| sign_extend(ty, c) > smin),
                     IntCC::Eq => false,
                 }
             })

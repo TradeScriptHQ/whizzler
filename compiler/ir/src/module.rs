@@ -450,7 +450,7 @@ pub const HOME_SHARED: u32 = u32::MAX - 1;
 
 impl ModuleDecls {
     #[inline]
-    pub fn ptr_ty(&self) -> Type {
+    pub fn pointer_type(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
     }
 

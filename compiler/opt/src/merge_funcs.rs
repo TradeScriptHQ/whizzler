@@ -583,7 +583,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         // Reserve callee parameters first to match the thunk argument order.
         let mut indirect = Vec::new();
         for slots in &call_slots {
-            let ptr_ty = body.ptr_ty();
+            let ptr_ty = body.pointer_type();
             let p = body.append_block_param(entry, ptr_ty);
             body.sig.params.push(AbiParam::new(ptr_ty));
             let target_sig = m.decls.func(rep_sk.calls[slots[0]].1).sig.clone();
@@ -644,7 +644,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
-            let ptr_ty = thunk.ptr_ty();
+            let ptr_ty = thunk.pointer_type();
             for slots in &call_slots {
                 let target = sk.calls[slots[0]].1;
                 let p = thunk.make_inst(InstData::SymbolAddr { sym: Symbol::Func(target), offset: 0 }, &[ptr_ty]);
@@ -692,7 +692,7 @@ fn variant_slot(d: InstData) -> bool {
 /// Blank `d`'s value operands and remap block targets to layout indices so
 /// two functions with identical non-constant skeletons compare equal even when
 /// CSE merged equal constants in one of them.
-fn skel_op(f: &Function, i: Inst, block_idx: &[u32], blank_calls: Option<&ModuleDecls>) -> InstData {
+fn canonicalize_skeleton_inst(f: &Function, i: Inst, block_idx: &[u32], blank_calls: Option<&ModuleDecls>) -> InstData {
     let mut d = *f.inst(i);
     let z = Value::new(0);
     let blank_list = |l: ValueList| ValueList { start: 0, len: l.len };
@@ -824,7 +824,7 @@ impl Skeleton {
         let mut consts = Vec::new();
         let mut calls = Vec::new();
         for (si, &i) in insts.iter().enumerate() {
-            let op = skel_op(f, i, &block_idx, blank_calls);
+            let op = canonicalize_skeleton_inst(f, i, &block_idx, blank_calls);
             let rtys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             match *f.inst(i) {
                 InstData::Call { callee, .. } => {

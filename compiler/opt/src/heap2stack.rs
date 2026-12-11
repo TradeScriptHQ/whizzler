@@ -86,7 +86,7 @@ fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
     sc.users.head.clear();
     sc.users.head.resize(f.values.len(), usize::MAX);
     sc.users.entries.clear();
-    let ptr_ty = f.ptr_ty();
+    let ptr_ty = f.pointer_type();
     macro_rules! record {
         ($b:expr, $i:expr, $v:expr) => {{
             let raw = $v;
@@ -475,7 +475,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
             .then(|| f.block_insts(gb)[at - 1])
             .filter(|&x| matches!(*f.inst(x), InstData::Call { callee, args } if f.list(args).is_empty() && callee_is(decls, callee, "__rust_no_alloc_shim_is_unstable_v2")));
         let (ni, nv) = match slot {
-            Some(slot) => make1(f, InstData::StackAddr { slot, offset: 0 }, ty),
+            Some(slot) => make_single_result_inst(f, InstData::StackAddr { slot, offset: 0 }, ty),
             None => {
                 let Some(c) = make_const(f, ty, galign.filter(|&a| a != 0).unwrap_or(1)) else { return false };
                 c
@@ -489,7 +489,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     if let Some(slot) = slot {
         // The params are the slot too (at their offset).
         for &(pv, pb) in &params {
-            let (ni, nv) = make1(f, InstData::StackAddr { slot, offset: set[&pv] as i32 }, ty);
+            let (ni, nv) = make_single_result_inst(f, InstData::StackAddr { slot, offset: set[&pv] as i32 }, ty);
             f.blocks[pb.index()].insts.insert(0, ni);
             f.replace_uses(pv, nv);
         }

@@ -165,7 +165,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let InstData::MemOp { kind: kind @ (MemOpKind::Copy | MemOpKind::Move), args: [dst, src, len] } = *f.inst(i) else {
                 return None;
             };
-            if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != f.ptr_ty() {
+            if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != f.pointer_type() {
                 return None;
             }
             if !is_coarse(f, len) {
@@ -228,12 +228,12 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     // Derive the other end of the shift from its source. Only the
     // library path needs addresses and sizes as separate values.
     let delta = shift.displacement;
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     let (ki, off) = make_const(f, pty, delta as i64 as u64 as u128).unwrap();
     f.append_inst(fallback, ki);
-    let (ai, dest) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, off] }, pty);
+    let (ai, dest) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, off] }, pty);
     f.append_inst(fallback, ai);
-    let (li, new_len) = make1(f, *f.value_inst_data(len).unwrap(), pty);
+    let (li, new_len) = make_single_result_inst(f, *f.value_inst_data(len).unwrap(), pty);
     f.append_inst(fallback, li);
     f.insts[move_inst.index()] = InstData::MemOp { kind: MemOpKind::Move, args: [dest, src, new_len] };
     f.append_inst(fallback, move_inst);
@@ -241,7 +241,7 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     let origin = if delta > 0 {
         src
     } else {
-        let (i, end) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, len] }, pty);
+        let (i, end) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, len] }, pty);
         f.append_inst(b, i);
         end
     };
@@ -259,7 +259,7 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
         let chunk = if f.ptr_32 { 8 } else { 16 };
         for offset in (start..end).step_by(chunk) {
             let ty = if end - offset < 16 || f.ptr_32 { Type::I64 } else { Type::V128 };
-            let (i, value) = make1(f, InstData::Load { ty, flags: MemFlags::default(), addr: origin, offset }, ty);
+            let (i, value) = make_single_result_inst(f, InstData::Load { ty, flags: MemFlags::default(), addr: origin, offset }, ty);
             f.append_inst(fast, i);
             loads.push((value, offset));
         }
@@ -292,11 +292,11 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64, nonempty:
     f.emit_order.clear();
 
     let ins = |f: &mut Function, blk: Block, d: InstData, ty: Type| -> Value {
-        let (i, v) = make1(f, d, ty);
+        let (i, v) = make_single_result_inst(f, d, ty);
         f.append_inst(blk, i);
         v
     };
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     let konst = |f: &mut Function, blk: Block, k: i64| ins(f, blk, InstData::Iconst { ty: pty, imm: k }, pty);
     let term = |f: &mut Function, blk: Block, d: InstData| {
         let i = f.make_inst(d, &[]);

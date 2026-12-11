@@ -37,41 +37,41 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
-    fn konst(&mut self, ty: Type, bits: u128) -> Option<Value> {
+    fn const_value(&mut self, ty: Type, bits: u128) -> Option<Value> {
         let (i, v) = make_const(self.f, ty, bits)?;
         self.out.push(i);
         Some(v)
     }
-    fn vkonst(&mut self, bits: u128) -> Value {
+    fn emit_vconst(&mut self, bits: u128) -> Value {
         let (i, v) = make_vconst(self.f, bits);
         self.out.push(i);
         v
     }
-    fn vc(&self, v: Value) -> Option<u128> {
+    fn vconst_bits(&self, v: Value) -> Option<u128> {
         vconst_of(self.f, v)
     }
-    fn ins(&mut self, d: InstData, ty: Type) -> Value {
-        let (i, v) = make1(self.f, d, ty);
+    fn emit_value(&mut self, d: InstData, ty: Type) -> Value {
+        let (i, v) = make_single_result_inst(self.f, d, ty);
         count_new_uses(self.f, self.uses, i);
         self.out.push(i);
         v
     }
-    fn bin(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {
+    fn emit_binary(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {
         let ty = self.f.value_type(a);
-        self.ins(InstData::Binary { op, args: [a, b] }, ty)
+        self.emit_value(InstData::Binary { op, args: [a, b] }, ty)
     }
-    fn bin_imm(&mut self, op: BinaryOp, a: Value, imm: u128) -> Option<Value> {
+    fn emit_binary_imm(&mut self, op: BinaryOp, a: Value, imm: u128) -> Option<Value> {
         let ty = self.f.value_type(a);
-        let c = self.konst(ty, mask(ty, imm))?;
-        Some(self.bin(op, a, c))
+        let c = self.const_value(ty, mask(ty, imm))?;
+        Some(self.emit_binary(op, a, c))
     }
-    fn ty(&self, v: Value) -> Type {
+    fn value_type(&self, v: Value) -> Type {
         self.f.value_type(v)
     }
-    fn ic(&self, v: Value) -> Option<u128> {
+    fn iconst_bits(&self, v: Value) -> Option<u128> {
         iconst_of(self.f, v).map(|(_, b)| b)
     }
-    fn def(&self, v: Value) -> Option<InstData> {
+    fn value_def_data(&self, v: Value) -> Option<InstData> {
         self.f.value_inst_data(v).copied()
     }
     fn single_use(&self, v: Value) -> bool {
@@ -465,7 +465,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
 const ORD_PARAM_TESTS: usize = 2;
 
 /// A block param that only receives three-way comparisons (`Ordering`s,
-/// see [`ord3`]) or constants, and is only tested against constants
+/// see [`match_three_way_cmp`]) or constants, and is only tested against constants
 /// (`icmp cc p, k` on either side, or `brif p`): each test moves to the
 /// incoming edges, where it is a compare of that edge's operands or a
 /// constant, and the param goes away.
@@ -487,9 +487,9 @@ const ORD_PARAM_TESTS: usize = 2;
 /// `jump_thread`'s `sink_ord_compares` only takes a param with one use.
 fn fold_ord_params(f: &mut Function) -> bool {
     let entry = f.entry_block();
-    // Fast pre-check: an ord3 param requires at least one non-entry block
+    // Fast pre-check: an match_three_way_cmp param requires at least one non-entry block
     // with an integer param AND at least one incoming edge arg that is an
-    // ord3 expression. This avoids building `incoming_edges` on >99% of functions.
+    // match_three_way_cmp expression. This avoids building `incoming_edges` on >99% of functions.
     if !f.layout.iter().any(|&b| Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p).is_int())) {
         return false;
     }
@@ -501,7 +501,7 @@ fn fold_ord_params(f: &mut Function) -> bool {
                 return;
             }
             for &a in f.list(bc.args) {
-                if ord3(f, a, 0).is_some() {
+                if match_three_way_cmp(f, a, 0).is_some() {
                     has_ord_edge = true;
                     return;
                 }
@@ -572,7 +572,7 @@ fn find_ord_param(f: &Function, entry: Option<Block>, incoming: &mut Option<Inco
                 if iconst_of(f, a).is_some() {
                     return true;
                 }
-                let is_ord = ord3(f, a, 0).is_some();
+                let is_ord = match_three_way_cmp(f, a, 0).is_some();
                 ord |= is_ord;
                 is_ord
             });
@@ -697,7 +697,7 @@ fn apply_ord_param(f: &mut Function, found: OrdParam, edges: &[(Inst, u32)]) {
             }
             let (i, v) = match o[ei] {
                 Ok(c) => make_const(f, Type::I8, c as u128).unwrap(),
-                Err(d) => make1(f, d, Type::I8),
+                Err(d) => make_single_result_inst(f, d, Type::I8),
             };
             insts.push(i);
             vals.push(v);
@@ -772,11 +772,11 @@ fn simplify_remainder_tests(f: &mut Function) -> bool {
                 && let Some((ty, k)) = iconst_of(f, d)
                 && ty.bits() <= 64
             {
-                let divisor = if op == BinaryOp::Srem { sext(ty, k).unsigned_abs() } else { k };
+                let divisor = if op == BinaryOp::Srem { sign_extend(ty, k).unsigned_abs() } else { k };
                 if divisor.is_power_of_two()
                     && let Some((ki, kv)) = make_const(f, ty, divisor - 1)
                 {
-                    let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
+                    let (mi, mv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
                     f.blocks[b.index()].insts.splice(idx..idx, [ki, mi]);
                     match &mut f.insts[i.index()] {
                         InstData::Icmp { args, .. } => {
@@ -929,10 +929,10 @@ fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value
     if depth > 8 || !c.f.value_type(v).is_int() {
         return None;
     }
-    let d = c.def(v)?;
+    let d = c.value_def_data(v)?;
     // An operand that leaves the wanted bits as they are: no new node.
     if let InstData::Binary { op: op @ (BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Band), args: [x, y] } = d
-        && let Some(k) = c.ic(y)
+        && let Some(k) = c.iconst_bits(y)
     {
         let skip = match op {
             BinaryOp::Band => k & want == want,
@@ -959,11 +959,11 @@ fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value
             if nx.is_none() && ny.is_none() {
                 return None;
             }
-            Some(c.bin(op, x_after, ny.unwrap_or(y)))
+            Some(c.emit_binary(op, x_after, ny.unwrap_or(y)))
         }
         InstData::Unary { op: UnaryOp::Bnot, ty, arg } => {
             let n = narrow_demanded(c, arg, want, depth + 1)?;
-            Some(c.ins(InstData::Unary { op: UnaryOp::Bnot, ty, arg: n }, ty))
+            Some(c.emit_value(InstData::Unary { op: UnaryOp::Bnot, ty, arg: n }, ty))
         }
         _ => None,
     }
@@ -1087,7 +1087,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         InstData::Icmp { cc, args } => simplify_icmp(c, cc, args),
         InstData::Fcmp { cc, args: [a, b] } => {
             if let (Some((ty, x)), Some((_, y))) = (const_of(c.f, a), const_of(c.f, b))
-                && let Some(v) = c.konst(Type::I8, fold::fcmp(cc, ty, x, y) as u128)
+                && let Some(v) = c.const_value(Type::I8, fold::fcmp(cc, ty, x, y) as u128)
             {
                 return Act::Replace(v);
             }
@@ -1124,7 +1124,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Act::Keep
         }
         InstData::CallIndirect { sig, callee, args } => {
-            if let Some(InstData::SymbolAddr { sym: Symbol::Func(fid), offset: 0 }) = c.def(callee)
+            if let Some(InstData::SymbolAddr { sym: Symbol::Func(fid), offset: 0 }) = c.value_def_data(callee)
                 && fid.index() < c.decls.funcs.len()
                 && c.decls.func(fid).sig == c.f.sigs[sig.index()]
             {
@@ -1133,7 +1133,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Act::Keep
         }
         InstData::Call { callee, args } => simplify_call(c, inst, callee, args),
-        InstData::MemOp { kind, args: [dst, src, len] } => match c.ic(len) {
+        InstData::MemOp { kind, args: [dst, src, len] } => match c.iconst_bits(len) {
             Some(0) => Act::Delete,
             Some(n) if n <= MAX_MEMOP_INLINE => {
                 if expand_memop(c, kind, dst, src, n as u64) { Act::Delete } else { Act::Keep }
@@ -1141,23 +1141,23 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             _ => Act::Keep,
         },
         InstData::Brif { cond, then_dest, else_dest } => {
-            if let Some(cv) = c.ic(cond) {
+            if let Some(cv) = c.iconst_bits(cond) {
                 return Act::Rewrite(InstData::Jump { dest: if cv != 0 { then_dest } else { else_dest } });
             }
             if known_nonzero(c.f, c.decls, cond) {
                 return Act::Rewrite(InstData::Jump { dest: then_dest });
             }
             // brif on an Ordering: x != y.
-            if let Some((x, y, _, vals)) = ord3(c.f, cond, 0)
+            if let Some((x, y, _, vals)) = match_three_way_cmp(c.f, cond, 0)
                 && vals[1] == 0
                 && vals[0] != 0
                 && vals[2] != 0
             {
-                let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
+                let ne = c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
                 return Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest });
             }
-            match c.def(cond) {
-                Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
+            match c.value_def_data(cond) {
+                Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.iconst_bits(y) == Some(0) => {
                     let (t, e) = if cc == IntCC::Ne { (then_dest, else_dest) } else { (else_dest, then_dest) };
                     Act::Rewrite(InstData::Brif { cond: x, then_dest: t, else_dest: e })
                 }
@@ -1167,7 +1167,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                 Some(InstData::Select { cond: sc, args: [x, y] }) => {
                     // Truthiness of each arm: constants, or provably nonzero
                     // (e.g. `Option<&T>` = select(done, null, nonnull(p))).
-                    let truth = |c: &Cx, v: Value, on_true: bool| match c.ic(v) {
+                    let truth = |c: &Cx, v: Value, on_true: bool| match c.iconst_bits(v) {
                         Some(k) => Some(k != 0),
                         None => (known_nonzero(c.f, c.decls, v) || compare_at(c.f, sc, v, 0) == Some(!on_true)).then_some(true),
                     };
@@ -1205,7 +1205,7 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
             const_of(c.f, a).is_some() || matches!(c.f.value_inst_data(a), Some(InstData::SymbolAddr { .. }))
         });
         if known && c.f.num_results(inst) == 1 {
-            return c.konst(Type::I8, 1).map_or(Act::Keep, Act::Replace);
+            return c.const_value(Type::I8, 1).map_or(Act::Keep, Act::Replace);
         }
         return Act::Keep;
     }
@@ -1215,14 +1215,14 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
         return Act::Keep;
     }
     let &[a, b, len] = c.f.list(args) else { return Act::Keep };
-    let Some(n) = c.ic(len) else { return Act::Keep };
+    let Some(n) = c.iconst_bits(len) else { return Act::Keep };
     if n > MAX_MEMCMP_INLINE {
         return Act::Keep;
     }
     let r = c.f.first_result(inst);
-    let rty = c.ty(r);
+    let rty = c.value_type(r);
     if n == 0 {
-        return c.konst(rty, 0).map_or(Act::Keep, Act::Replace);
+        return c.const_value(rty, 0).map_or(Act::Keep, Act::Replace);
     }
     // memcmp's sign carries the ordering: only expand when every use asks
     // for (in)equality.
@@ -1240,17 +1240,17 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     let fl = MemFlags::default();
     let mut acc = None;
     for off in offs {
-        let la = c.ins(InstData::Load { ty, flags: fl, addr: a, offset: off }, ty);
-        let lb = c.ins(InstData::Load { ty, flags: fl, addr: b, offset: off }, ty);
-        let x = c.bin(BinaryOp::Bxor, la, lb);
+        let la = c.emit_value(InstData::Load { ty, flags: fl, addr: a, offset: off }, ty);
+        let lb = c.emit_value(InstData::Load { ty, flags: fl, addr: b, offset: off }, ty);
+        let x = c.emit_binary(BinaryOp::Bxor, la, lb);
         acc = Some(match acc {
             None => x,
-            Some(p) => c.bin(BinaryOp::Bor, p, x),
+            Some(p) => c.emit_binary(BinaryOp::Bor, p, x),
         });
     }
-    let zero = c.konst(ty, 0).unwrap();
-    let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [acc.unwrap(), zero] }, Type::I8);
-    let v = if rty == Type::I8 { ne } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: ne }, rty) };
+    let zero = c.const_value(ty, 0).unwrap();
+    let ne = c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [acc.unwrap(), zero] }, Type::I8);
+    let v = if rty == Type::I8 { ne } else { c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: ne }, rty) };
     Act::Replace(v)
 }
 
@@ -1263,7 +1263,7 @@ const MAX_MEMCMP_ORDER_INLINE: u128 = 16;
 /// branch: each run is read as one or two big-endian integers (the second
 /// may overlap the first: the bytes they share are equal when it decides),
 /// and the first pair that differs is compared, as `(x > y) - (x < y)`
-/// (which [`ord3`] recognizes in the tests of the result).
+/// (which [`match_three_way_cmp`] recognizes in the tests of the result).
 fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
     if !rty.is_int() || rty.bits() < 8 {
         return Act::Keep;
@@ -1278,21 +1278,21 @@ fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
     let ty = Type::int(size * 8).unwrap();
     let fl = MemFlags::default();
     let be = |c: &mut Cx, p: Value, off: i32| {
-        let l = c.ins(InstData::Load { ty, flags: fl, addr: p, offset: off }, ty);
-        if size == 1 { l } else { c.ins(InstData::Unary { op: UnaryOp::Bswap, ty, arg: l }, ty) }
+        let l = c.emit_value(InstData::Load { ty, flags: fl, addr: p, offset: off }, ty);
+        if size == 1 { l } else { c.emit_value(InstData::Unary { op: UnaryOp::Bswap, ty, arg: l }, ty) }
     };
     let (mut x, mut y) = (be(c, a, offs[0]), be(c, b, offs[0]));
     if let Some(&off) = offs.get(1) {
         let (x1, y1) = (be(c, a, off), be(c, b, off));
-        let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
-        x = c.ins(InstData::Select { cond: ne, args: [x, x1] }, ty);
-        y = c.ins(InstData::Select { cond: ne, args: [y, y1] }, ty);
+        let ne = c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
+        x = c.emit_value(InstData::Select { cond: ne, args: [x, x1] }, ty);
+        y = c.emit_value(InstData::Select { cond: ne, args: [y, y1] }, ty);
     }
-    let gt = c.ins(InstData::Icmp { cc: IntCC::Ugt, args: [x, y] }, Type::I8);
-    let lt = c.ins(InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
-    let ext = |c: &mut Cx, v: Value| if rty == Type::I8 { v } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: v }, rty) };
+    let gt = c.emit_value(InstData::Icmp { cc: IntCC::Ugt, args: [x, y] }, Type::I8);
+    let lt = c.emit_value(InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
+    let ext = |c: &mut Cx, v: Value| if rty == Type::I8 { v } else { c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: v }, rty) };
     let (gt, lt) = (ext(c, gt), ext(c, lt));
-    Act::Replace(c.bin(BinaryOp::Isub, gt, lt))
+    Act::Replace(c.emit_binary(BinaryOp::Isub, gt, lt))
 }
 
 /// Filters `memcmp` calls (collected during the use-count pass) to those whose
@@ -1346,16 +1346,16 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
     match kind {
         MemOpKind::Set => {
             let byte = src;
-            let kb = c.ic(byte);
+            let kb = c.iconst_bits(byte);
             for &(off, ty) in &chunks {
                 let splat = (0..ty.bytes()).fold(0u128, |acc, _| (acc << 8) | 1);
                 let v = match kb {
-                    Some(k) => c.konst(ty, splat * k).unwrap(),
+                    Some(k) => c.const_value(ty, splat * k).unwrap(),
                     None if ty == Type::I8 => byte,
                     None => {
-                        let e = c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
-                        let m = c.konst(ty, splat).unwrap();
-                        c.bin(BinaryOp::Imul, e, m)
+                        let e = c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
+                        let m = c.const_value(ty, splat).unwrap();
+                        c.emit_binary(BinaryOp::Imul, e, m)
                     }
                 };
                 let si = c.f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off }, &[]);
@@ -1365,7 +1365,7 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
         MemOpKind::Copy | MemOpKind::Move => {
             let mut vals: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
             for &(off, ty) in &chunks {
-                vals.push(c.ins(InstData::Load { ty, flags: fl, addr: src, offset: off }, ty));
+                vals.push(c.emit_value(InstData::Load { ty, flags: fl, addr: src, offset: off }, ty));
             }
             for (&(off, _), &v) in chunks.iter().zip(&vals) {
                 let si = c.f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off }, &[]);
@@ -1382,9 +1382,9 @@ fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Val
     let (base, off) = crate::alias::decompose(c.f, addr, offset as i64);
     let crate::alias::Base::Sym(Symbol::Data(d)) = base else { return None };
     match crate::devirt::read_slot(c.decls, c.f.ptr_32, d, off, ty)? {
-        crate::devirt::Slot::Addr(sym, offset) => Some(c.ins(InstData::SymbolAddr { sym, offset }, ty)),
-        crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits)),
-        crate::devirt::Slot::Bits(bits) => c.konst(ty, bits),
+        crate::devirt::Slot::Addr(sym, offset) => Some(c.emit_value(InstData::SymbolAddr { sym, offset }, ty)),
+        crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.emit_vconst(bits)),
+        crate::devirt::Slot::Bits(bits) => c.const_value(ty, bits),
     }
 }
 
@@ -1422,8 +1422,8 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
         let t = &c.f.switches[table.index()];
         t.cases.iter().find(|(v, _)| *v as u128 == k).map_or(t.default, |(_, bc)| *bc)
     };
-    if let Some(InstData::Select { cond, args: [x, y] }) = c.def(arg)
-        && let (Some(kx), Some(ky)) = (c.ic(x), c.ic(y))
+    if let Some(InstData::Select { cond, args: [x, y] }) = c.value_def_data(arg)
+        && let (Some(kx), Some(ky)) = (c.iconst_bits(x), c.iconst_bits(y))
     {
         let (t, e) = (dest_for(c, kx), dest_for(c, ky));
         return Act::Rewrite(InstData::Brif { cond, then_dest: t, else_dest: e });
@@ -1435,8 +1435,8 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
         let (t, e) = (dest_for(c, 1), dest_for(c, 0));
         return Act::Rewrite(InstData::Brif { cond: arg, then_dest: t, else_dest: e });
     }
-    if let Some(InstData::Unary { op: UnaryOp::Uext, arg: y, .. }) = c.def(arg) {
-        let m = mask(c.ty(y), u128::MAX);
+    if let Some(InstData::Unary { op: UnaryOp::Uext, arg: y, .. }) = c.value_def_data(arg) {
+        let m = mask(c.value_type(y), u128::MAX);
         c.f.switches[table.index()].cases.retain(|(v, _)| (*v as u128) <= m);
         return Act::Rewrite(InstData::Switch { arg: y, table });
     }
@@ -1453,12 +1453,12 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
 /// held (`sort` at `-Oz`: 4% more instructions executed).
 fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     // Memory accesses don't need the non-null fact: look through it.
-    if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = c.def(addr) {
+    if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = c.value_def_data(addr) {
         return Some(fold_addr(c, arg, offset).unwrap_or((arg, offset)));
     }
     if !c.f.ptr_32
-        && let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = c.def(addr)
-        && let Some(k) = c.ic(y)
+        && let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = c.value_def_data(addr)
+        && let Some(k) = c.iconst_bits(y)
     {
         let o = (offset as i64).checked_add(k as u64 as i64)?;
         let o = i32::try_from(o).ok()?;
@@ -1469,41 +1469,41 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
 
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
-    let from = c.ty(arg);
+    let from = c.value_type(arg);
     if op == NonNull && known_nonzero(c.f, c.decls, arg) {
         return Act::Replace(arg);
     }
     if let Some((_, x)) = const_of(c.f, arg) {
         if let Some(r) = fold::unary(op, from, ty, x)
-            && let Some(v) = c.konst(ty, r)
+            && let Some(v) = c.const_value(ty, r)
         {
             return Act::Replace(v);
         }
         return Act::Keep;
     }
-    let Some(inner) = c.def(arg) else { return Act::Keep };
+    let Some(inner) = c.value_def_data(arg) else { return Act::Keep };
     match (op, inner) {
         (Ineg, InstData::Unary { op: Ineg, arg: y, .. })
         | (Bnot, InstData::Unary { op: Bnot, arg: y, .. })
         | (Fneg, InstData::Unary { op: Fneg, arg: y, .. }) => Act::Replace(y),
         // `-(x >>_u (w - 1))` broadcasts the sign bit (`x >>_s (w - 1)`).
         (Ineg, InstData::Binary { op: BinaryOp::Ushr, args: [x, k] })
-            if ty.is_int() && c.ic(k) == Some((ty.bits() - 1) as u128) =>
+            if ty.is_int() && c.iconst_bits(k) == Some((ty.bits() - 1) as u128) =>
         {
             Act::Rewrite(InstData::Binary { op: BinaryOp::Sshr, args: [x, k] })
         }
-        (Bitcast, InstData::Unary { op: Bitcast, arg: y, .. }) if c.ty(y) == ty => Act::Replace(y),
+        (Bitcast, InstData::Unary { op: Bitcast, arg: y, .. }) if c.value_type(y) == ty => Act::Replace(y),
         (Uext, InstData::Unary { op: Uext, arg: y, .. }) | (Sext, InstData::Unary { op: Uext, arg: y, .. }) => {
             Act::Rewrite(InstData::Unary { op: Uext, ty, arg: y })
         }
         (Sext, InstData::Unary { op: Sext, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y }),
         // Narrowed and widened again, and it fitted all along (a state id
         // taken out of a transition word: `(t >> 43) as u32 as usize`).
-        (Uext, InstData::Unary { op: Trunc, arg: y, .. }) if c.ty(y) == ty && umax_of(c.f, y, 0) <= mask(from, u128::MAX) => {
+        (Uext, InstData::Unary { op: Trunc, arg: y, .. }) if c.value_type(y) == ty && umax_of(c.f, y, 0) <= mask(from, u128::MAX) => {
             Act::Replace(y)
         }
         (Trunc, InstData::Unary { op: iop @ (Uext | Sext), arg: y, .. }) => {
-            let yt = c.ty(y);
+            let yt = c.value_type(y);
             if yt == ty {
                 Act::Replace(y)
             } else if yt.bits() > ty.bits() {
@@ -1514,23 +1514,23 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         }
         (Trunc, InstData::Unary { op: Trunc, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
         (Trunc, InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), args: [a, b] })
-            if let Some(InstData::Unary { op: Uext | Sext, arg: x, .. }) = c.def(a)
-                && let Some(InstData::Unary { op: Uext | Sext, arg: y, .. }) = c.def(b)
-                && c.ty(x) == ty && c.ty(y) == ty =>
+            if let Some(InstData::Unary { op: Uext | Sext, arg: x, .. }) = c.value_def_data(a)
+                && let Some(InstData::Unary { op: Uext | Sext, arg: y, .. }) = c.value_def_data(b)
+                && c.value_type(x) == ty && c.value_type(y) == ty =>
         {
             Act::Rewrite(InstData::Binary { op, args: [x, y] })
         }
         // The high part: trunc ((x | y << k) >> k) is trunc y when x fits
         // in k bits and the result in the bits left.
         (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) => {
-            if let Some(k) = c.ic(k)
+            if let Some(k) = c.iconst_bits(k)
                 && k < from.bits() as u128
                 && ty.bits() as u128 <= from.bits() as u128 - k
-                && let Some(InstData::Binary { op: BinaryOp::Bor, args: [p, q] }) = c.def(w)
+                && let Some(InstData::Binary { op: BinaryOp::Bor, args: [p, q] }) = c.value_def_data(w)
             {
                 for (x, y) in [(p, q), (q, p)] {
-                    if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [hi, k2] }) = c.def(y)
-                        && c.ic(k2) == Some(k)
+                    if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [hi, k2] }) = c.value_def_data(y)
+                        && c.iconst_bits(k2) == Some(k)
                         && umax_of(c.f, x, 0) < (1u128 << k)
                     {
                         return Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: hi });
@@ -1541,11 +1541,11 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         }
         // trunc of a value assembled from pieces: only the low piece counts.
         // Nothing below a left shift or a mask of the high bits.
-        (Trunc, _) if ty.is_int() && ty.bits() <= 64 && c.ic(arg).is_none() && low_bits_zero(c, arg, ty.bits()) => {
-            c.konst(ty, 0).map_or(Act::Keep, Act::Replace)
+        (Trunc, _) if ty.is_int() && ty.bits() <= 64 && c.iconst_bits(arg).is_none() && low_bits_zero(c, arg, ty.bits()) => {
+            c.const_value(ty, 0).map_or(Act::Keep, Act::Replace)
         }
         (Trunc, _) if ty.is_int() && ty.bits() <= 64 => match low_bits_source(c, arg, ty.bits(), 0) {
-            Some(y) if c.ty(y) == ty => Act::Replace(y),
+            Some(y) if c.value_type(y) == ty => Act::Replace(y),
             Some(y) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
             None => Act::Keep,
         },
@@ -1557,15 +1557,15 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
 /// at least `bits`, or a mask without low bits.
 fn low_bits_zero(c: &Cx, v: Value, bits: u32) -> bool {
     let low = (1u128 << bits) - 1;
-    if let Some(k) = c.ic(v) {
+    if let Some(k) = c.iconst_bits(v) {
         return k & low == 0;
     }
-    match c.def(v) {
+    match c.value_def_data(v) {
         Some(InstData::Binary { op: BinaryOp::Ishl, args: [_, s] }) => {
-            c.ic(s).is_some_and(|s| s >= bits as u128 && s < c.ty(v).bits() as u128)
+            c.iconst_bits(s).is_some_and(|s| s >= bits as u128 && s < c.value_type(v).bits() as u128)
         }
         Some(InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => {
-            c.ic(y).is_some_and(|k| k & low == 0) || c.ic(x).is_some_and(|k| k & low == 0)
+            c.iconst_bits(y).is_some_and(|k| k & low == 0) || c.iconst_bits(x).is_some_and(|k| k & low == 0)
         }
         _ => false,
     }
@@ -1580,7 +1580,7 @@ fn low_bits_source(c: &Cx, v: Value, bits: u32, depth: u32) -> Option<Value> {
         return None;
     }
     let low = (1u128 << bits) - 1;
-    let next = match c.def(v)? {
+    let next = match c.value_def_data(v)? {
         InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] } => {
             if low_bits_zero(c, y, bits) {
                 x
@@ -1591,15 +1591,15 @@ fn low_bits_source(c: &Cx, v: Value, bits: u32, depth: u32) -> Option<Value> {
             }
         }
         InstData::Binary { op: BinaryOp::Band, args: [x, y] } => {
-            if c.ic(y).is_some_and(|k| k & low == low) {
+            if c.iconst_bits(y).is_some_and(|k| k & low == low) {
                 x
-            } else if c.ic(x).is_some_and(|k| k & low == low) {
+            } else if c.iconst_bits(x).is_some_and(|k| k & low == low) {
                 y
             } else {
                 return None;
             }
         }
-        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg: y, .. } if depth > 0 && c.ty(y).bits() >= bits => y,
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg: y, .. } if depth > 0 && c.value_type(y).bits() >= bits => y,
         _ => return None,
     };
     Some(low_bits_source(c, next, bits, depth + 1).unwrap_or(next))
@@ -1610,17 +1610,17 @@ fn low_bits_source(c: &Cx, v: Value, bits: u32, depth: u32) -> Option<Value> {
 /// them (a word split in halves by SROA or a piecewise copy and rebuilt
 /// unchanged, also through a copy that sat 4 bytes off the words).
 fn rejoined(c: &Cx, a: Value, b: Value) -> Option<Value> {
-    let ty = c.ty(a);
+    let ty = c.value_type(a);
     let w = ty.bits();
     if !ty.is_int() || w > 64 {
         return None;
     }
     for (lo, hi) in [(a, b), (b, a)] {
-        let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, k] }) = c.def(hi) else { continue };
-        let Some(k) = c.ic(k).filter(|&k| k > 0 && k < w as u128) else { continue };
+        let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, k] }) = c.value_def_data(hi) else { continue };
+        let Some(k) = c.iconst_bits(k).filter(|&k| k > 0 && k < w as u128) else { continue };
         let k = k as u32;
         let Some(x) = low_part(c, lo, k) else { continue };
-        if c.ty(x) == ty && shifted_part(c, h, k) == Some(x) {
+        if c.value_type(x) == ty && shifted_part(c, h, k) == Some(x) {
             return Some(x);
         }
     }
@@ -1631,19 +1631,19 @@ fn rejoined(c: &Cx, a: Value, b: Value) -> Option<Value> {
 /// `x & mask`, or `(p | x << s) >> s` with `p` below `1 << s` and `s` the
 /// bits above `k`.
 fn low_part(c: &Cx, v: Value, k: u32) -> Option<Value> {
-    let w = c.ty(v).bits();
-    let x = match c.def(v)? {
-        InstData::Unary { op: UnaryOp::Uext, arg: t, .. } if c.ty(t).bits() == k => match c.def(t)? {
+    let w = c.value_type(v).bits();
+    let x = match c.value_def_data(v)? {
+        InstData::Unary { op: UnaryOp::Uext, arg: t, .. } if c.value_type(t).bits() == k => match c.value_def_data(t)? {
             InstData::Unary { op: UnaryOp::Trunc, arg: x, .. } => x,
             _ => return None,
         },
-        InstData::Binary { op: BinaryOp::Band, args: [x, m] } if c.ic(m) == Some((1u128 << k) - 1) => x,
-        InstData::Binary { op: BinaryOp::Ushr, args: [o, s] } if c.ic(s) == Some((w - k) as u128) => {
-            let InstData::Binary { op: BinaryOp::Bor, args: [p, q] } = c.def(o)? else { return None };
+        InstData::Binary { op: BinaryOp::Band, args: [x, m] } if c.iconst_bits(m) == Some((1u128 << k) - 1) => x,
+        InstData::Binary { op: BinaryOp::Ushr, args: [o, s] } if c.iconst_bits(s) == Some((w - k) as u128) => {
+            let InstData::Binary { op: BinaryOp::Bor, args: [p, q] } = c.value_def_data(o)? else { return None };
             let mut found = None;
             for (p, q) in [(p, q), (q, p)] {
-                if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [x, s2] }) = c.def(q)
-                    && c.ic(s2) == Some((w - k) as u128)
+                if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [x, s2] }) = c.value_def_data(q)
+                    && c.iconst_bits(s2) == Some((w - k) as u128)
                     && umax_of(c.f, p, 0) < 1u128 << (w - k)
                 {
                     found = Some(x);
@@ -1660,18 +1660,18 @@ fn low_part(c: &Cx, v: Value, k: u32) -> Option<Value> {
 /// `x` when the low bits of `h` that a left shift by `k` keeps are those of
 /// `x >> k`.
 fn shifted_part(c: &Cx, h: Value, k: u32) -> Option<Value> {
-    let w = c.ty(h).bits();
+    let w = c.value_type(h).bits();
     let mut src = h;
-    if let Some(InstData::Unary { op: UnaryOp::Uext, arg: t, .. }) = c.def(src)
-        && c.ty(t).bits() >= w - k
-        && let Some(InstData::Unary { op: UnaryOp::Trunc, arg: y, .. }) = c.def(t)
-        && c.ty(y).bits() == w
+    if let Some(InstData::Unary { op: UnaryOp::Uext, arg: t, .. }) = c.value_def_data(src)
+        && c.value_type(t).bits() >= w - k
+        && let Some(InstData::Unary { op: UnaryOp::Trunc, arg: y, .. }) = c.value_def_data(t)
+        && c.value_type(y).bits() == w
     {
         src = y;
     }
     for cand in [Some(src), low_bits_source(c, src, w - k, 0)].into_iter().flatten() {
-        if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, k2] }) = c.def(cand)
-            && c.ic(k2) == Some(k as u128)
+        if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, k2] }) = c.value_def_data(cand)
+            && c.iconst_bits(k2) == Some(k as u128)
         {
             return Some(c.f.resolve(x));
         }
@@ -1700,12 +1700,12 @@ fn pow2_reciprocal(ty: Type, c: u128) -> Option<u128> {
 
 fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
     use BinaryOp::*;
-    let ty = c.ty(a);
+    let ty = c.value_type(a);
     let ca = const_of(c.f, a).map(|x| x.1);
     let cb = const_of(c.f, b).map(|x| x.1);
     if let (Some(x), Some(y)) = (ca, cb) {
         if let Some(r) = fold::binary(op, ty, x, y)
-            && let Some(v) = c.konst(ty, r)
+            && let Some(v) = c.const_value(ty, r)
         {
             return Act::Replace(v);
         }
@@ -1731,7 +1731,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         if op == Fdiv
             && let Some(c_bits) = cb
             && let Some(r_bits) = pow2_reciprocal(ty, c_bits)
-            && let Some(r) = c.konst(ty, r_bits)
+            && let Some(r) = c.const_value(ty, r_bits)
         {
             return Act::Rewrite(InstData::Binary { op: Fmul, args: [a, r] });
         }
@@ -1743,7 +1743,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     if op.is_commutative() && ca.is_some() {
         return Act::Rewrite(InstData::Binary { op, args: [b, a] });
     }
-    let zero = |c: &mut Cx| c.konst(ty, 0).map_or(Act::Keep, Act::Replace);
+    let zero = |c: &mut Cx| c.const_value(ty, 0).map_or(Act::Keep, Act::Replace);
     if ty == Type::I8 && matches!(op, Band | Bor)
         && let Some(act) = combine_compares(c, op, a, b)
     {
@@ -1753,7 +1753,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         match op {
             Isub | Bxor => return zero(c),
             Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
-            Udiv | Sdiv => return c.konst(ty, 1).map_or(Act::Keep, Act::Replace),
+            Udiv | Sdiv => return c.const_value(ty, 1).map_or(Act::Keep, Act::Replace),
             Urem | Srem => return zero(c),
             _ => {}
         }
@@ -1772,16 +1772,16 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // `x >> y`.
     if matches!(op, Ishl | Ushr | Sshr | Rotl | Rotr)
         && matches!(w, 32 | 64)
-        && let Some(InstData::Binary { op: Band, args: [y, m] }) = c.def(b)
-        && let Some(k) = c.ic(m)
+        && let Some(InstData::Binary { op: Band, args: [y, m] }) = c.value_def_data(b)
+        && let Some(k) = c.iconst_bits(m)
         && k & (w as u128 - 1) == w as u128 - 1
         && c.f.value_type(y) == c.f.value_type(b)
     {
         return Act::Rewrite(InstData::Binary { op, args: [a, y] });
     }
     // Patterns on the defining instructions.
-    let da = c.def(a);
-    let db = c.def(b);
+    let da = c.value_def_data(a);
+    let db = c.value_def_data(b);
     // Fields of one word put back together: `x & k1 | x & k2` is
     // `x & (k1 | k2)`, also with another field in between (`x & k1 |
     // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
@@ -1792,21 +1792,21 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     }
     if op == Bor {
         for (p, q) in [(a, b), (b, a)] {
-            let Some(InstData::Binary { op: Band, args: [x, k1] }) = c.def(p) else { continue };
-            let Some(k1) = c.ic(k1) else { continue };
+            let Some(InstData::Binary { op: Band, args: [x, k1] }) = c.value_def_data(p) else { continue };
+            let Some(k1) = c.iconst_bits(k1) else { continue };
             let x = c.f.resolve(x);
-            let same_word = |c: &Cx, v: Value| match c.def(v) {
-                Some(InstData::Binary { op: Band, args: [x2, k2] }) if c.f.resolve(x2) == x => c.ic(k2),
+            let same_word = |c: &Cx, v: Value| match c.value_def_data(v) {
+                Some(InstData::Binary { op: Band, args: [x2, k2] }) if c.f.resolve(x2) == x => c.iconst_bits(k2),
                 _ => None,
             };
             if let Some(k2) = same_word(c, q) {
-                return c.konst(ty, k1 | k2).map_or(Act::Keep, |kv| Act::Rewrite(InstData::Binary { op: Band, args: [x, kv] }));
+                return c.const_value(ty, k1 | k2).map_or(Act::Keep, |kv| Act::Rewrite(InstData::Binary { op: Band, args: [x, kv] }));
             }
-            let Some(InstData::Binary { op: Bor, args: [r, s] }) = c.def(q) else { continue };
+            let Some(InstData::Binary { op: Bor, args: [r, s] }) = c.value_def_data(q) else { continue };
             for (m, y) in [(r, s), (s, r)] {
                 if let Some(k2) = same_word(c, m) {
-                    let Some(kv) = c.konst(ty, k1 | k2) else { return Act::Keep };
-                    let masked = c.bin(Band, x, kv);
+                    let Some(kv) = c.const_value(ty, k1 | k2) else { return Act::Keep };
+                    let masked = c.emit_binary(Band, x, kv);
                     return Act::Rewrite(InstData::Binary { op: Bor, args: [y, masked] });
                 }
             }
@@ -1823,7 +1823,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     {
         for (p, n, q, m) in [(p0, p1, q0, q1), (p1, p0, q0, q1), (p0, p1, q1, q0), (p1, p0, q1, q0)] {
             if same_value(c.f, n, m) {
-                let pq = c.bin(op, p, q);
+                let pq = c.emit_binary(op, p, q);
                 return Act::Rewrite(InstData::Binary { op: Band, args: [pq, n] });
             }
         }
@@ -1836,7 +1836,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     {
         let align = c.f.slots[slot.index()].align.max(1) as u128;
         if align.is_power_of_two() && k < align {
-            return c.konst(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
+            return c.const_value(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
         }
     }
     match (op, da, db) {
@@ -1878,7 +1878,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 }
                 if let Some(d) = const_diff(c, x1, x2) {
                     // result = op1(d, n)
-                    let Some(dv) = c.konst(ty, d) else { break };
+                    let Some(dv) = c.const_value(ty, d) else { break };
                     return Act::Rewrite(InstData::Binary { op: op1, args: if op1 == Imul { [n1, dv] } else { [dv, n1] } });
                 }
             }
@@ -1886,7 +1886,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         _ => {}
     }
     let Some(k) = cb else { return Act::Keep };
-    let sk = sext(ty, k);
+    let sk = sign_extend(ty, k);
     match op {
         Iadd => {
             if k == 0 {
@@ -1907,36 +1907,36 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 _ => {}
             }
             if let Some(InstData::Binary { op: Iadd, args: [x, y] }) = da
-                && let Some(k1) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_add(k1))
+                && let Some(k1) = c.iconst_bits(y)
+                && let Some(v) = c.const_value(ty, k.wrapping_add(k1))
             {
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
             }
             // nonnull(x + k1) + k  =>  x + (k1 + k): pointer steps of an
             // unrolled slice iteration (`ptr.add(1)` is `nonnull(p + 1)`).
             if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = da
-                && let Some(InstData::Binary { op: Iadd, args: [x, y] }) = c.def(arg)
-                && let Some(k1) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_add(k1))
+                && let Some(InstData::Binary { op: Iadd, args: [x, y] }) = c.value_def_data(arg)
+                && let Some(k1) = c.iconst_bits(y)
+                && let Some(v) = c.const_value(ty, k.wrapping_add(k1))
             {
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
             }
             if let Some(InstData::Binary { op: Isub, args: [x, y] }) = da {
                 // ((x + c) - y) - c and (x - (y + c)) + c both give
                 // x - y, also when an increment of a slice index wraps.
-                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.def(x)
-                    && c.ic(offset) == Some(mask(ty, k.wrapping_neg()))
+                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.value_def_data(x)
+                    && c.iconst_bits(offset) == Some(mask(ty, k.wrapping_neg()))
                 {
                     return Act::Rewrite(InstData::Binary { op: Isub, args: [base, y] });
                 }
-                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.def(y)
-                    && c.ic(offset) == Some(k)
+                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.value_def_data(y)
+                    && c.iconst_bits(offset) == Some(k)
                 {
                     return Act::Rewrite(InstData::Binary { op: Isub, args: [x, base] });
                 }
                 // (k1 - y) + k  =>  (k1 + k) - y
-                if let Some(k1) = c.ic(x)
-                    && let Some(v) = c.konst(ty, k.wrapping_add(k1))
+                if let Some(k1) = c.iconst_bits(x)
+                    && let Some(v) = c.const_value(ty, k.wrapping_add(k1))
                 {
                     return Act::Rewrite(InstData::Binary { op: Isub, args: [v, y] });
                 }
@@ -1947,7 +1947,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Replace(a);
             }
-            match c.konst(ty, k.wrapping_neg()) {
+            match c.const_value(ty, k.wrapping_neg()) {
                 Some(v) => Act::Rewrite(InstData::Binary { op: Iadd, args: [a, v] }),
                 None => Act::Keep,
             }
@@ -1964,18 +1964,18 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             if k.is_power_of_two() {
                 return c
-                    .konst(ty, k.trailing_zeros() as u128)
+                    .const_value(ty, k.trailing_zeros() as u128)
                     .map_or(Act::Keep, |s| Act::Rewrite(InstData::Binary { op: Ishl, args: [a, s] }));
             }
             if let Some(InstData::Binary { op: Imul, args: [x, y] }) = da
-                && let Some(k1) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_mul(k1))
+                && let Some(k1) = c.iconst_bits(y)
+                && let Some(v) = c.const_value(ty, k.wrapping_mul(k1))
             {
                 return Act::Rewrite(InstData::Binary { op: Imul, args: [x, v] });
             }
             if let Some(InstData::Binary { op: Ishl, args: [x, y] }) = da
-                && let Some(s) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_shl(s as u32 % w))
+                && let Some(s) = c.iconst_bits(y)
+                && let Some(v) = c.const_value(ty, k.wrapping_shl(s as u32 % w))
             {
                 return Act::Rewrite(InstData::Binary { op: Imul, args: [x, v] });
             }
@@ -1993,7 +1993,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // A left shift leaves zeros below (a payload packed above its
             // tag byte, masked again when the word is taken apart).
             if let Some(InstData::Binary { op: Ishl, args: [_, s] }) = da
-                && let Some(s) = c.ic(s)
+                && let Some(s) = c.iconst_bits(s)
                 && s < w as u128
             {
                 maybe &= all << s;
@@ -2010,21 +2010,21 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // the sign: a logical shift gives the same bits, and `(x >> s) &
             // m` is then one bitfield extract (`ubfx`), not `asr` + `and`.
             if let Some(InstData::Binary { op: Sshr, args: [x, s] }) = da
-                && let Some(n) = c.ic(s)
+                && let Some(n) = c.iconst_bits(s)
                 && n > 0
                 && n < w as u128
                 && k & !(all >> n) == 0
             {
-                let u = c.bin(Ushr, x, s);
+                let u = c.emit_binary(Ushr, x, s);
                 return Act::Rewrite(InstData::Binary { op: Band, args: [u, b] });
             }
             // Only the bits of the mask are read: what `a` ors in or masks
             // off elsewhere is skipped (a 32-bit field put into a word
             // piece by piece, then taken out again).
             match demanded(c.f, a, k, 0) {
-                Demanded::Val(x) if c.ty(x) == ty => return Act::Rewrite(InstData::Binary { op, args: [x, b] }),
+                Demanded::Val(x) if c.value_type(x) == ty => return Act::Rewrite(InstData::Binary { op, args: [x, b] }),
                 Demanded::Const(v) => {
-                    if let Some(v) = c.konst(ty, v & k) {
+                    if let Some(v) = c.const_value(ty, v & k) {
                         return Act::Replace(v);
                     }
                 }
@@ -2082,32 +2082,32 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 return Act::Replace(a);
             }
             if amt != k {
-                return c.konst(ty, amt).map_or(Act::Keep, |v| Act::Rewrite(InstData::Binary { op, args: [a, v] }));
+                return c.const_value(ty, amt).map_or(Act::Keep, |v| Act::Rewrite(InstData::Binary { op, args: [a, v] }));
             }
             // `(x << k) >> k` is `x` when the shift pushes nothing out, and
             // otherwise the low bits of `x`: one mask, not two shifts.
             if op == Ushr
                 && let Some(InstData::Binary { op: Ishl, args: [x, y] }) = da
-                && c.ic(y) == Some(amt)
+                && c.iconst_bits(y) == Some(amt)
             {
                 if umax_of(c.f, x, 0) <= all >> amt {
                     return Act::Replace(x);
                 }
-                if let Some(m) = c.konst(ty, all >> amt) {
+                if let Some(m) = c.const_value(ty, all >> amt) {
                     return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
                 }
             }
             if matches!(op, Ishl | Ushr) {
                 if let Some(InstData::Binary { op: op2, args: [x, y] }) = da
                     && op2 == op
-                    && let Some(k1) = c.ic(y)
+                    && let Some(k1) = c.iconst_bits(y)
                 {
                     let k1 = k1 % w as u128;
                     let tot = k1 + amt;
                     if tot >= w as u128 {
                         return zero(c);
                     }
-                    if let Some(v) = c.konst(ty, tot) {
+                    if let Some(v) = c.const_value(ty, tot) {
                         return Act::Rewrite(InstData::Binary { op, args: [x, v] });
                     }
                 }
@@ -2117,10 +2117,10 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             if op == Sshr
                 && let Some(InstData::Binary { op: Sshr, args: [x, y] }) = da
-                && let Some(k1) = c.ic(y)
+                && let Some(k1) = c.iconst_bits(y)
             {
                 let tot = ((k1 % w as u128) + amt).min(w as u128 - 1);
-                if let Some(v) = c.konst(ty, tot) {
+                if let Some(v) = c.const_value(ty, tot) {
                     return Act::Rewrite(InstData::Binary { op, args: [x, v] });
                 }
             }
@@ -2130,12 +2130,12 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if matches!(op, Ishl | Ushr | Sshr) {
                 let want = if op == Ishl { all >> amt } else { all & (all << amt) };
                 match demanded(c.f, a, want, 0) {
-                    Demanded::Val(x) if c.ty(x) == ty && x != c.f.resolve(a) => {
+                    Demanded::Val(x) if c.value_type(x) == ty && x != c.f.resolve(a) => {
                         return Act::Rewrite(InstData::Binary { op, args: [x, b] });
                     }
                     Demanded::Const(v) => {
                         if let Some(r) = fold::binary(op, ty, v, amt)
-                            && let Some(v) = c.konst(ty, r)
+                            && let Some(v) = c.const_value(ty, r)
                         {
                             return Act::Replace(v);
                         }
@@ -2154,7 +2154,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             if k.is_power_of_two() {
                 return c
-                    .konst(ty, k.trailing_zeros() as u128)
+                    .const_value(ty, k.trailing_zeros() as u128)
                     .map_or(Act::Keep, |s| Act::Rewrite(InstData::Binary { op: Ushr, args: [a, s] }));
             }
             if umax_of(c.f, a, 0) < k {
@@ -2173,15 +2173,15 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 return Act::Keep;
             }
             if k.is_power_of_two() {
-                return c.konst(ty, k - 1).map_or(Act::Keep, |m| Act::Rewrite(InstData::Binary { op: Band, args: [a, m] }));
+                return c.const_value(ty, k - 1).map_or(Act::Keep, |m| Act::Rewrite(InstData::Binary { op: Band, args: [a, m] }));
             }
             if umax_of(c.f, a, 0) < k {
                 return Act::Replace(a);
             }
             match udiv_const(c, a, k) {
                 Some(q) => {
-                    let Some(kv) = c.konst(ty, k) else { return Act::Keep };
-                    let p = c.bin(Imul, q, kv);
+                    let Some(kv) = c.const_value(ty, k) else { return Act::Keep };
+                    let p = c.emit_binary(Imul, q, kv);
                     Act::Rewrite(InstData::Binary { op: Isub, args: [a, p] })
                 }
                 None => Act::Keep,
@@ -2211,12 +2211,12 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             let Some(q) = sdiv_const(c, a, sk) else { return Act::Keep };
             let p = if sk.unsigned_abs().is_power_of_two() {
-                let Some(s) = c.konst(ty, sk.unsigned_abs().trailing_zeros() as u128) else { return Act::Keep };
-                let t = c.bin(Ishl, q, s);
-                if sk < 0 { c.ins(InstData::Unary { op: UnaryOp::Ineg, ty, arg: t }, ty) } else { t }
+                let Some(s) = c.const_value(ty, sk.unsigned_abs().trailing_zeros() as u128) else { return Act::Keep };
+                let t = c.emit_binary(Ishl, q, s);
+                if sk < 0 { c.emit_value(InstData::Unary { op: UnaryOp::Ineg, ty, arg: t }, ty) } else { t }
             } else {
-                let Some(kv) = c.konst(ty, k) else { return Act::Keep };
-                c.bin(Imul, q, kv)
+                let Some(kv) = c.const_value(ty, k) else { return Act::Keep };
+                c.emit_binary(Imul, q, kv)
             };
             Act::Rewrite(InstData::Binary { op: Isub, args: [a, p] })
         }
@@ -2274,19 +2274,19 @@ fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
     if a == b {
         return Some(0);
     }
-    let ty = c.ty(a);
-    if let (Some(x), Some(y)) = (c.ic(a), c.ic(b)) {
+    let ty = c.value_type(a);
+    if let (Some(x), Some(y)) = (c.iconst_bits(a), c.iconst_bits(b)) {
         return Some(mask(ty, x.wrapping_sub(y)));
     }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(a)
+    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.value_def_data(a)
         && x == b
     {
-        return c.ic(k);
+        return c.iconst_bits(k);
     }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(b)
+    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.value_def_data(b)
         && x == a
     {
-        return c.ic(k).map(|k| mask(ty, k.wrapping_neg()));
+        return c.iconst_bits(k).map(|k| mask(ty, k.wrapping_neg()));
     }
     None
 }
@@ -2294,15 +2294,15 @@ fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
 fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstData>) -> Act {
     if let Some(InstData::Binary { op: op2, args: [x, y] }) = da
         && op2 == op
-        && let Some(k1) = c.ic(y)
+        && let Some(k1) = c.iconst_bits(y)
     {
-        let ty = c.ty(x);
+        let ty = c.value_type(x);
         let r = match op {
             BinaryOp::Band => k & k1,
             BinaryOp::Bor => k | k1,
             _ => k ^ k1,
         };
-        if let Some(v) = c.konst(ty, r) {
+        if let Some(v) = c.const_value(ty, r) {
             return Act::Rewrite(InstData::Binary { op, args: [x, v] });
         }
     }
@@ -2311,22 +2311,22 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
 
 /// `a / k` (unsigned, k not a power of two, k > 1) via multiply-high.
 fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
-    let ty = c.ty(a);
+    let ty = c.value_type(a);
     let w = ty.bits();
     if w == 128 {
         return None;
     }
     if k > (1u128 << (w - 1)) {
         // Quotient is 0 or 1.
-        let kv = c.konst(ty, k)?;
-        let cmp = c.ins(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
-        return Some(if ty == Type::I8 { cmp } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cmp }, ty) });
+        let kv = c.const_value(ty, k)?;
+        let cmp = c.emit_value(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
+        return Some(if ty == Type::I8 { cmp } else { c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty, arg: cmp }, ty) });
     }
     if w < 32 {
         // Widen to i32 and use the i32 sequence with a narrow input range.
-        let x = c.ins(InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: a }, Type::I32);
+        let x = c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: a }, Type::I32);
         let q = udiv_magic(c, x, k as u64, 32, w)?;
-        return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
+        return Some(c.emit_value(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
     let bits = w.min(umax_bits(c.f, a));
     udiv_magic(c, a, k as u64, w, bits)
@@ -2341,18 +2341,18 @@ fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<V
     use BinaryOp::*;
     match magic::unsigned(k, n, input_bits.max(1)) {
         UMagic::Simple { pre, m, post } => {
-            let x1 = if pre > 0 { c.bin_imm(Ushr, x, pre as u128)? } else { x };
-            let mv = c.konst(c.ty(x), m)?;
-            let h = c.bin(Umulhi, x1, mv);
-            if post > 0 { c.bin_imm(Ushr, h, post as u128) } else { Some(h) }
+            let x1 = if pre > 0 { c.emit_binary_imm(Ushr, x, pre as u128)? } else { x };
+            let mv = c.const_value(c.value_type(x), m)?;
+            let h = c.emit_binary(Umulhi, x1, mv);
+            if post > 0 { c.emit_binary_imm(Ushr, h, post as u128) } else { Some(h) }
         }
         UMagic::Add { m, post } => {
-            let mv = c.konst(c.ty(x), m)?;
-            let t = c.bin(Umulhi, x, mv);
-            let d = c.bin(Isub, x, t);
-            let d1 = c.bin_imm(Ushr, d, 1)?;
-            let s = c.bin(Iadd, d1, t);
-            if post > 0 { c.bin_imm(Ushr, s, post as u128) } else { Some(s) }
+            let mv = c.const_value(c.value_type(x), m)?;
+            let t = c.emit_binary(Umulhi, x, mv);
+            let d = c.emit_binary(Isub, x, t);
+            let d1 = c.emit_binary_imm(Ushr, d, 1)?;
+            let s = c.emit_binary(Iadd, d1, t);
+            if post > 0 { c.emit_binary_imm(Ushr, s, post as u128) } else { Some(s) }
         }
     }
 }
@@ -2360,7 +2360,7 @@ fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<V
 /// `a / k` (signed, |k| >= 2).
 fn sdiv_const(c: &mut Cx, a: Value, k: i128) -> Option<Value> {
     use BinaryOp::*;
-    let ty = c.ty(a);
+    let ty = c.value_type(a);
     let w = ty.bits();
     if w == 128 {
         return None;
@@ -2372,47 +2372,47 @@ fn sdiv_const(c: &mut Cx, a: Value, k: i128) -> Option<Value> {
             return None;
         }
         // q = (a + ((a >>s (w-1)) >>u (w-s))) >>s s
-        let sign = c.bin_imm(Sshr, a, (w - 1) as u128)?;
-        let bias = c.bin_imm(Ushr, sign, (w - s) as u128)?;
-        let t = c.bin(Iadd, a, bias);
-        let q = c.bin_imm(Sshr, t, s as u128)?;
-        return Some(if k < 0 { c.ins(InstData::Unary { op: UnaryOp::Ineg, ty, arg: q }, ty) } else { q });
+        let sign = c.emit_binary_imm(Sshr, a, (w - 1) as u128)?;
+        let bias = c.emit_binary_imm(Ushr, sign, (w - s) as u128)?;
+        let t = c.emit_binary(Iadd, a, bias);
+        let q = c.emit_binary_imm(Sshr, t, s as u128)?;
+        return Some(if k < 0 { c.emit_value(InstData::Unary { op: UnaryOp::Ineg, ty, arg: q }, ty) } else { q });
     }
     if w < 32 {
-        let x = c.ins(InstData::Unary { op: UnaryOp::Sext, ty: Type::I32, arg: a }, Type::I32);
+        let x = c.emit_value(InstData::Unary { op: UnaryOp::Sext, ty: Type::I32, arg: a }, Type::I32);
         let q = sdiv_magic(c, x, k as i64, 32)?;
-        return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
+        return Some(c.emit_value(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
     sdiv_magic(c, a, k as i64, w)
 }
 
 fn sdiv_magic(c: &mut Cx, x: Value, k: i64, n: u32) -> Option<Value> {
     use BinaryOp::*;
-    let ty = c.ty(x);
+    let ty = c.value_type(x);
     let (m, s) = magic::signed(k, n);
-    let ms = sext(ty, m);
-    let mv = c.konst(ty, m)?;
-    let mut q = c.bin(Smulhi, x, mv);
+    let ms = sign_extend(ty, m);
+    let mv = c.const_value(ty, m)?;
+    let mut q = c.emit_binary(Smulhi, x, mv);
     if k > 0 && ms < 0 {
-        q = c.bin(Iadd, q, x);
+        q = c.emit_binary(Iadd, q, x);
     }
     if k < 0 && ms > 0 {
-        q = c.bin(Isub, q, x);
+        q = c.emit_binary(Isub, q, x);
     }
     if s > 0 {
-        q = c.bin_imm(Sshr, q, s as u128)?;
+        q = c.emit_binary_imm(Sshr, q, s as u128)?;
     }
-    let t = c.bin_imm(Ushr, q, (n - 1) as u128)?;
-    Some(c.bin(Iadd, q, t))
+    let t = c.emit_binary_imm(Ushr, q, (n - 1) as u128)?;
+    Some(c.emit_binary(Iadd, q, t))
 }
 
 fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     use OverflowOp::*;
-    let ty = c.ty(a);
-    let (ca, cb) = (c.ic(a), c.ic(b));
+    let ty = c.value_type(a);
+    let (ca, cb) = (c.iconst_bits(a), c.iconst_bits(b));
     if let (Some(x), Some(y)) = (ca, cb) {
         let (r, o) = fold::overflow(op, ty, x, y);
-        if let (Some(v), Some(fl)) = (c.konst(ty, r), c.konst(Type::I8, o as u128)) {
+        if let (Some(v), Some(fl)) = (c.const_value(ty, r), c.const_value(Type::I8, o as u128)) {
             return Act::Replace2(v, fl);
         }
         return Act::Keep;
@@ -2423,7 +2423,7 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     }
     if matches!(op, Usub | Ssub)
         && a == b
-        && let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0))
+        && let (Some(value), Some(flag)) = (c.const_value(ty, 0), c.const_value(Type::I8, 0))
     {
         return Act::Replace2(value, flag);
     }
@@ -2432,12 +2432,12 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
             Uadd | Sadd | Usub | Ssub => k == 0,
             Umul | Smul => k == 1,
         };
-        if keep && let Some(z) = c.konst(Type::I8, 0) {
+        if keep && let Some(z) = c.const_value(Type::I8, 0) {
             return Act::Replace2(a, z);
         }
         if matches!(op, Umul | Smul)
             && k == 0
-            && let Some(z) = c.konst(Type::I8, 0)
+            && let Some(z) = c.const_value(Type::I8, 0)
         {
             return Act::Replace2(b, z);
         }
@@ -2449,9 +2449,9 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
             if n >= 1
                 && n < bits
                 && let (Some(p), Some(hi), Some(z)) =
-                    (c.bin_imm(BinaryOp::Ishl, a, n as u128), c.bin_imm(BinaryOp::Ushr, a, (bits - n) as u128), c.konst(ty, 0))
+                    (c.emit_binary_imm(BinaryOp::Ishl, a, n as u128), c.emit_binary_imm(BinaryOp::Ushr, a, (bits - n) as u128), c.const_value(ty, 0))
             {
-                let o = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [hi, z] }, Type::I8);
+                let o = c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [hi, z] }, Type::I8);
                 return Act::Replace2(p, o);
             }
         }
@@ -2469,8 +2469,8 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
         }
         _ => None,
     };
-    if let Some(plain) = plain && let Some(z) = c.konst(Type::I8, 0) {
-        return Act::Replace2(c.bin(plain, a, b), z);
+    if let Some(plain) = plain && let Some(z) = c.const_value(Type::I8, 0) {
+        return Act::Replace2(c.emit_binary(plain, a, b), z);
     }
     Act::Keep
 }
@@ -2479,8 +2479,8 @@ fn unsigned_min(c: &Cx, v: Value, depth: u32) -> u128 {
     if depth > 4 {
         return 0;
     }
-    match c.def(v) {
-        Some(InstData::Iconst { .. }) => c.ic(v).unwrap(),
+    match c.value_def_data(v) {
+        Some(InstData::Iconst { .. }) => c.iconst_bits(v).unwrap(),
         Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => unsigned_min(c, arg, depth + 1),
         Some(InstData::Binary { op: BinaryOp::Bor | BinaryOp::Umax, args: [a, b] }) => {
             unsigned_min(c, a, depth + 1).max(unsigned_min(c, b, depth + 1))
@@ -2492,32 +2492,32 @@ fn unsigned_min(c: &Cx, v: Value, depth: u32) -> u128 {
 
 /// Signed lower and upper bounds represented by their original type's bits.
 fn signed_bounds(c: &Cx, v: Value) -> (u128, u128) {
-    if let Some(k) = c.ic(v) {
+    if let Some(k) = c.iconst_bits(v) {
         return (k, k);
     }
-    let ty = c.ty(v);
+    let ty = c.value_type(v);
     let hi = umax_of(c.f, v, 0);
     if hi <= fold::signed_max_bits(ty) {
         return (0, hi);
     }
-    let from = match c.def(v) {
-        Some(InstData::Unary { op: UnaryOp::Sext, arg, .. }) => c.ty(arg),
+    let from = match c.value_def_data(v) {
+        Some(InstData::Unary { op: UnaryOp::Sext, arg, .. }) => c.value_type(arg),
         _ => ty,
     };
-    let lo = mask(ty, sext(from, fold::signed_min_bits(from)) as u128);
+    let lo = mask(ty, sign_extend(from, fold::signed_min_bits(from)) as u128);
     (lo, fold::signed_max_bits(from))
 }
 
 /// `v` is a three-way comparison `(x > y) - (x < y)` (an `Ordering`),
 /// possibly extended or truncated: returns `x`, `y`, whether the compares
 /// are signed, and `v`'s bits for Less, Equal, Greater.
-pub(crate) fn ord3(f: &Function, v: Value, depth: u32) -> Option<(Value, Value, bool, [u128; 3])> {
+pub(crate) fn match_three_way_cmp(f: &Function, v: Value, depth: u32) -> Option<(Value, Value, bool, [u128; 3])> {
     let v = f.resolve(v);
     let d = f.value_inst_data(v)?;
     match *d {
         InstData::Unary { op: op @ (UnaryOp::Sext | UnaryOp::Uext | UnaryOp::Trunc), ty, arg } if depth < 4 => {
             let from = f.value_type(arg);
-            let (x, y, s, vals) = ord3(f, arg, depth + 1)?;
+            let (x, y, s, vals) = match_three_way_cmp(f, arg, depth + 1)?;
             let m = |k: u128| fold::unary(op, from, ty, k);
             Some((x, y, s, [m(vals[0])?, m(vals[1])?, m(vals[2])?]))
         }
@@ -2573,10 +2573,10 @@ fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
     fold::binary(op, ty, x, y)
 }
 
-/// A test `p` of the value of a three-way comparison `t` (see [`ord3`]):
+/// A test `p` of the value of a three-way comparison `t` (see [`match_three_way_cmp`]):
 /// a constant, or the compare of its operands.
 pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Option<Result<bool, InstData>> {
-    let (x, y, signed, vals) = ord3(f, t, 0)?;
+    let (x, y, signed, vals) = match_three_way_cmp(f, t, 0)?;
     let r = vals.map(p);
     let s = signed;
     let new_cc = match r {
@@ -2593,10 +2593,10 @@ pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Opti
 }
 
 fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
-    let ty = c.ty(a);
-    let ca = c.ic(a);
-    let cb = c.ic(b);
-    let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
+    let ty = c.value_type(a);
+    let ca = c.iconst_bits(a);
+    let cb = c.iconst_bits(b);
+    let res = |c: &mut Cx, x: bool| c.const_value(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
     }
@@ -2617,27 +2617,27 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                 let Some(k) = const128(c.f, m, 0) else { continue };
                 let Some(&InstData::Binary { op: BinaryOp::Ishl, args: [one, x] }) = c.f.value_inst_data(c.f.resolve(sh)) else { continue };
                 // (Shift amounts are taken modulo 128.)
-                if c.ic(one) != Some(1) {
+                if c.iconst_bits(one) != Some(1) {
                     continue;
                 }
-                let x64 = c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: x }, Type::I64);
+                let x64 = c.emit_value(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: x }, Type::I64);
                 let (Some(lo), Some(hi), Some(c64), Some(c63), Some(one64)) = (
-                    c.konst(Type::I64, k & u64::MAX as u128),
-                    c.konst(Type::I64, k >> 64),
-                    c.konst(Type::I64, 64),
-                    c.konst(Type::I64, 63),
-                    c.konst(Type::I64, 1),
+                    c.const_value(Type::I64, k & u64::MAX as u128),
+                    c.const_value(Type::I64, k >> 64),
+                    c.const_value(Type::I64, 64),
+                    c.const_value(Type::I64, 63),
+                    c.const_value(Type::I64, 1),
                 ) else {
                     continue;
                 };
-                let b6 = c.bin(BinaryOp::Band, x64, c64);
-                let Some(z0) = c.konst(Type::I64, 0) else { continue };
-                let up = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [b6, z0] }, Type::I8);
-                let half = c.ins(InstData::Select { cond: up, args: [hi, lo] }, Type::I64);
-                let s6 = c.bin(BinaryOp::Band, x64, c63);
-                let sh2 = c.bin(BinaryOp::Ushr, half, s6);
-                let bit = c.bin(BinaryOp::Band, sh2, one64);
-                let Some(z) = c.konst(Type::I64, 0) else { continue };
+                let b6 = c.emit_binary(BinaryOp::Band, x64, c64);
+                let Some(z0) = c.const_value(Type::I64, 0) else { continue };
+                let up = c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [b6, z0] }, Type::I8);
+                let half = c.emit_value(InstData::Select { cond: up, args: [hi, lo] }, Type::I64);
+                let s6 = c.emit_binary(BinaryOp::Band, x64, c63);
+                let sh2 = c.emit_binary(BinaryOp::Ushr, half, s6);
+                let bit = c.emit_binary(BinaryOp::Band, sh2, one64);
+                let Some(z) = c.const_value(Type::I64, 0) else { continue };
                 return Act::Rewrite(InstData::Icmp { cc, args: [bit, z] });
             }
         }
@@ -2648,9 +2648,9 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         let Some(k) = k else { continue };
         // An interval or two-key test can insert an offset or mask
         // before control-flow simplification exposes the Ordering.
-        let (t, adjust) = match c.def(t) {
+        let (t, adjust) = match c.value_def_data(t) {
             Some(InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Band), args: [x, y] })
-                if let Some(imm) = c.ic(y) =>
+                if let Some(imm) = c.iconst_bits(y) =>
             {
                 (x, Some((op, imm)))
             }
@@ -2667,7 +2667,7 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             };
         }
         let Some(&InstData::Select { cond, args: [p, q] }) = c.f.value_inst_data(c.f.resolve(t)) else { continue };
-        if let (Some(p), Some(q)) = (c.ic(p), c.ic(q)) {
+        if let (Some(p), Some(q)) = (c.iconst_bits(p), c.iconst_bits(q)) {
             let (p, q) = (test(p), test(q));
             if p == q {
                 return res(c, p);
@@ -2677,24 +2677,24 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             }
             // Select accepts any integer condition. Preserve its full
             // zero/nonzero test when producing an i8 comparison result.
-            let Some(z) = c.konst(c.ty(cond), 0) else { return Act::Keep };
+            let Some(z) = c.const_value(c.value_type(cond), 0) else { return Act::Keep };
             return Act::Rewrite(InstData::Icmp { cc: if p { IntCC::Ne } else { IntCC::Eq }, args: [cond, z] });
         }
         let (rp, rq) = (ord_test(c.f, p, test), ord_test(c.f, q, test));
         let arm = |c: &mut Cx, v: Value, r: Option<Result<bool, InstData>>| -> Option<Value> {
             match r {
-                Some(Ok(x)) => c.konst(Type::I8, x as u128),
-                Some(Err(d)) => Some(c.ins(d, Type::I8)),
+                Some(Ok(x)) => c.const_value(Type::I8, x as u128),
+                Some(Err(d)) => Some(c.emit_value(d, Type::I8)),
                 None => {
-                    let x = c.ic(v)?;
-                    c.konst(Type::I8, test(x) as u128)
+                    let x = c.iconst_bits(v)?;
+                    c.const_value(Type::I8, test(x) as u128)
                 }
             }
         };
         if rp.is_none() && rq.is_none() {
             continue;
         }
-        if (rp.is_none() && c.ic(p).is_none()) || (rq.is_none() && c.ic(q).is_none()) {
+        if (rp.is_none() && c.iconst_bits(p).is_none()) || (rq.is_none() && c.iconst_bits(q).is_none()) {
             continue;
         }
         let (Some(ip), Some(iq)) = (arm(c, p, rp), arm(c, q, rq)) else { continue };
@@ -2703,9 +2703,9 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     if a == b {
         return res(c, matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge));
     }
-    if let Some(InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg: x, .. }) = c.def(a)
-        && let Some(InstData::Unary { op, arg: y, .. }) = c.def(b)
-        && ext == op && c.ty(x) == c.ty(y)
+    if let Some(InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg: x, .. }) = c.value_def_data(a)
+        && let Some(InstData::Unary { op, arg: y, .. }) = c.value_def_data(b)
+        && ext == op && c.value_type(x) == c.value_type(y)
     {
         // Zero extension puts the source's unsigned order in the wider
         // type's nonnegative range. Sign extension preserves both orders.
@@ -2739,14 +2739,14 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     // that one is an `adds` and a branch.
     if ca.is_none() && cb.is_none() && ty.is_int() && ty != Type::I128 && matches!(cc, IntCC::Ugt | IntCC::Ule | IntCC::Ult | IntCC::Uge) {
         for (sum, x, cc) in [(a, b, cc), (b, a, cc.swap())] {
-            if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) = c.def(c.f.resolve(sum))
+            if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) = c.value_def_data(c.f.resolve(sum))
                 && c.f.resolve(p) == c.f.resolve(x)
-                && let Some(k) = c.ic(q)
+                && let Some(k) = c.iconst_bits(q)
                 && k > fold::signed_max_bits(ty)
             {
                 // No wrap is `x >= -k`; with it the "sum" is above `x`.
                 let wraps = matches!(cc, IntCC::Ugt | IntCC::Uge);
-                if let Some(kv) = c.konst(ty, mask(ty, k.wrapping_neg())) {
+                if let Some(kv) = c.const_value(ty, mask(ty, k.wrapping_neg())) {
                     return Act::Rewrite(InstData::Icmp { cc: if wraps { IntCC::Ult } else { IntCC::Uge }, args: [x, kv] });
                 }
             }
@@ -2792,12 +2792,12 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     // Canonical forms.
     match (cc, k) {
         (IntCC::Ult, 1) | (IntCC::Ule, 0) => {
-            if let Some(z) = c.konst(ty, 0) {
+            if let Some(z) = c.const_value(ty, 0) {
                 return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [a, z] });
             }
         }
         (IntCC::Ugt, 0) | (IntCC::Uge, 1) => {
-            if let Some(z) = c.konst(ty, 0) {
+            if let Some(z) = c.const_value(ty, 0) {
                 return Act::Rewrite(InstData::Icmp { cc: IntCC::Ne, args: [a, z] });
             }
         }
@@ -2811,7 +2811,7 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         }
     }
     if matches!(cc, IntCC::Eq | IntCC::Ne) {
-        let da = c.def(a);
+        let da = c.value_def_data(a);
         // Boolean producers compared with 0/1.
         if is_bool(c.f, a) && (k == 0 || k == 1) {
             let same = (cc == IntCC::Ne) == (k == 0);
@@ -2839,24 +2839,24 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         }
         match da {
             Some(InstData::Unary { op: UnaryOp::Uext, arg: y, .. }) => {
-                let yt = c.ty(y);
+                let yt = c.value_type(y);
                 if k > mask(yt, u128::MAX) {
                     return res(c, cc == IntCC::Ne);
                 }
-                if let Some(kv) = c.konst(yt, k) {
+                if let Some(kv) = c.const_value(yt, k) {
                     return Act::Rewrite(InstData::Icmp { cc, args: [y, kv] });
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
-                if let Some(k1) = c.ic(y)
-                    && let Some(kv) = c.konst(ty, k.wrapping_sub(k1))
+                if let Some(k1) = c.iconst_bits(y)
+                    && let Some(kv) = c.const_value(ty, k.wrapping_sub(k1))
                 {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) => {
-                if let Some(k1) = c.ic(y)
-                    && let Some(kv) = c.konst(ty, k ^ k1)
+                if let Some(k1) = c.iconst_bits(y)
+                    && let Some(kv) = c.const_value(ty, k ^ k1)
                 {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
                 }
@@ -2864,28 +2864,28 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             // Niche-decoded discriminants: (c ? x : k2) == k with k2 != k
             // is c && x == k (and the mirrored form).
             Some(InstData::Select { cond, args: [x, y] }) => {
-                let arm = match (c.ic(x), c.ic(y)) {
+                let arm = match (c.iconst_bits(x), c.iconst_bits(y)) {
                     (_, Some(k2)) if k2 != k => Some((cond, x, false)),
                     (Some(k1), _) if k1 != k => Some((cond, y, true)),
                     _ => None,
                 };
                 if let Some((cond, v, negate)) = arm {
-                    let kv = c.konst(ty, k).unwrap();
-                    let e = c.ins(InstData::Icmp { cc: IntCC::Eq, args: [v, kv] }, Type::I8);
+                    let kv = c.const_value(ty, k).unwrap();
+                    let e = c.emit_value(InstData::Icmp { cc: IntCC::Eq, args: [v, kv] }, Type::I8);
                     let cond = if negate {
-                        let z = c.konst(c.ty(cond), 0).unwrap();
-                        c.ins(InstData::Icmp { cc: IntCC::Eq, args: [cond, z] }, Type::I8)
+                        let z = c.const_value(c.value_type(cond), 0).unwrap();
+                        c.emit_value(InstData::Icmp { cc: IntCC::Eq, args: [cond, z] }, Type::I8)
                     } else if !is_bool(c.f, cond) {
-                        let z = c.konst(c.ty(cond), 0).unwrap();
-                        c.ins(InstData::Icmp { cc: IntCC::Ne, args: [cond, z] }, Type::I8)
+                        let z = c.const_value(c.value_type(cond), 0).unwrap();
+                        c.emit_value(InstData::Icmp { cc: IntCC::Ne, args: [cond, z] }, Type::I8)
                     } else {
                         cond
                     };
-                    let both = c.bin(BinaryOp::Band, cond, e);
+                    let both = c.emit_binary(BinaryOp::Band, cond, e);
                     if cc == IntCC::Eq {
                         return Act::Replace(both);
                     }
-                    let z = c.konst(Type::I8, 0).unwrap();
+                    let z = c.const_value(Type::I8, 0).unwrap();
                     return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [both, z] });
                 }
             }
@@ -2918,9 +2918,9 @@ fn compare_at(f: &Function, cmp: Value, v: Value, k: u128) -> Option<bool> {
 
 fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act> {
     use IntCC::*;
-    let cmp = |c: &Cx, v: Value| match c.def(v) {
+    let cmp = |c: &Cx, v: Value| match c.value_def_data(v) {
         Some(InstData::Icmp { cc, args: [x, y] }) => {
-            if let Some(k) = c.ic(y) { Some((cc, x, k)) } else { c.ic(x).map(|k| (cc.swap(), y, k)) }
+            if let Some(k) = c.iconst_bits(y) { Some((cc, x, k)) } else { c.iconst_bits(x).map(|k| (cc.swap(), y, k)) }
         }
         _ => None,
     };
@@ -2931,7 +2931,7 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
         // of an offset from it.
         for ((cc, x, k), keep, other) in [(left, a, b), (right, b, a)] {
             if cc == Eq && let Some(matches) = compare_at(c.f, other, x, k) {
-                return Some(if matches { Act::Replace(keep) } else { Act::Replace(c.konst(Type::I8, 0)?) });
+                return Some(if matches { Act::Replace(keep) } else { Act::Replace(c.const_value(Type::I8, 0)?) });
             }
         }
     }
@@ -2940,7 +2940,7 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
     if x != y || !c.single_use(a) || !c.single_use(b) {
         return None;
     }
-    let ty = c.ty(x);
+    let ty = c.value_type(x);
     let (cc1, cc2) = if outside { (cc1.inverse(), cc2.inverse()) } else { (cc1, cc2) };
     if cc1 == Ne && cc2 == Ne {
         // Two keys differing in one bit share a masked key, for example
@@ -2950,8 +2950,8 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
             return range_check(c, x, 0, 1, !outside);
         }
         if diff.is_power_of_two() {
-            let k = c.konst(ty, k1 & k2)?;
-            let key = c.bin_imm(BinaryOp::Band, x, !diff)?;
+            let k = c.const_value(ty, k1 & k2)?;
+            let key = c.emit_binary_imm(BinaryOp::Band, x, !diff)?;
             return Some(Act::Rewrite(InstData::Icmp { cc: if outside { Eq } else { Ne }, args: [key, k] }));
         }
         for (lo, hi) in [(k1, k2), (k2, k1)] {
@@ -2965,7 +2965,7 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
     let (lo, hi, signed) = fold::inclusive_bounds(ty, (cc1, k1), (cc2, k2))
         .or_else(|| fold::inclusive_bounds(ty, (cc2, k2), (cc1, k1)))?;
     if fold::icmp(if signed { Sgt } else { Ugt }, ty, lo, hi) {
-        return Some(Act::Replace(c.konst(Type::I8, outside as u128)?));
+        return Some(Act::Replace(c.const_value(Type::I8, outside as u128)?));
     }
     range_check(c, x, lo, hi, outside)
 }
@@ -2974,10 +2974,10 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
 /// exactly the values in the interval. This also works across signed zero.
 fn range_check(c: &mut Cx, x: Value, lo: u128, hi: u128, outside: bool) -> Option<Act> {
     use IntCC::*;
-    let ty = c.ty(x);
+    let ty = c.value_type(x);
     let span = mask(ty, hi.wrapping_sub(lo));
     if span == mask(ty, u128::MAX) {
-        return Some(Act::Replace(c.konst(Type::I8, !outside as u128)?));
+        return Some(Act::Replace(c.const_value(Type::I8, !outside as u128)?));
     }
     let (value, bound, cc) = if span == 0 {
         (x, lo, if outside { Ne } else { Eq })
@@ -2988,11 +2988,11 @@ fn range_check(c: &mut Cx, x: Value, lo: u128, hi: u128, outside: bool) -> Optio
             // Legalization expands a wide add and compare into several ops.
             return None;
         } else {
-            c.bin_imm(BinaryOp::Iadd, x, lo.wrapping_neg())?
+            c.emit_binary_imm(BinaryOp::Iadd, x, lo.wrapping_neg())?
         };
         (value, span, if outside { Ugt } else { Ule })
     };
-    let bound = c.konst(ty, bound)?;
+    let bound = c.const_value(ty, bound)?;
     Some(Act::Rewrite(InstData::Icmp { cc, args: [value, bound] }))
 }
 
@@ -3001,25 +3001,25 @@ fn range_check(c: &mut Cx, x: Value, lo: u128, hi: u128, outside: bool) -> Optio
 /// (or anything of the kind compared with 0).
 fn tested_bit(c: &Cx, v: Value) -> Option<(Value, u32)> {
     let mut t = v;
-    if let Some(InstData::Icmp { cc, args: [p, q] }) = c.def(t) {
-        let (p, q) = if c.ic(p).is_some() { (q, p) } else { (p, q) };
-        let k = c.ic(q)?;
+    if let Some(InstData::Icmp { cc, args: [p, q] }) = c.value_def_data(t) {
+        let (p, q) = if c.iconst_bits(p).is_some() { (q, p) } else { (p, q) };
+        let k = c.iconst_bits(q)?;
         match cc {
             IntCC::Eq if k == 1 && umax_of(c.f, p, 0) <= 1 => t = p,
             IntCC::Ne if k == 0 => t = p,
             _ => return None,
         }
     }
-    let InstData::Binary { op: BinaryOp::Band, args: [u, m] } = c.def(t)? else { return None };
-    let (u, m) = if c.ic(u).is_some() { (m, u) } else { (u, m) };
-    let m = c.ic(m)?;
+    let InstData::Binary { op: BinaryOp::Band, args: [u, m] } = c.value_def_data(t)? else { return None };
+    let (u, m) = if c.iconst_bits(u).is_some() { (m, u) } else { (u, m) };
+    let m = c.iconst_bits(m)?;
     if !m.is_power_of_two() {
         return None;
     }
     let bit = m.trailing_zeros();
-    if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, s] }) = c.def(u)
-        && let Some(s) = c.ic(s)
-        && s + (bit as u128) < c.ty(x).bits() as u128
+    if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, s] }) = c.value_def_data(u)
+        && let Some(s) = c.iconst_bits(s)
+        && s + (bit as u128) < c.value_type(x).bits() as u128
     {
         return Some((c.f.resolve(x), bit + s as u32));
     }
@@ -3027,14 +3027,14 @@ fn tested_bit(c: &Cx, v: Value) -> Option<(Value, u32)> {
 }
 
 fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
-    let ty = c.ty(a);
-    if let Some(k) = c.ic(cond) {
+    let ty = c.value_type(a);
+    if let Some(k) = c.iconst_bits(cond) {
         return Act::Replace(if k != 0 { a } else { b });
     }
     if a == b {
         return Act::Replace(a);
     }
-    let cmp = c.def(cond);
+    let cmp = c.value_def_data(cond);
     let same = |p, q| p == q || iconst_of(c.f, p).is_some_and(|k| iconst_of(c.f, q) == Some(k));
     // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
     // are equal is what the other arm's compare of them gives then (the
@@ -3046,7 +3046,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         if (same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)) {
             return Act::Replace(other);
         }
-        if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.ic(on_eq), c.def(other)) {
+        if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.iconst_bits(on_eq), c.value_def_data(other)) {
             let (x, y, p, q) = (c.f.resolve(x), c.f.resolve(y), c.f.resolve(p), c.f.resolve(q));
             let when_equal = matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
             if ((x, y) == (p, q) || (x, y) == (q, p)) && k == when_equal as u128 {
@@ -3058,7 +3058,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // so the select can use the same flags as its peers.
     if matches!(ty, Type::I32 | Type::I64)
         && let Some(InstData::Icmp { mut cc, args: [x, y] }) = cmp
-        && c.ic(y).is_some()
+        && c.iconst_bits(y).is_some()
         && c.single_use(cond)
     {
         let swapped = same(x, b) && same(y, a);
@@ -3079,7 +3079,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         }
     }
     match cmp {
-        Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
+        Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.iconst_bits(y) == Some(0) => {
             let (p, q) = if cc == IntCC::Ne { (a, b) } else { (b, a) };
             return Act::Rewrite(InstData::Select { cond: x, args: [p, q] });
         }
@@ -3091,17 +3091,17 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // One bit kept in place: `(x >> k & 1) == 1 ? 1 << k : 0` is
     // `x & (1 << k)` (a flag copied from one word of bitfields to another).
     if ty.is_int()
-        && c.ic(b) == Some(0)
-        && let Some(m) = c.ic(a)
+        && c.iconst_bits(b) == Some(0)
+        && let Some(m) = c.iconst_bits(a)
         && m.is_power_of_two()
         && let Some((x, k)) = tested_bit(c, cond)
-        && c.ty(x) == ty
+        && c.value_type(x) == ty
         && m == 1u128 << k
     {
         return Act::Rewrite(InstData::Binary { op: BinaryOp::Band, args: [x, a] });
     }
     if ty.is_int() && is_bool(c.f, cond) {
-        match (c.ic(a), c.ic(b)) {
+        match (c.iconst_bits(a), c.iconst_bits(b)) {
             (Some(1), Some(0)) => {
                 if ty == Type::I8 {
                     return Act::Replace(cond);
@@ -3109,8 +3109,8 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond });
             }
             (Some(0), Some(1)) => {
-                let Some(one) = c.konst(Type::I8, 1) else { return Act::Keep };
-                let n = c.bin(BinaryOp::Bxor, cond, one);
+                let Some(one) = c.const_value(Type::I8, 1) else { return Act::Keep };
+                let n = c.emit_binary(BinaryOp::Bxor, cond, one);
                 if ty == Type::I8 {
                     return Act::Replace(n);
                 }
@@ -3122,7 +3122,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         // AND/OR needs. Comparisons can feed a select directly as flags.
         if ty == Type::I8 && !matches!(cmp, Some(InstData::Icmp { .. } | InstData::Fcmp { .. })) {
             use BinaryOp::{Band, Bor, Bxor};
-            let rule = match (c.ic(a), c.ic(b)) {
+            let rule = match (c.iconst_bits(a), c.iconst_bits(b)) {
                 (Some(1), _) => Some((Bor, b, false)),
                 (Some(0), _) => Some((Band, b, true)),
                 (_, Some(0)) => Some((Band, a, false)),
@@ -3136,9 +3136,9 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 && !(invert && op == Bor && c.single_use(cond) && matches!(cmp, Some(InstData::Binary { op: Band, .. })))
             {
                 let cond = if invert && op == Band {
-                    c.ins(InstData::Unary { op: UnaryOp::Bnot, ty, arg: cond }, ty)
+                    c.emit_value(InstData::Unary { op: UnaryOp::Bnot, ty, arg: cond }, ty)
                 } else if invert {
-                    let Some(v) = c.bin_imm(Bxor, cond, 1) else { return Act::Keep };
+                    let Some(v) = c.emit_binary_imm(Bxor, cond, 1) else { return Act::Keep };
                     v
                 } else {
                     cond
@@ -3148,21 +3148,21 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         }
         // Counting: `c ? x + 1 : x` is `x + c` (and `c ? x : x + 1` is
         // `x + !c`) for a 0/1 condition.
-        let plus_one = |c: &Cx, v: Value, x: Value| match c.def(v) {
+        let plus_one = |c: &Cx, v: Value, x: Value| match c.value_def_data(v) {
             Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
-                (c.f.resolve(p) == x && c.ic(q) == Some(1)) || (c.f.resolve(q) == x && c.ic(p) == Some(1))
+                (c.f.resolve(p) == x && c.iconst_bits(q) == Some(1)) || (c.f.resolve(q) == x && c.iconst_bits(p) == Some(1))
             }
             _ => false,
         };
         let (ra, rb) = (c.f.resolve(a), c.f.resolve(b));
         if ty != Type::I8 && plus_one(c, ra, rb) {
-            let e = c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond }, ty);
+            let e = c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, e] });
         }
         if ty != Type::I8 && plus_one(c, rb, ra) {
-            let Some(one) = c.konst(Type::I8, 1) else { return Act::Keep };
-            let n = c.bin(BinaryOp::Bxor, cond, one);
-            let e = c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: n }, ty);
+            let Some(one) = c.const_value(Type::I8, 1) else { return Act::Keep };
+            let n = c.emit_binary(BinaryOp::Bxor, cond, one);
+            let e = c.emit_value(InstData::Unary { op: UnaryOp::Uext, ty, arg: n }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [ra, e] });
         }
     }
@@ -3170,7 +3170,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // accumulator chain is one add (a reduction the unroller can split).
     if ty.is_int() && ty != Type::I128 {
         let (ra, rb) = (c.f.resolve(a), c.f.resolve(b));
-        let other = |c: &Cx, v: Value, acc: Value| match c.def(v) {
+        let other = |c: &Cx, v: Value, acc: Value| match c.value_def_data(v) {
             Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
                 if c.f.resolve(p) == acc {
                     Some(c.f.resolve(q))
@@ -3183,15 +3183,15 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             _ => None,
         };
         if let Some(x) = other(c, ra, rb)
-            && let Some(z) = c.konst(ty, 0)
+            && let Some(z) = c.const_value(ty, 0)
         {
-            let s2 = c.ins(InstData::Select { cond, args: [x, z] }, ty);
+            let s2 = c.emit_value(InstData::Select { cond, args: [x, z] }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, s2] });
         }
         if let Some(x) = other(c, rb, ra)
-            && let Some(z) = c.konst(ty, 0)
+            && let Some(z) = c.const_value(ty, 0)
         {
-            let s2 = c.ins(InstData::Select { cond, args: [z, x] }, ty);
+            let s2 = c.emit_value(InstData::Select { cond, args: [z, x] }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [ra, s2] });
         }
     }
@@ -3203,7 +3203,7 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
 /// Same bits, possibly another type of the same width: `x` itself or a
 /// `bitcast` (int <-> float lanes).
 fn same_bits(c: &mut Cx, x: Value, ty: Type) -> Act {
-    if c.ty(x) == ty {
+    if c.value_type(x) == ty {
         Act::Replace(x)
     } else {
         Act::Rewrite(InstData::Unary { op: UnaryOp::Bitcast, ty, arg: x })
@@ -3242,13 +3242,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     match d {
         InstData::Splat { shape, arg } => {
             if let Some((_, x)) = const_of(c.f, arg) {
-                return Act::Replace(c.vkonst(fold::vsplat(shape, x)));
+                return Act::Replace(c.emit_vconst(fold::vsplat(shape, x)));
             }
             // splat.64(extractlane.64(v, 0)) is v when v's halves are equal
             // (8-byte vectors are kept duplicated in a v128 between
             // lane-wise operations).
             if shape.lane_bits() == 64
-                && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
+                && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.value_def_data(arg)
                 && s2.lane_bits() == 64
                 && halves_equal(c.f, v, 6)
             {
@@ -3257,11 +3257,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::ExtractLane { shape, lane, arg } => {
-            let ty = shape.lane_ty();
-            if let Some(v) = c.vc(arg) {
-                return c.konst(ty, fold::lane(shape, v, lane as u32)).map_or(Act::Keep, Act::Replace);
+            let ty = shape.lane_type();
+            if let Some(v) = c.vconst_bits(arg) {
+                return c.const_value(ty, fold::lane(shape, v, lane as u32)).map_or(Act::Keep, Act::Replace);
             }
-            match c.def(arg) {
+            match c.value_def_data(arg) {
                 // Every lane of a splat is its operand.
                 Some(InstData::Splat { shape: s2, arg: x }) if s2.lane_bits() == shape.lane_bits() => same_bits(c, x, ty),
                 Some(InstData::InsertLane { shape: s2, lane: l2, args: [v, x] }) => {
@@ -3292,11 +3292,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             }
         }
         InstData::InsertLane { shape, lane, args: [v, x] } => {
-            if let (Some(vb), Some((_, xb))) = (c.vc(v), const_of(c.f, x)) {
-                return Act::Replace(c.vkonst(fold::set_lane(shape, vb, lane as u32, xb)));
+            if let (Some(vb), Some((_, xb))) = (c.vconst_bits(v), const_of(c.f, x)) {
+                return Act::Replace(c.emit_vconst(fold::set_lane(shape, vb, lane as u32, xb)));
             }
             // insertlane(v, extractlane(v, l), l) => v
-            if let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.def(x)
+            if let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.value_def_data(x)
                 && arg == v
                 && l2 == lane
                 && s2.lane_bits() == shape.lane_bits()
@@ -3304,7 +3304,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 return Act::Replace(v);
             }
             // A later insert into the same lane overwrites an earlier one.
-            if let Some(InstData::InsertLane { shape: s2, lane: l2, args: [v2, _] }) = c.def(v)
+            if let Some(InstData::InsertLane { shape: s2, lane: l2, args: [v2, _] }) = c.value_def_data(v)
                 && lane_bytes(s2, l2) == lane_bytes(shape, lane)
             {
                 return Act::Rewrite(InstData::InsertLane { shape, lane, args: [v2, x] });
@@ -3312,12 +3312,12 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VUnary { op, shape, arg } => {
-            if let Some(x) = c.vc(arg)
+            if let Some(x) = c.vconst_bits(arg)
                 && let Some(r) = fold::vunary(op, shape, x)
             {
-                return Act::Replace(c.vkonst(r));
+                return Act::Replace(c.emit_vconst(r));
             }
-            match (op, c.def(arg)) {
+            match (op, c.value_def_data(arg)) {
                 (UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Fneg, Some(InstData::VUnary { op: op2, shape: s2, arg: y }))
                     if op2 == op && (op == UnaryOp::Bnot || s2 == shape) =>
                 {
@@ -3327,10 +3327,10 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             }
         }
         InstData::VBinary { op, shape, args: [a, b] } => {
-            let (ca, cb) = (c.vc(a), c.vc(b));
+            let (ca, cb) = (c.vconst_bits(a), c.vconst_bits(b));
             if let (Some(x), Some(y)) = (ca, cb) {
                 if let Some(r) = fold::vbinary(op, shape, x, y) {
-                    return Act::Replace(c.vkonst(r));
+                    return Act::Replace(c.emit_vconst(r));
                 }
                 return Act::Keep;
             }
@@ -3342,13 +3342,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             }
             if a == b {
                 match op {
-                    Isub | Bxor => return Act::Replace(c.vkonst(0)),
+                    Isub | Bxor => return Act::Replace(c.emit_vconst(0)),
                     Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
                     _ => {}
                 }
             }
             let Some(k) = cb.and_then(|v| fold::splat_value(shape, v)) else { return Act::Keep };
-            let all = mask(shape.lane_ty(), u128::MAX);
+            let all = mask(shape.lane_type(), u128::MAX);
             let lane_amt = k % shape.lane_bits() as u128;
             match op {
                 Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
@@ -3362,18 +3362,18 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             }
         }
         InstData::VIcmp { cc, shape, args: [a, b] } => {
-            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
-                return Act::Replace(c.vkonst(fold::vicmp(cc, shape, x, y)));
+            if let (Some(x), Some(y)) = (c.vconst_bits(a), c.vconst_bits(b)) {
+                return Act::Replace(c.emit_vconst(fold::vicmp(cc, shape, x, y)));
             }
             if a == b {
                 let t = matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
-                return Act::Replace(c.vkonst(if t { u128::MAX } else { 0 }));
+                return Act::Replace(c.emit_vconst(if t { u128::MAX } else { 0 }));
             }
             Act::Keep
         }
         InstData::VFcmp { cc, shape, args: [a, b] } => {
-            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
-                return Act::Replace(c.vkonst(fold::vfcmp(cc, shape, x, y)));
+            if let (Some(x), Some(y)) = (c.vconst_bits(a), c.vconst_bits(b)) {
+                return Act::Replace(c.emit_vconst(fold::vfcmp(cc, shape, x, y)));
             }
             Act::Keep
         }
@@ -3381,19 +3381,19 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             if a == b {
                 return Act::Replace(a);
             }
-            match c.vc(m) {
+            match c.vconst_bits(m) {
                 Some(u128::MAX) => Act::Replace(a),
                 Some(0) => Act::Replace(b),
-                Some(mb) => match (c.vc(a), c.vc(b)) {
-                    (Some(x), Some(y)) => Act::Replace(c.vkonst(fold::vselect(mb, x, y))),
+                Some(mb) => match (c.vconst_bits(a), c.vconst_bits(b)) {
+                    (Some(x), Some(y)) => Act::Replace(c.emit_vconst(fold::vselect(mb, x, y))),
                     _ => Act::Keep,
                 },
                 None => Act::Keep,
             }
         }
         InstData::Shuffle { args: [a, b], idx } => {
-            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
-                return Act::Replace(c.vkonst(fold::shuffle(x, y, &idx)));
+            if let (Some(x), Some(y)) = (c.vconst_bits(a), c.vconst_bits(b)) {
+                return Act::Replace(c.emit_vconst(fold::shuffle(x, y, &idx)));
             }
             if idx.iter().enumerate().all(|(i, &k)| k as usize == i) {
                 return Act::Replace(a);
@@ -3418,17 +3418,17 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VReduce { op, shape, arg } => {
-            let ty = shape.lane_ty();
-            if let Some(v) = c.vc(arg)
+            let ty = shape.lane_type();
+            if let Some(v) = c.vconst_bits(arg)
                 && let Some(r) = fold::vreduce(op, shape, v) {
-                    return c.konst(ty, r).map_or(Act::Keep, Act::Replace);
+                    return c.const_value(ty, r).map_or(Act::Keep, Act::Replace);
                 }
-            if let Some(InstData::Splat { shape: s2, arg: x }) = c.def(arg)
+            if let Some(InstData::Splat { shape: s2, arg: x }) = c.value_def_data(arg)
                 && s2 == shape {
                     match op {
                         Smin | Smax | Umin | Umax => return Act::Replace(x),
                         Iadd => {
-                            let n = c.konst(ty, shape.lanes() as u128);
+                            let n = c.const_value(ty, shape.lanes() as u128);
                             return n.map_or(Act::Keep, |n| Act::Rewrite(InstData::Binary { op: Imul, args: [x, n] }));
                         }
                         _ => {}
@@ -3437,17 +3437,17 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VBitmask { shape, arg } => {
-            if let Some(v) = c.vc(arg) {
+            if let Some(v) = c.vconst_bits(arg) {
                 let w = shape.lane_bits();
                 let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
-                return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
+                return c.const_value(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8`).
-            if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
+            if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.value_def_data(arg)
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
-                    IntCC::Slt if c.vc(b) == Some(0) => Some(a),
-                    IntCC::Sgt if c.vc(a) == Some(0) => Some(b),
+                    IntCC::Slt if c.vconst_bits(b) == Some(0) => Some(a),
+                    IntCC::Sgt if c.vconst_bits(a) == Some(0) => Some(b),
                     _ => None,
                 }
             {

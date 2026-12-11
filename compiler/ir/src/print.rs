@@ -352,7 +352,7 @@ fn write_list(out: &mut String, f: &Function, l: ValueList) -> fmt::Result {
     Ok(())
 }
 
-fn write_bc(out: &mut String, f: &Function, bc: &BlockCall) -> fmt::Result {
+fn write_block_call(out: &mut String, f: &Function, bc: &BlockCall) -> fmt::Result {
     write!(out, "{}", bc.block)?;
     if !bc.args.is_empty() {
         out.push('(');
@@ -371,7 +371,7 @@ fn write_flags(out: &mut String, flags: MemFlags) {
     }
 }
 
-fn off(o: i64) -> impl fmt::Display {
+fn display_offset(o: i64) -> impl fmt::Display {
     fmt::from_fn(move |out| if o == 0 { Ok(()) } else { write!(out, "{o:+}") })
 }
 
@@ -408,16 +408,16 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         InstData::Load { ty, flags, addr, offset } => {
             write!(out, "load.{ty}")?;
             write_flags(out, flags);
-            write!(out, " {}{}", r(addr), off(offset as i64))
+            write!(out, " {}{}", r(addr), display_offset(offset as i64))
         }
         InstData::Store { flags, value, addr, offset } => {
             out.push_str("store");
             write_flags(out, flags);
-            write!(out, " {}, {}{}", r(value), r(addr), off(offset as i64))
+            write!(out, " {}, {}{}", r(value), r(addr), display_offset(offset as i64))
         }
         InstData::VariadicStart => write!(out, "variadic_start"),
-        InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
-        InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
+        InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, display_offset(offset as i64)),
+        InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), display_offset(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),
         InstData::Call { callee, args } => {
             write!(out, "call {}(", sym_name(decls, Symbol::Func(callee)))?;
@@ -473,25 +473,25 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
-            write_bc(out, f, dest)
+            write_block_call(out, f, dest)
         }
         InstData::Brif { cond, ref then_dest, ref else_dest } => {
             write!(out, "brif {}, ", r(cond))?;
-            write_bc(out, f, then_dest)?;
+            write_block_call(out, f, then_dest)?;
             out.push_str(", ");
-            write_bc(out, f, else_dest)
+            write_block_call(out, f, else_dest)
         }
         InstData::Switch { arg, table } => {
             let t = &f.switches[table.index()];
             write!(out, "switch {}, ", r(arg))?;
-            write_bc(out, f, &t.default)?;
+            write_block_call(out, f, &t.default)?;
             out.push_str(" [");
             for (i, (v, bc)) in t.cases.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
                 write!(out, "{v}: ")?;
-                write_bc(out, f, bc)?;
+                write_block_call(out, f, bc)?;
             }
             out.push(']');
             Ok(())
@@ -511,9 +511,9 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::Invoke { ref normal, ref unwind, catch } => {
             out.push_str("invoke ");
-            write_bc(out, f, normal)?;
+            write_block_call(out, f, normal)?;
             out.push_str(if catch { ", catch " } else { ", unwind " });
-            write_bc(out, f, unwind)
+            write_block_call(out, f, unwind)
         }
     }
 }

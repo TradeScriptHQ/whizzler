@@ -70,7 +70,7 @@ pub fn mask(ty: Type, bits: u128) -> u128 {
 }
 
 #[inline]
-pub fn sext(ty: Type, bits: u128) -> i128 {
+pub fn sign_extend(ty: Type, bits: u128) -> i128 {
     let s = 128 - ty.bits();
     ((bits << s) as i128) >> s
 }
@@ -89,7 +89,7 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
 /// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
 /// addresses with strong references, nonzero constants, and selects/extensions of those).
 pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
-    fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
+    fn is_nonzero_rec(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
         match f.value_inst_data(f.resolve(v)) {
             Some(&InstData::Iconst { ty, imm }) => mask(ty, imm as i128 as u128) != 0,
             Some(InstData::Unary { op: UnaryOp::NonNull, .. })
@@ -102,8 +102,8 @@ pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
                 };
                 linkage != Linkage::WeakImport
             }
-            Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => go(f, decls, arg, d + 1),
-            Some(&InstData::Select { args: [a, b], .. }) if d < 4 => go(f, decls, a, d + 1) && go(f, decls, b, d + 1),
+            Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => is_nonzero_rec(f, decls, arg, d + 1),
+            Some(&InstData::Select { args: [a, b], .. }) if d < 4 => is_nonzero_rec(f, decls, a, d + 1) && is_nonzero_rec(f, decls, b, d + 1),
             // x + k with k != 0 that cannot wrap (niche-encoded enum
             // discriminants: `uext(tag - base) + 1`).
             Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
@@ -114,11 +114,11 @@ pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
                 };
                 no_wrap(a, b) || no_wrap(b, a)
             }
-            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if d < 4 => go(f, decls, a, d + 1) || go(f, decls, b, d + 1),
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if d < 4 => is_nonzero_rec(f, decls, a, d + 1) || is_nonzero_rec(f, decls, b, d + 1),
             _ => false,
         }
     }
-    go(f, decls, v, 0)
+    is_nonzero_rec(f, decls, v, 0)
 }
 
 /// If `v` is an integer constant, its type and (masked) bits.
@@ -133,7 +133,7 @@ pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
 /// An integer constant of at most 64 bits as a signed value of its type:
 /// an `i32` pointer offset of `0xffff_fffc` is -4.
 #[inline]
-pub fn iconst_sext(f: &Function, v: Value) -> Option<i64> {
+pub fn iconst_signed(f: &Function, v: Value) -> Option<i64> {
     match *f.value_inst_data(v)? {
         InstData::Iconst { ty, imm } if ty.is_int() && ty.bits() <= 64 => {
             let sh = 64 - ty.bits();
@@ -184,7 +184,7 @@ pub fn vconst_data(bits: u128) -> InstData {
 
 /// Creates (but does not place) a `vconst`.
 pub fn make_vconst(f: &mut Function, bits: u128) -> (Inst, Value) {
-    make1(f, vconst_data(bits), Type::V128)
+    make_single_result_inst(f, vconst_data(bits), Type::V128)
 }
 
 /// Creates (but does not place) a constant instruction.
@@ -195,7 +195,7 @@ pub fn make_const(f: &mut Function, ty: Type, bits: u128) -> Option<(Inst, Value
 }
 
 /// Creates (but does not place) a one-result instruction.
-pub fn make1(f: &mut Function, d: InstData, ty: Type) -> (Inst, Value) {
+pub fn make_single_result_inst(f: &mut Function, d: InstData, ty: Type) -> (Inst, Value) {
     let i = f.make_inst(d, &[ty]);
     (i, f.first_result(i))
 }
@@ -659,7 +659,7 @@ pub struct Analyses {
 impl Analyses {
     /// The dominator tree (of [`analyses_dom`] and [`analyses_loops`]).
     #[inline]
-    pub fn dt(&self) -> &DomTree {
+    pub fn dom_tree(&self) -> &DomTree {
         self.dt.get().expect("analyses fetched without the dominator tree")
     }
     /// The reachable blocks in reverse post-order (of [`analyses_rpo`], or
@@ -695,7 +695,7 @@ impl Analyses {
     }
     /// The loops (of [`analyses_loops`]).
     #[inline]
-    pub fn li(&self) -> &LoopInfo {
+    pub fn loop_info(&self) -> &LoopInfo {
         self.li.get().expect("analyses fetched without the loops")
     }
 }
@@ -866,12 +866,12 @@ pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
 /// [`analyses`] with the dominator tree and the loops.
 pub fn analyses_loops(f: &Function) -> Rc<Analyses> {
     let a = analyses_dom(f);
-    a.li.get_or_init(|| LoopInfo::compute(f, &a.cfg, a.dt()));
+    a.li.get_or_init(|| LoopInfo::compute(f, &a.cfg, a.dom_tree()));
     a
 }
 
 #[inline(always)]
-fn res_in_place(values: &[ValueData], v: &mut Value) {
+fn resolve_value_in_place(values: &[ValueData], v: &mut Value) {
     if let ValueDef::Alias(mut t) = values[v.index()].def {
         while let ValueDef::Alias(next) = values[t.index()].def {
             t = next;
@@ -881,7 +881,7 @@ fn res_in_place(values: &[ValueData], v: &mut Value) {
 }
 
 #[inline(always)]
-fn res_in_place_bloom(values: &[ValueData], v: &mut Value, bloom: u64) {
+fn resolve_value_in_place_bloom(values: &[ValueData], v: &mut Value, bloom: u64) {
     if (bloom >> (v.0 & 63)) & 1 != 0
         && let ValueDef::Alias(mut t) = values[v.index()].def
     {
@@ -893,23 +893,23 @@ fn res_in_place_bloom(values: &[ValueData], v: &mut Value, bloom: u64) {
 }
 
 #[inline]
-fn res_list(values: &[ValueData], pool: &mut [Value], l: ValueList) {
+fn resolve_value_list(values: &[ValueData], pool: &mut [Value], l: ValueList) {
     for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
-        res_in_place(values, v);
+        resolve_value_in_place(values, v);
     }
 }
 
 #[inline]
-fn res_list_bloom(values: &[ValueData], pool: &mut [Value], l: ValueList, bloom: u64) {
+fn resolve_value_list_bloom(values: &[ValueData], pool: &mut [Value], l: ValueList, bloom: u64) {
     for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
-        res_in_place_bloom(values, v, bloom);
+        resolve_value_in_place_bloom(values, v, bloom);
     }
 }
 
 /// Resolves the operands of `inst` in place (no allocation).
 pub fn resolve_args(f: &mut Function, inst: Inst) {
     let Function { insts, values, pool, switches, .. } = f;
-    let r = |v: &mut Value| res_in_place(values, v);
+    let r = |v: &mut Value| resolve_value_in_place(values, v);
     match &mut insts[inst.index()] {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
@@ -972,29 +972,29 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
                 r(a);
             }
         }
-        InstData::Call { args, .. } => res_list(values, pool, *args),
+        InstData::Call { args, .. } => resolve_value_list(values, pool, *args),
         InstData::CallIndirect { callee, args, .. } => {
             r(callee);
-            res_list(values, pool, *args);
+            resolve_value_list(values, pool, *args);
         }
-        InstData::Jump { dest } => res_list(values, pool, dest.args),
+        InstData::Jump { dest } => resolve_value_list(values, pool, dest.args),
         InstData::Brif { cond, then_dest, else_dest } => {
             r(cond);
-            res_list(values, pool, then_dest.args);
-            res_list(values, pool, else_dest.args);
+            resolve_value_list(values, pool, then_dest.args);
+            resolve_value_list(values, pool, else_dest.args);
         }
         InstData::Switch { arg, table } => {
             r(arg);
             let t = &switches[table.index()];
             for (_, bc) in &t.cases {
-                res_list(values, pool, bc.args);
+                resolve_value_list(values, pool, bc.args);
             }
-            res_list(values, pool, t.default.args);
+            resolve_value_list(values, pool, t.default.args);
         }
-        InstData::Return { args } => res_list(values, pool, *args),
+        InstData::Return { args } => resolve_value_list(values, pool, *args),
         InstData::Invoke { normal, unwind, .. } => {
-            res_list(values, pool, normal.args);
-            res_list(values, pool, unwind.args);
+            resolve_value_list(values, pool, normal.args);
+            resolve_value_list(values, pool, unwind.args);
         }
     }
 }
@@ -1007,7 +1007,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         return;
     }
     let Function { insts, values, pool, switches, .. } = f;
-    let r = |v: &mut Value| res_in_place_bloom(values, v, bloom);
+    let r = |v: &mut Value| resolve_value_in_place_bloom(values, v, bloom);
     match &mut insts[inst.index()] {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
@@ -1070,29 +1070,29 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
                 r(a);
             }
         }
-        InstData::Call { args, .. } => res_list_bloom(values, pool, *args, bloom),
+        InstData::Call { args, .. } => resolve_value_list_bloom(values, pool, *args, bloom),
         InstData::CallIndirect { callee, args, .. } => {
             r(callee);
-            res_list_bloom(values, pool, *args, bloom);
+            resolve_value_list_bloom(values, pool, *args, bloom);
         }
-        InstData::Jump { dest } => res_list_bloom(values, pool, dest.args, bloom),
+        InstData::Jump { dest } => resolve_value_list_bloom(values, pool, dest.args, bloom),
         InstData::Brif { cond, then_dest, else_dest } => {
             r(cond);
-            res_list_bloom(values, pool, then_dest.args, bloom);
-            res_list_bloom(values, pool, else_dest.args, bloom);
+            resolve_value_list_bloom(values, pool, then_dest.args, bloom);
+            resolve_value_list_bloom(values, pool, else_dest.args, bloom);
         }
         InstData::Switch { arg, table } => {
             r(arg);
             let t = &switches[table.index()];
             for (_, bc) in &t.cases {
-                res_list_bloom(values, pool, bc.args, bloom);
+                resolve_value_list_bloom(values, pool, bc.args, bloom);
             }
-            res_list_bloom(values, pool, t.default.args, bloom);
+            resolve_value_list_bloom(values, pool, t.default.args, bloom);
         }
-        InstData::Return { args } => res_list_bloom(values, pool, *args, bloom),
+        InstData::Return { args } => resolve_value_list_bloom(values, pool, *args, bloom),
         InstData::Invoke { normal, unwind, .. } => {
-            res_list_bloom(values, pool, normal.args, bloom);
-            res_list_bloom(values, pool, unwind.args, bloom);
+            resolve_value_list_bloom(values, pool, normal.args, bloom);
+            resolve_value_list_bloom(values, pool, unwind.args, bloom);
         }
     }
 }
@@ -1247,7 +1247,7 @@ pub fn may_have_loops(f: &Function) -> bool {
 /// Flags loads through [`Function::ro_args`] (in bounds) `readonly notrap
 /// scoped`, including loads that inlining brought in. Returns true if any
 /// flag changed.
-pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
+pub fn mark_readonly_arg_loads(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     if f.ro_args.is_empty() {
         return false;

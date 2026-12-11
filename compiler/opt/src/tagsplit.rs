@@ -52,9 +52,9 @@ fn has_calling_loop(f: &Function, root: Block, hot: &[Block]) -> bool {
     let mut calls = hot.iter().copied().filter(|&b| f.block_insts(b).iter().any(|&i| f.inst(i).is_call()));
     let Some(first) = calls.next() else { return false };
     let ana = analyses_loops(f);
-    let li = ana.li();
+    let li = ana.loop_info();
     std::iter::once(first).chain(calls).any(|b| {
-        li.block_loop[b.index()].is_some_and(|i| ana.dt().dominates(root, li.loops[i as usize].header))
+        li.block_loop[b.index()].is_some_and(|i| ana.dom_tree().dominates(root, li.loops[i as usize].header))
     })
 }
 
@@ -211,7 +211,7 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let mut cleanup = None;
     let mut region = Vec::new();
     let mut hot = Vec::new();

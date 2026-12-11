@@ -3,7 +3,7 @@
 //! Each worker slot `0..N` in `$WHIZZLER_HOME/daemon/` has a lockfile
 //! (`worker-<i>.lock`) and Unix socket (`worker-<i>.sock`; in a short
 //! directory of its own when the path there is too long for a socket, see
-//! `make_sock_dir`). Parallel Cargo
+//! `create_socket_dir`). Parallel Cargo
 //! `rustc` wrapper invocations acquire a free slot via non-blocking `flock`,
 //! spawn a detached `whizzlerd --idle-secs 300` on demand if that slot isn't
 //! running yet, and run the compilation in-process with exact `stdout`/`stderr`
@@ -43,7 +43,7 @@ const LONGEST_SOCK_NAME: &str = "worker-31.sock";
 /// The longest path a Unix socket can be bound or connected at: `sun_path`
 /// holds it and a NUL (104 bytes in all on macOS, 108 on Linux).
 #[cfg(unix)]
-fn max_sock_path_len() -> usize {
+fn max_socket_path_len() -> usize {
     // SAFETY: `sockaddr_un` is plain data, for which all zeroes is a value.
     let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_path.len() - 1
@@ -51,15 +51,15 @@ fn max_sock_path_len() -> usize {
 
 /// Do the sockets of a pool fit in `dir`?
 #[cfg(unix)]
-fn sock_fits(dir: &Path) -> bool {
-    dir.join(LONGEST_SOCK_NAME).as_os_str().len() <= max_sock_path_len()
+fn socket_path_fits(dir: &Path) -> bool {
+    dir.join(LONGEST_SOCK_NAME).as_os_str().len() <= max_socket_path_len()
 }
 
 /// Where the sockets of a pool go when they do not fit beside its
 /// lockfiles: `/tmp`, or failing that the system's temporary directory
 /// (per user on macOS).
 #[cfg(unix)]
-fn sock_roots() -> Vec<PathBuf> {
+fn socket_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/tmp")];
     let temp = std::env::temp_dir();
     if temp.components().ne(roots[0].components()) {
@@ -78,7 +78,7 @@ fn user_dir_name() -> String {
 /// The name of the short directory for the sockets of the pool in `pool`
 /// (absolute): one per `WHIZZLER_HOME`.
 #[cfg(unix)]
-fn sock_key(pool: &Path) -> String {
+fn socket_dir_key(pool: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     crate::sha256::hex_of(pool.as_os_str().as_bytes())[..16].to_string()
 }
@@ -91,21 +91,21 @@ fn sock_key(pool: &Path) -> String {
 /// fits and both directories are private to the user
 /// (`private_tmp::user_dir_in`). The error says why there is none.
 #[cfg(unix)]
-fn make_sock_dir(pool: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+fn create_socket_dir(pool: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let pool = std::path::absolute(pool).map_err(|e| format!("{}: {e}", pool.display()))?;
-    if sock_fits(&pool) {
+    if socket_path_fits(&pool) {
         crate::store::create_private_dir_all(&pool).map_err(|e| format!("{}: {e}", pool.display()))?;
         return Ok(pool);
     }
-    let (user, key) = (user_dir_name(), sock_key(&pool));
+    let (user, key) = (user_dir_name(), socket_dir_key(&pool));
     let mut why = format!(
         "a socket in {} would be longer than {} bytes",
         pool.display(),
-        max_sock_path_len()
+        max_socket_path_len()
     );
     for root in roots {
         let dir = root.join(&user).join(&key);
-        if !sock_fits(&dir) {
+        if !socket_path_fits(&dir) {
             why.push_str(&format!("; so would one in {}", dir.display()));
             continue;
         }
@@ -119,20 +119,20 @@ fn make_sock_dir(pool: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Err(why)
 }
 
-/// The directories `make_sock_dir(pool, roots)` may have put sockets in:
+/// The directories `create_socket_dir(pool, roots)` may have put sockets in:
 /// `pool`, or else the short directories for it that are there and the
 /// user's own. Nothing is created.
 #[cfg(unix)]
-fn sock_dirs(pool: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+fn socket_dirs(pool: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     let pool = std::path::absolute(pool).unwrap_or_else(|_| pool.to_path_buf());
-    if sock_fits(&pool) {
+    if socket_path_fits(&pool) {
         return vec![pool];
     }
-    let (user, key) = (user_dir_name(), sock_key(&pool));
+    let (user, key) = (user_dir_name(), socket_dir_key(&pool));
     roots
         .iter()
         .map(|root| root.join(&user).join(&key))
-        .filter(|dir| sock_fits(dir) && crate::private_tmp::check_user_dir(dir).is_ok())
+        .filter(|dir| socket_path_fits(dir) && crate::private_tmp::check_user_dir(dir).is_ok())
         .collect()
 }
 
@@ -254,7 +254,7 @@ struct SlotLock {
 
 #[cfg(unix)]
 fn try_acquire_slot(dir: &Path, workers: usize) -> Option<SlotLock> {
-    let socks = make_sock_dir(dir, &sock_roots()).map_err(|why| warn_cannot_listen(&why)).ok()?;
+    let socks = create_socket_dir(dir, &socket_roots()).map_err(|why| warn_cannot_listen(&why)).ok()?;
     let start = (std::process::id() as usize) % workers;
     for offset in 0..workers {
         let idx = (start + offset) % workers;
@@ -755,7 +755,7 @@ pub fn try_compile(
 #[cfg(unix)]
 pub(crate) fn stop_all() -> usize {
     let dir = pool_dir();
-    let socks = sockets(&sock_dirs(&dir, &sock_roots()));
+    let socks = sockets(&socket_dirs(&dir, &socket_roots()));
     let mut conns = Vec::new();
     for p in &socks {
         if let Ok(mut s) = UnixStream::connect(p) {
@@ -791,11 +791,11 @@ pub(crate) fn stop_all() -> usize {
 }
 
 #[cfg(unix)]
-pub fn cmd(args: &[String]) -> i32 {
+pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("status") => {
             let dir = pool_dir();
-            let dirs = sock_dirs(&dir, &sock_roots());
+            let dirs = socket_dirs(&dir, &socket_roots());
             let mut active = 0usize;
             for p in sockets(&dirs) {
                 if let Ok(mut s) = UnixStream::connect(&p) {
@@ -832,7 +832,7 @@ pub fn cmd(args: &[String]) -> i32 {
 }
 
 #[cfg(not(unix))]
-pub fn cmd(_args: &[String]) -> i32 {
+pub fn run(_args: &[String]) -> i32 {
     eprintln!("whizzler daemon is currently supported on Unix hosts only");
     1
 }
@@ -846,9 +846,9 @@ mod tests {
     #[test]
     fn the_socket_path_limit_is_the_platforms() {
         #[cfg(target_os = "macos")]
-        assert_eq!(max_sock_path_len(), 103);
+        assert_eq!(max_socket_path_len(), 103);
         #[cfg(target_os = "linux")]
-        assert_eq!(max_sock_path_len(), 107);
+        assert_eq!(max_socket_path_len(), 107);
         // A socket at the limit binds; one byte longer does not.
         let dir = PathBuf::from(format!("/tmp/whizzler-tool-test-{}-sock-limit", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -857,18 +857,18 @@ mod tests {
             let prefix = format!("{}/", dir.display());
             PathBuf::from(format!("{prefix}{}", "s".repeat(len - prefix.len())))
         };
-        let longest = at(max_sock_path_len());
-        assert_eq!(longest.as_os_str().len(), max_sock_path_len());
+        let longest = at(max_socket_path_len());
+        assert_eq!(longest.as_os_str().len(), max_socket_path_len());
         drop(UnixListener::bind(&longest).unwrap());
-        assert!(UnixListener::bind(at(max_sock_path_len() + 1)).is_err());
+        assert!(UnixListener::bind(at(max_socket_path_len() + 1)).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn short_homes_keep_their_sockets_beside_the_lockfiles() {
         let pool = Path::new("/Users/someone/.whizzler/daemon");
-        assert!(sock_fits(pool));
-        assert_eq!(sock_dirs(pool, &sock_roots()), [pool]);
+        assert!(socket_path_fits(pool));
+        assert_eq!(socket_dirs(pool, &socket_roots()), [pool]);
     }
 
     /// The home `fast_edit_gate.rs` builds in, under macOS's `$TMPDIR`, put
@@ -877,14 +877,14 @@ mod tests {
     fn long_homes_get_sockets_that_fit() {
         let home = crate::store::test_dir("sock-long-home").join("whizzler-fast-edit-gate-123456789").join("x".repeat(40)).join("home");
         let pool = home.join("daemon");
-        assert!(pool.join(LONGEST_SOCK_NAME).as_os_str().len() > max_sock_path_len());
+        assert!(pool.join(LONGEST_SOCK_NAME).as_os_str().len() > max_socket_path_len());
         assert!(UnixListener::bind(pool.join(LONGEST_SOCK_NAME)).is_err());
 
-        let roots = sock_roots();
-        let dir = make_sock_dir(&pool, &roots).unwrap();
+        let roots = socket_roots();
+        let dir = create_socket_dir(&pool, &roots).unwrap();
         assert_eq!(dir.parent().unwrap(), Path::new("/tmp").join(user_dir_name()));
         let sock = dir.join(LONGEST_SOCK_NAME);
-        assert!(sock.as_os_str().len() <= max_sock_path_len(), "{} is too long", sock.display());
+        assert!(sock.as_os_str().len() <= max_socket_path_len(), "{} is too long", sock.display());
         for d in [dir.parent().unwrap(), &dir] {
             assert_eq!(fs::symlink_metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
         }
@@ -894,12 +894,12 @@ mod tests {
         // A worker can listen there, and `whizzler daemon stop` finds it.
         let listener = UnixListener::bind(&sock).unwrap();
         UnixStream::connect(&sock).unwrap();
-        assert!(sockets(&sock_dirs(&pool, &roots)).contains(&sock));
+        assert!(sockets(&socket_dirs(&pool, &roots)).contains(&sock));
         drop(listener);
 
         // The same directory for the same home, another for another home.
-        assert_eq!(make_sock_dir(&pool, &roots).unwrap(), dir);
-        let other = make_sock_dir(&home.join("other").join("daemon"), &roots).unwrap();
+        assert_eq!(create_socket_dir(&pool, &roots).unwrap(), dir);
+        let other = create_socket_dir(&home.join("other").join("daemon"), &roots).unwrap();
         assert_ne!(other, dir);
         for d in [&dir, &other] {
             fs::remove_dir_all(d).unwrap();
@@ -921,11 +921,11 @@ mod tests {
         fs::set_permissions(bad.join(user_dir_name()), fs::Permissions::from_mode(0o777)).unwrap();
         let pool = crate::store::test_dir("sock-roots").join("y".repeat(100)).join("daemon");
         let roots = [bad.clone(), good.clone()];
-        let dir = make_sock_dir(&pool, &roots).unwrap();
+        let dir = create_socket_dir(&pool, &roots).unwrap();
         assert!(dir.starts_with(good.join(user_dir_name())), "{}", dir.display());
-        assert_eq!(sock_dirs(&pool, &roots), [dir]);
+        assert_eq!(socket_dirs(&pool, &roots), [dir]);
         // With nowhere to go, the error says why.
-        let why = make_sock_dir(&pool, &roots[..1]).unwrap_err();
+        let why = create_socket_dir(&pool, &roots[..1]).unwrap_err();
         assert!(why.contains("longer than") && why.contains("not a directory private"), "{why}");
         fs::remove_dir_all(&base).unwrap();
         fs::remove_dir_all(crate::store::test_dir("sock-roots")).unwrap();

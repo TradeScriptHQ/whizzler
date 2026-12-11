@@ -63,14 +63,14 @@ const MIN_SAVED: isize = 1;
 const MAX_CANDS: usize = 64;
 
 #[inline]
-fn is_konst(d: &InstData) -> bool {
+fn is_const(d: &InstData) -> bool {
     matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. })
 }
 
 /// The constant behind an operand, if it is one.
-fn konst(f: &Function, v: Value) -> Option<InstData> {
+fn const_value(f: &Function, v: Value) -> Option<InstData> {
     let d = f.value_inst_data(v)?;
-    is_konst(d).then_some(*d)
+    is_const(d).then_some(*d)
 }
 
 /// `i` with its operands blanked out (`None`: never moved).
@@ -286,10 +286,10 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out
     let (ia, ib) = (f.block_insts(a), f.block_insts(b));
     let (mut pa, mut pb) = (ia.len(), ib.len());
     loop {
-        while pa > 0 && is_konst(f.inst(ia[pa - 1])) {
+        while pa > 0 && is_const(f.inst(ia[pa - 1])) {
             pa -= 1;
         }
-        while pb > 0 && is_konst(f.inst(ib[pb - 1])) {
+        while pb > 0 && is_const(f.inst(ib[pb - 1])) {
             pb -= 1;
         }
         if pa == 0 || pb == 0 || out.len() >= MAX_TAIL {
@@ -377,8 +377,8 @@ fn classify_with_params(
                         if u != v {
                             src = match src {
                                 Src::Shared(_) | Src::Const(_) => {
-                                    let ku = *ku.get_or_insert_with(|| konst(f, u));
-                                    if ku.is_some() && ku == konst(f, v) {
+                                    let ku = *ku.get_or_insert_with(|| const_value(f, u));
+                                    if ku.is_some() && ku == const_value(f, v) {
                                         Src::Const(u)
                                     } else {
                                         Src::Param
@@ -473,7 +473,7 @@ fn merge_const_blocks(f: &mut Function) -> bool {
             InstData::Trap { code } => (2u64 << 60) | (code.0 as u64),
             _ => continue,
         };
-        if body.iter().all(|&i| is_konst(f.inst(i))) {
+        if body.iter().all(|&i| is_const(f.inst(i))) {
             cands.push((bucket_key, b));
         }
     }
@@ -604,7 +604,7 @@ fn merge_const_blocks(f: &mut Function) -> bool {
                 let v = f.resolve(v);
                 if let ValueDef::Result(def, _) = f.value_def(v)
                     && inst_block[def.index()] == b.0
-                    && let Some(d) = konst(f, v)
+                    && let Some(d) = const_value(f, v)
                 {
                     ArgKey::Konst(d)
                 } else {
@@ -702,10 +702,10 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
             }
             // With 32-bit pointers, the sum and the access offset both wrap
             // modulo 2^32 (see `disjoint`): the constant is a signed `i32`.
-            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() => {
-                let step = match crate::util::iconst_sext(f, b) {
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.pointer_type() => {
+                let step = match crate::util::iconst_signed(f, b) {
                     Some(k) => Some((a, k)),
-                    None => crate::util::iconst_sext(f, a).map(|k| (b, k)),
+                    None => crate::util::iconst_signed(f, a).map(|k| (b, k)),
                 };
                 if let Some((other, k)) = step
                     && let Some(sum) = off.checked_add(k)
@@ -840,7 +840,7 @@ fn plan_store_sink(
             let vals: SmallVec<[Value; 8]> = tails.iter().map(|t| t[pos(t, k).unwrap()].2).collect();
             let src = if vals.iter().all(|&v| v == vals[0]) && above(vals[0]) {
                 Stored::Shared(vals[0])
-            } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
+            } else if const_value(f, vals[0]).is_some() && vals.iter().all(|&v| const_value(f, v) == const_value(f, vals[0])) {
                 Stored::Const(vals[0])
             } else {
                 Stored::Param(tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
@@ -885,7 +885,7 @@ fn emit_sunk_stores(
         let addr = match k.base {
             StoreBase::Value(v) => v,
             StoreBase::Slot(slot) => *slot_of.entry(slot).or_insert_with(|| {
-                let ptr_ty = f.ptr_ty();
+                let ptr_ty = f.pointer_type();
                 let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[ptr_ty]);
                 head.push(si);
                 f.first_result(si)
@@ -965,7 +965,7 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
     for j in joins_in_layout {
         let preds = cfg_ana.cfg.preds(j);
         let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
-        let dt = dom_ana.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+        let dt = dom_ana.get_or_insert_with(|| crate::util::analyses_dom(f)).dom_tree();
         if !dt.is_reachable(j) {
             continue;
         }
@@ -1093,7 +1093,7 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
                         .collect();
                     let src = if vals.iter().all(|&v| v == vals[0]) && above(f, vals[0]) {
                         Stored::Shared(vals[0])
-                    } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
+                    } else if const_value(f, vals[0]).is_some() && vals.iter().all(|&v| const_value(f, v) == const_value(f, vals[0])) {
                         Stored::Const(vals[0])
                     } else {
                         let idx = base_tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
@@ -1307,7 +1307,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             }
             _ => continue,
         };
-        let Some(prev) = f.block_insts(b).iter().rev().skip(1).copied().find(|&i| !is_konst(f.inst(i))) else { continue };
+        let Some(prev) = f.block_insts(b).iter().rev().skip(1).copied().find(|&i| !is_const(f.inst(i))) else { continue };
         let Some(prev) = shape(f, decls, prev) else {
             continue;
         };
@@ -1542,7 +1542,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                             }
                         }
                         let members = (n + 1) as isize;
-                        let moves = tuples.iter().filter(|tu| tu.iter().any(|&v| konst(f, v).is_none())).count() as isize;
+                        let moves = tuples.iter().filter(|tu| tu.iter().any(|&v| const_value(f, v).is_none())).count() as isize;
                         // Machine instructions, roughly: a call also sets its arguments.
                         let body: isize = lead_tail[1..len]
                             .iter()
@@ -1677,7 +1677,7 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 if let Some((e, to)) = jump {
                     let p = f.create_block();
                     f.blocks[p.index()].cold = true;
-                    let ptr_ty = f.ptr_ty();
+                    let ptr_ty = f.pointer_type();
                     let lp = f.make_inst(InstData::LandingPad, &[ptr_ty]);
                     let ne = f.first_result(lp);
                     let mut rest = ops[nu..].iter().copied();
@@ -1726,7 +1726,7 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
             .iter()
             .copied()
             .filter(|&i| {
-                !is_konst(f.inst(i)) || {
+                !is_const(f.inst(i)) || {
                     let v = f.first_result(i);
                     used.contains(&v) || ext.get(v.index()).copied().unwrap_or(true)
                 }

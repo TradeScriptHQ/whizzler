@@ -32,7 +32,7 @@ pub const fn xmm(n: u8) -> PReg {
     PReg(16 + n)
 }
 #[inline]
-pub fn rr(p: PReg) -> Reg {
+pub fn preg_to_reg(p: PReg) -> Reg {
     Reg::preg(p)
 }
 #[inline]
@@ -41,7 +41,7 @@ pub fn is_xmm(p: PReg) -> bool {
 }
 /// Hardware register number (0-15).
 #[inline]
-pub fn hw(p: PReg) -> u8 {
+pub fn hw_encoding(p: PReg) -> u8 {
     p.0 & 15
 }
 
@@ -90,6 +90,6 @@ pub fn reg_env() -> RegEnv {
 
 /// Allocatable-or-ABI register (appears as an allocator operand).
 #[inline]
-pub fn is_ra_preg(p: PReg) -> bool {
+pub fn is_allocatable_preg(p: PReg) -> bool {
     p.0 < 32 && p != RSP && p != RBP && p != R11 && p != XMM15
 }

@@ -196,9 +196,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                                 let ns = if k == 0 {
                                     fa.src
                                 } else {
-                                    let ptr_ty = f.ptr_ty();
+                                    let ptr_ty = f.pointer_type();
                                     let (ci, c) = make_const(f, ptr_ty, k as u64 as u128).unwrap();
-                                    let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [fa.src, c] }, ptr_ty);
+                                    let (ai, a) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [fa.src, c] }, ptr_ty);
                                     f.blocks[b.index()].insts.insert(idx, ai);
                                     f.blocks[b.index()].insts.insert(idx, ci);
                                     idx += 2;
@@ -387,7 +387,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         return false;
     }
     let ana_dom = crate::util::analyses_dom(f);
-    let dt = ana_dom.dt();
+    let dt = ana_dom.dom_tree();
     let mut changed = false;
     let mut fresh: Option<AliasInfo> = None;
     let mut fresh_stale = false;
@@ -452,7 +452,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                 // that may have introduced addresses.
                 let src_loc = loc(f, ms, 0, mlen);
                 let alias = if fresh_stale {
-                    fresh.get_or_insert_with(|| AliasInfo::compute_with_order_cx(f, ana.rpo(), Some(cx)))
+                    fresh.get_or_insert_with(|| AliasInfo::compute_with_order_and_ctx(f, ana.rpo(), Some(cx)))
                 } else {
                     alias
                 };
@@ -501,9 +501,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                     let to = if rel == 0 {
                         d
                     } else {
-                        let ptr_ty = f.ptr_ty();
+                        let ptr_ty = f.pointer_type();
                         let (ci, c) = make_const(f, ptr_ty, rel as u64 as u128).unwrap();
-                        let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
+                        let (ai, a) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
                         order.extend([ci, ai]);
                         a
                     };
@@ -613,15 +613,15 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
         if calls > 1 && len - kept < NARROW_CALL * (calls - 1) {
             continue;
         }
-        let ptr_ty = f.ptr_ty();
+        let ptr_ty = f.pointer_type();
         let mut new: Vec<Inst> = Vec::new();
         for &(a, e) in &merged {
             let (dp, sp) = if a == 0 {
                 (d, src)
             } else {
                 let (ci, c) = make_const(f, ptr_ty, a as u128).unwrap();
-                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
-                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, c] }, ptr_ty);
+                let (di, dv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
+                let (si, sv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, c] }, ptr_ty);
                 new.extend([ci, di, si]);
                 (dv, sv)
             };
@@ -981,8 +981,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         // Merge: the accesses go to the destination, the copy disappears.
         for &(ai, operand, r) in &plan {
             let mut addr_at = |f: &mut Function, offset: i32| {
-                let ptr_ty = f.ptr_ty();
-                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, ptr_ty);
+                let ptr_ty = f.pointer_type();
+                let (ni, nv) = make_single_result_inst(f, InstData::StackAddr { slot: ds, offset }, ptr_ty);
                 placed.entry(ai).or_default().push(ni);
                 nv
             };

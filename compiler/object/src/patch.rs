@@ -61,7 +61,7 @@ pub enum PatchOutcome {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn rd_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
     let bytes: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or_else(|| format!("out-of-bounds u32 read at {off:#x}"))?
@@ -71,7 +71,7 @@ fn rd_u32(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 #[inline]
-fn rd_u64(buf: &[u8], off: usize) -> Result<u64, String> {
+fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
     let bytes: [u8; 8] = buf
         .get(off..off + 8)
         .ok_or_else(|| format!("out-of-bounds u64 read at {off:#x}"))?
@@ -81,17 +81,17 @@ fn rd_u64(buf: &[u8], off: usize) -> Result<u64, String> {
 }
 
 #[inline]
-fn wr_u16(buf: &mut [u8], off: usize, val: u16) {
+fn write_le_u16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
 #[inline]
-fn wr_u32(buf: &mut [u8], off: usize, val: u32) {
+fn write_le_u32(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
 #[inline]
-fn wr_u64(buf: &mut [u8], off: usize, val: u64) {
+fn write_le_u64(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
@@ -185,11 +185,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Write a compact sorted-by-hash symbol index beside a prepared executable so
 /// subsequent mmap patches resolve `needed_syms` in O(K log N) (<1ms) instead
 /// of scanning millions of `LC_SYMTAB` entries on every edit.
-fn write_symidx_for_binary(buf: &[u8], signed_file_size: u64, symidx_path: &Path) -> Result<(), String> {
-    if buf.len() < 32 || rd_u32(buf, 0)? != macho::MH_MAGIC_64 {
+fn write_symbol_index_for_binary(buf: &[u8], signed_file_size: u64, symidx_path: &Path) -> Result<(), String> {
+    if buf.len() < 32 || read_le_u32(buf, 0)? != macho::MH_MAGIC_64 {
         return Err("not 64-bit Mach-O".into());
     }
-    let ncmds = rd_u32(buf, 16)?;
+    let ncmds = read_le_u32(buf, 16)?;
     let mut sections: Vec<(String, String, u64, u64)> = Vec::new();
     let mut symoff = 0usize;
     let mut nsyms = 0usize;
@@ -197,24 +197,24 @@ fn write_symidx_for_binary(buf: &[u8], signed_file_size: u64, symidx_path: &Path
     let mut strsize = 0usize;
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         if cmd == macho::LC_SEGMENT_64 {
-            let nsects = rd_u32(buf, pos + 64)?;
+            let nsects = read_le_u32(buf, pos + 64)?;
             let mut spos = pos + 72;
             for _ in 0..nsects {
                 let sectname = cstr_from_fixed(&buf[spos..spos + 16]).to_string();
                 let segname = cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string();
-                let addr = rd_u64(buf, spos + 32)?;
-                let size = rd_u64(buf, spos + 40)?;
+                let addr = read_le_u64(buf, spos + 32)?;
+                let size = read_le_u64(buf, spos + 40)?;
                 sections.push((segname, sectname, addr, size));
                 spos += 80;
             }
         } else if cmd == macho::LC_SYMTAB {
-            symoff = rd_u32(buf, pos + 8)? as usize;
-            nsyms = rd_u32(buf, pos + 12)? as usize;
-            stroff = rd_u32(buf, pos + 16)? as usize;
-            strsize = rd_u32(buf, pos + 20)? as usize;
+            symoff = read_le_u32(buf, pos + 8)? as usize;
+            nsyms = read_le_u32(buf, pos + 12)? as usize;
+            stroff = read_le_u32(buf, pos + 16)? as usize;
+            strsize = read_le_u32(buf, pos + 20)? as usize;
         }
         pos += cmdsize;
     }
@@ -292,7 +292,7 @@ fn write_symidx_for_binary(buf: &[u8], signed_file_size: u64, symidx_path: &Path
 /// Try to resolve `needed_syms` via a prebuilt `.symidx` mmap file in O(K log N).
 /// Returns `true` if the index header matched this binary and resolved all lookups.
 #[cfg(unix)]
-fn lookup_needed_via_symidx(
+fn lookup_needed_via_symbol_index(
     buf: &[u8],
     symidx_path: &Path,
     symoff: usize,
@@ -381,20 +381,20 @@ fn parse_executable_needed(
     if buf.len() < 32 {
         return Err("binary too small for mach_header_64".into());
     }
-    let magic = rd_u32(buf, 0)?;
+    let magic = read_le_u32(buf, 0)?;
     if magic != macho::MH_MAGIC_64 {
         return Err(format!("not a 64-bit little-endian Mach-O (magic {magic:#x})"));
     }
-    let cputype = rd_u32(buf, 4)?;
+    let cputype = read_le_u32(buf, 4)?;
     if cputype != macho::CPU_TYPE_ARM64 {
         return Err(format!("not ARM64 Mach-O (cputype {cputype:#x})"));
     }
-    let filetype = rd_u32(buf, 12)?;
+    let filetype = read_le_u32(buf, 12)?;
     if filetype != macho::MH_EXECUTE {
         return Err(format!("not an executable Mach-O (filetype {filetype:#x})"));
     }
-    let ncmds = rd_u32(buf, 16)?;
-    let sizeofcmds = rd_u32(buf, 20)?;
+    let ncmds = read_le_u32(buf, 16)?;
+    let sizeofcmds = read_le_u32(buf, 20)?;
     if 32 + sizeofcmds as usize > buf.len() {
         return Err("load commands exceed file size".into());
     }
@@ -411,8 +411,8 @@ fn parse_executable_needed(
 
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         if cmdsize < 8 || pos + cmdsize > 32 + sizeofcmds as usize {
             return Err(format!("invalid load command size {cmdsize} at {pos:#x}"));
         }
@@ -422,10 +422,10 @@ fn parse_executable_needed(
                     return Err("truncated LC_SEGMENT_64".into());
                 }
                 let name = cstr_from_fixed(&buf[pos + 8..pos + 24]).to_string();
-                let vmaddr = rd_u64(buf, pos + 24)?;
-                let fileoff = rd_u64(buf, pos + 40)?;
-                let filesize = rd_u64(buf, pos + 48)?;
-                let nsects = rd_u32(buf, pos + 64)?;
+                let vmaddr = read_le_u64(buf, pos + 24)?;
+                let fileoff = read_le_u64(buf, pos + 40)?;
+                let filesize = read_le_u64(buf, pos + 48)?;
+                let nsects = read_le_u32(buf, pos + 64)?;
                 segments.push(SegInfo { name, vmaddr, fileoff, filesize });
                 let mut spos = pos + 72;
                 for _ in 0..nsects {
@@ -434,12 +434,12 @@ fn parse_executable_needed(
                     }
                     let sectname = cstr_from_fixed(&buf[spos..spos + 16]).to_string();
                     let segname = cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string();
-                    let addr = rd_u64(buf, spos + 32)?;
-                    let size = rd_u64(buf, spos + 40)?;
-                    let offset = rd_u32(buf, spos + 48)?;
-                    let flags = rd_u32(buf, spos + 64)?;
-                    let reserved1 = rd_u32(buf, spos + 68)?;
-                    let reserved2 = rd_u32(buf, spos + 72)?;
+                    let addr = read_le_u64(buf, spos + 32)?;
+                    let size = read_le_u64(buf, spos + 40)?;
+                    let offset = read_le_u32(buf, spos + 48)?;
+                    let flags = read_le_u32(buf, spos + 64)?;
+                    let reserved1 = read_le_u32(buf, spos + 68)?;
+                    let reserved2 = read_le_u32(buf, spos + 72)?;
                     if offset != 0 && (offset as u64) < first_section_fileoff {
                         first_section_fileoff = offset as u64;
                     }
@@ -448,14 +448,14 @@ fn parse_executable_needed(
                 }
             }
             macho::LC_SYMTAB => {
-                symoff = rd_u32(buf, pos + 8)? as usize;
-                nsyms = rd_u32(buf, pos + 12)? as usize;
-                stroff = rd_u32(buf, pos + 16)? as usize;
-                strsize = rd_u32(buf, pos + 20)? as usize;
+                symoff = read_le_u32(buf, pos + 8)? as usize;
+                nsyms = read_le_u32(buf, pos + 12)? as usize;
+                stroff = read_le_u32(buf, pos + 16)? as usize;
+                strsize = read_le_u32(buf, pos + 20)? as usize;
             }
             macho::LC_DYSYMTAB => {
-                indirectsymoff = rd_u32(buf, pos + 56)? as usize;
-                nindirectsyms = rd_u32(buf, pos + 60)? as usize;
+                indirectsymoff = read_le_u32(buf, pos + 56)? as usize;
+                nindirectsyms = read_le_u32(buf, pos + 60)? as usize;
             }
             _ => {}
         }
@@ -487,7 +487,7 @@ fn parse_executable_needed(
     if nsyms > 0 && symoff + nsyms * 16 <= buf.len() && stroff + strsize <= buf.len() {
         #[cfg(unix)]
         let used_symidx = if let (Some(filter), Some(idx_path)) = (needed_syms, symidx_path) {
-            lookup_needed_via_symidx(
+            lookup_needed_via_symbol_index(
                 buf,
                 idx_path,
                 symoff,
@@ -643,12 +643,12 @@ fn parse_executable_needed(
                     continue;
                 }
                 let n_sect = buf[off + 5];
-                let n_value = rd_u64(buf, off + 8)?;
+                let n_value = read_le_u64(buf, off + 8)?;
                 let in_text = n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_end;
                 if in_text {
                     all_text_addrs.push(n_value);
                 }
-                let n_strx = rd_u32(buf, off)? as usize;
+                let n_strx = read_le_u32(buf, off)? as usize;
                 if n_strx >= strsize {
                     continue;
                 }
@@ -700,7 +700,7 @@ fn parse_executable_needed(
             if sym_idx >= nsyms {
                 return None;
             }
-            let n_strx = rd_u32(buf, symoff + sym_idx * 16).ok()? as usize;
+            let n_strx = read_le_u32(buf, symoff + sym_idx * 16).ok()? as usize;
             if n_strx >= strsize {
                 return None;
             }
@@ -717,7 +717,7 @@ fn parse_executable_needed(
                     if start + i >= nindirectsyms {
                         break;
                     }
-                    let sym_idx = rd_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
+                    let sym_idx = read_le_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
                     if let Some(nb) = sym_name_bytes(sym_idx)
                         && needed_syms.is_none_or(|f| f.contains(nb))
                         && let Ok(name) = std::str::from_utf8(nb)
@@ -732,7 +732,7 @@ fn parse_executable_needed(
                     if start + i >= nindirectsyms {
                         break;
                     }
-                    let sym_idx = rd_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
+                    let sym_idx = read_le_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
                     if let Some(nb) = sym_name_bytes(sym_idx)
                         && needed_syms.is_none_or(|f| f.contains(nb))
                         && let Ok(name) = std::str::from_utf8(nb)
@@ -855,18 +855,18 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
     if buf.len() < 32 {
         return Err("object file too small".into());
     }
-    if rd_u32(buf, 0)? != macho::MH_MAGIC_64 {
+    if read_le_u32(buf, 0)? != macho::MH_MAGIC_64 {
         return Err("object file is not 64-bit Mach-O".into());
     }
-    if rd_u32(buf, 4)? != macho::CPU_TYPE_ARM64 {
+    if read_le_u32(buf, 4)? != macho::CPU_TYPE_ARM64 {
         return Err("object file is not ARM64".into());
     }
-    if rd_u32(buf, 12)? != macho::MH_OBJECT {
+    if read_le_u32(buf, 12)? != macho::MH_OBJECT {
         return Err("input is not a relocatable Mach-O object".into());
     }
 
-    let ncmds = rd_u32(buf, 16)?;
-    let _sizeofcmds = rd_u32(buf, 20)?;
+    let ncmds = read_le_u32(buf, 16)?;
+    let _sizeofcmds = read_le_u32(buf, 20)?;
     let mut sections: Vec<(String, String, u64, u64, usize, usize, usize)> = Vec::new();
     let mut symoff = 0usize;
     let mut nsyms = 0usize;
@@ -875,29 +875,29 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
 
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         match cmd {
             macho::LC_SEGMENT_64 => {
-                let nsects = rd_u32(buf, pos + 64)?;
+                let nsects = read_le_u32(buf, pos + 64)?;
                 let mut spos = pos + 72;
                 for _ in 0..nsects {
                     let sectname = cstr_from_fixed(&buf[spos..spos + 16]).to_string();
                     let segname = cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string();
-                    let addr = rd_u64(buf, spos + 32)?;
-                    let size = rd_u64(buf, spos + 40)?;
-                    let offset = rd_u32(buf, spos + 48)? as usize;
-                    let reloff = rd_u32(buf, spos + 56)? as usize;
-                    let nreloc = rd_u32(buf, spos + 60)? as usize;
+                    let addr = read_le_u64(buf, spos + 32)?;
+                    let size = read_le_u64(buf, spos + 40)?;
+                    let offset = read_le_u32(buf, spos + 48)? as usize;
+                    let reloff = read_le_u32(buf, spos + 56)? as usize;
+                    let nreloc = read_le_u32(buf, spos + 60)? as usize;
                     sections.push((segname, sectname, addr, size, offset, reloff, nreloc));
                     spos += 80;
                 }
             }
             macho::LC_SYMTAB => {
-                symoff = rd_u32(buf, pos + 8)? as usize;
-                nsyms = rd_u32(buf, pos + 12)? as usize;
-                stroff = rd_u32(buf, pos + 16)? as usize;
-                strsize = rd_u32(buf, pos + 20)? as usize;
+                symoff = read_le_u32(buf, pos + 8)? as usize;
+                nsyms = read_le_u32(buf, pos + 12)? as usize;
+                stroff = read_le_u32(buf, pos + 16)? as usize;
+                strsize = read_le_u32(buf, pos + 20)? as usize;
             }
             _ => {}
         }
@@ -914,10 +914,10 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
     let mut syms = Vec::with_capacity(nsyms);
     for i in 0..nsyms {
         let off = symoff + i * 16;
-        let n_strx = rd_u32(buf, off)? as usize;
+        let n_strx = read_le_u32(buf, off)? as usize;
         let n_type = buf[off + 4];
         let n_sect = buf[off + 5];
-        let n_value = rd_u64(buf, off + 8)?;
+        let n_value = read_le_u64(buf, off + 8)?;
         let name = if n_strx < strsize { cstr_at(buf, stroff + n_strx).to_string() } else { String::new() };
         syms.push(ObjSym { name, n_type, n_sect, n_value });
     }
@@ -986,8 +986,8 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         let mut drelocs = Vec::with_capacity(cnreloc);
         for i in 0..cnreloc {
             let roff = creloff + i * 8;
-            let r_address = rd_u32(buf, roff)? as usize;
-            let r_info = rd_u32(buf, roff + 4)?;
+            let r_address = read_le_u32(buf, roff)? as usize;
+            let r_info = read_le_u32(buf, roff + 4)?;
             let r_symbolnum = (r_info & 0x00FF_FFFF) as usize;
             let r_pcrel = ((r_info >> 24) & 1) != 0;
             let r_length = ((r_info >> 25) & 3) as u8;
@@ -1004,7 +1004,7 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
                     "unaligned or out-of-bounds 64-bit relocation at {r_address:#x} in {cseg},{csect}"
                 ));
             }
-            let inline_val = rd_u64(&cbytes, r_address)?;
+            let inline_val = read_le_u64(&cbytes, r_address)?;
             let (target, addend) = if r_extern {
                 let sym = syms
                     .get(r_symbolnum)
@@ -1081,8 +1081,8 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
 
     for i in 0..text_nreloc {
         let roff = text_reloff + i * 8;
-        let r_address = rd_u32(buf, roff)? as usize;
-        let r_info = rd_u32(buf, roff + 4)?;
+        let r_address = read_le_u32(buf, roff)? as usize;
+        let r_info = read_le_u32(buf, roff + 4)?;
         let r_symbolnum = (r_info & 0x00FF_FFFF) as usize;
         let r_pcrel = ((r_info >> 24) & 1) != 0;
         let r_length = ((r_info >> 25) & 3) as u8;
@@ -1319,7 +1319,7 @@ fn apply_arm64_relocs(
             new_func_addrs,
         )?;
         let pc = func_vmaddr + r.offset as u64;
-        let insn = rd_u32(code, r.offset)?;
+        let insn = read_le_u32(code, r.offset)?;
 
         let patched = match r.r_type {
             macho::ARM64_RELOC_BRANCH26 => {
@@ -1394,7 +1394,7 @@ fn apply_arm64_relocs(
                 return Err(format!("unsupported ARM64 relocation type {other} (len={}, pcrel={})", r.r_length, r.r_pcrel));
             }
         };
-        wr_u32(code, r.offset, patched);
+        write_le_u32(code, r.offset, patched);
     }
     Ok(())
 }
@@ -1424,7 +1424,7 @@ struct PatchSegments {
     data_seg: Option<(usize, u64, usize, u64)>, // (seg_idx, vmaddr, fileoff, seg_size)
 }
 
-fn encode_segment_cmd(
+fn encode_segment_command(
     segname: &[u8; 16],
     sectname: &[u8; 16],
     vmaddr: u64,
@@ -1434,28 +1434,28 @@ fn encode_segment_cmd(
     sect_flags: u32,
 ) -> Vec<u8> {
     let mut cmd_bytes = vec![0u8; 72 + 80];
-    wr_u32(&mut cmd_bytes, 0, macho::LC_SEGMENT_64);
-    wr_u32(&mut cmd_bytes, 4, (72 + 80) as u32);
+    write_le_u32(&mut cmd_bytes, 0, macho::LC_SEGMENT_64);
+    write_le_u32(&mut cmd_bytes, 4, (72 + 80) as u32);
     cmd_bytes[8..24].copy_from_slice(segname);
-    wr_u64(&mut cmd_bytes, 24, vmaddr);
-    wr_u64(&mut cmd_bytes, 32, seg_size);
-    wr_u64(&mut cmd_bytes, 40, fileoff as u64);
-    wr_u64(&mut cmd_bytes, 48, seg_size);
-    wr_u32(&mut cmd_bytes, 56, prot); // maxprot
-    wr_u32(&mut cmd_bytes, 60, prot); // initprot
-    wr_u32(&mut cmd_bytes, 64, 1); // nsects
-    wr_u32(&mut cmd_bytes, 68, 0); // flags
+    write_le_u64(&mut cmd_bytes, 24, vmaddr);
+    write_le_u64(&mut cmd_bytes, 32, seg_size);
+    write_le_u64(&mut cmd_bytes, 40, fileoff as u64);
+    write_le_u64(&mut cmd_bytes, 48, seg_size);
+    write_le_u32(&mut cmd_bytes, 56, prot); // maxprot
+    write_le_u32(&mut cmd_bytes, 60, prot); // initprot
+    write_le_u32(&mut cmd_bytes, 64, 1); // nsects
+    write_le_u32(&mut cmd_bytes, 68, 0); // flags
 
     // section_64 at offset 72
     cmd_bytes[72..88].copy_from_slice(sectname);
     cmd_bytes[88..104].copy_from_slice(segname);
-    wr_u64(&mut cmd_bytes, 104, vmaddr);
-    wr_u64(&mut cmd_bytes, 112, seg_size);
-    wr_u32(&mut cmd_bytes, 120, fileoff as u32);
-    wr_u32(&mut cmd_bytes, 124, 4); // align = 2^4 = 16 bytes
-    wr_u32(&mut cmd_bytes, 128, 0); // reloff
-    wr_u32(&mut cmd_bytes, 132, 0); // nreloc
-    wr_u32(&mut cmd_bytes, 136, sect_flags);
+    write_le_u64(&mut cmd_bytes, 104, vmaddr);
+    write_le_u64(&mut cmd_bytes, 112, seg_size);
+    write_le_u32(&mut cmd_bytes, 120, fileoff as u32);
+    write_le_u32(&mut cmd_bytes, 124, 4); // align = 2^4 = 16 bytes
+    write_le_u32(&mut cmd_bytes, 128, 0); // reloff
+    write_le_u32(&mut cmd_bytes, 132, 0); // nreloc
+    write_le_u32(&mut cmd_bytes, 136, sect_flags);
     cmd_bytes
 }
 
@@ -1515,40 +1515,40 @@ fn ensure_patch_segments(
     let mut linkedit_cmd_pos: Option<usize> = None;
     let mut pos = 32usize;
     for _ in 0..exe.ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         match cmd {
             macho::LC_SEGMENT_64 => {
                 let name = cstr_from_fixed(&buf[pos + 8..pos + 24]);
                 if name == "__LINKEDIT" {
                     linkedit_cmd_pos = Some(pos);
-                    let vm = rd_u64(buf, pos + 24)?;
-                    let fo = rd_u64(buf, pos + 40)?;
-                    wr_u64(buf, pos + 24, vm + delta);
-                    wr_u64(buf, pos + 40, fo + delta);
+                    let vm = read_le_u64(buf, pos + 24)?;
+                    let fo = read_le_u64(buf, pos + 40)?;
+                    write_le_u64(buf, pos + 24, vm + delta);
+                    write_le_u64(buf, pos + 40, fo + delta);
                 }
             }
             macho::LC_SYMTAB => {
                 for field_off in [8usize, 16usize] {
-                    let v = rd_u32(buf, pos + field_off)?;
+                    let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        wr_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v + delta as u32);
                     }
                 }
             }
             macho::LC_DYSYMTAB => {
                 for field_off in [32usize, 40, 48, 56, 64, 72] {
-                    let v = rd_u32(buf, pos + field_off)?;
+                    let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        wr_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v + delta as u32);
                     }
                 }
             }
             macho::LC_DYLD_INFO | macho::LC_DYLD_INFO_ONLY => {
                 for field_off in [8usize, 16, 24, 32, 40] {
-                    let v = rd_u32(buf, pos + field_off)?;
+                    let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        wr_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v + delta as u32);
                     }
                 }
             }
@@ -1560,9 +1560,9 @@ fn ensure_patch_segments(
             | macho::LC_LINKER_OPTIMIZATION_HINT
             | macho::LC_DYLD_EXPORTS_TRIE
             | macho::LC_DYLD_CHAINED_FIXUPS => {
-                let dataoff = rd_u32(buf, pos + 8)?;
+                let dataoff = read_le_u32(buf, pos + 8)?;
                 if dataoff != 0 && (dataoff as u64) >= linkedit.fileoff {
-                    wr_u32(buf, pos + 8, dataoff + delta as u32);
+                    write_le_u32(buf, pos + 8, dataoff + delta as u32);
                 }
             }
             _ => {}
@@ -1575,7 +1575,7 @@ fn ensure_patch_segments(
     let insert_cmd_pos = linkedit_cmd_pos.ok_or_else(|| "missing __LINKEDIT load command".to_string())?;
     buf.copy_within(insert_cmd_pos..header_end, insert_cmd_pos + new_cmd_size);
 
-    let p_cmd = encode_segment_cmd(
+    let p_cmd = encode_segment_command(
         &PATCH_SEGNAME,
         &PATCH_SECTNAME,
         code_vmaddr,
@@ -1589,7 +1589,7 @@ fn ensure_patch_segments(
     let data_seg = if data_seg_size > 0 {
         let data_vmaddr = code_vmaddr + code_seg_size;
         let data_fileoff = code_fileoff + code_seg_size as usize;
-        let d_cmd = encode_segment_cmd(
+        let d_cmd = encode_segment_command(
             &PATCH_DATA_SEGNAME,
             &PATCH_DATA_SECTNAME,
             data_vmaddr,
@@ -1605,8 +1605,8 @@ fn ensure_patch_segments(
     };
 
     // 3. Update mach_header_64 ncmds and sizeofcmds
-    wr_u32(buf, 16, exe.ncmds + added_segs);
-    wr_u32(buf, 20, exe.sizeofcmds + new_cmd_size as u32);
+    write_le_u32(buf, 16, exe.ncmds + added_segs);
+    write_le_u32(buf, 20, exe.sizeofcmds + new_cmd_size as u32);
 
     // 4. Insert `delta` zero bytes at `code_fileoff` (shifting __LINKEDIT down)
     let tail = buf.split_off(code_fileoff);
@@ -1634,13 +1634,13 @@ fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
 /// updating `LC_CODE_SIGNATURE.dataoff` and `__LINKEDIT.filesize/vmsize`, and return
 /// the file offset where `blob` was placed.
 fn insert_linkedit_blob(buf: &mut Vec<u8>, blob: &[u8]) -> Result<u32, String> {
-    let ncmds = rd_u32(buf, 16)?;
+    let ncmds = read_le_u32(buf, 16)?;
     let mut linkedit_cmd_pos: Option<usize> = None;
     let mut codesig_cmd_pos: Option<usize> = None;
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         if cmd == macho::LC_SEGMENT_64 && cstr_from_fixed(&buf[pos + 8..pos + 24]) == "__LINKEDIT" {
             linkedit_cmd_pos = Some(pos);
         } else if cmd == macho::LC_CODE_SIGNATURE {
@@ -1649,17 +1649,17 @@ fn insert_linkedit_blob(buf: &mut Vec<u8>, blob: &[u8]) -> Result<u32, String> {
         pos += cmdsize;
     }
     let le_pos = linkedit_cmd_pos.ok_or_else(|| "missing __LINKEDIT during rebase insert".to_string())?;
-    let le_foff = rd_u64(buf, le_pos + 40)?;
-    let le_fsize = rd_u64(buf, le_pos + 48)?;
+    let le_foff = read_le_u64(buf, le_pos + 40)?;
+    let le_fsize = read_le_u64(buf, le_pos + 48)?;
 
     // Pad blob to 16 bytes so LC_CODE_SIGNATURE stays 16-byte aligned.
     let padded_len = align_up(blob.len() as u64, 16) as usize;
     let insert_off = if let Some(cs_pos) = codesig_cmd_pos {
-        let cs_off = rd_u32(buf, cs_pos + 8)? as usize;
+        let cs_off = read_le_u32(buf, cs_pos + 8)? as usize;
         if cs_off == 0 || (cs_off as u64) < le_foff || cs_off > buf.len() {
             return Err("invalid LC_CODE_SIGNATURE offset".into());
         }
-        wr_u32(buf, cs_pos + 8, (cs_off + padded_len) as u32);
+        write_le_u32(buf, cs_pos + 8, (cs_off + padded_len) as u32);
         cs_off
     } else {
         buf.len()
@@ -1671,8 +1671,8 @@ fn insert_linkedit_blob(buf: &mut Vec<u8>, blob: &[u8]) -> Result<u32, String> {
     buf.extend_from_slice(&tail);
 
     let new_fsize = le_fsize + padded_len as u64;
-    wr_u64(buf, le_pos + 48, new_fsize);
-    wr_u64(buf, le_pos + 32, align_up(new_fsize, PAGE_SIZE));
+    write_le_u64(buf, le_pos + 48, new_fsize);
+    write_le_u64(buf, le_pos + 32, align_up(new_fsize, PAGE_SIZE));
     Ok(insert_off as u32)
 }
 
@@ -1692,13 +1692,13 @@ fn apply_const_data_rebases(
     if rebases.is_empty() && !preregister_empty_chained {
         return Ok(());
     }
-    let ncmds = rd_u32(buf, 16)?;
+    let ncmds = read_le_u32(buf, 16)?;
     let mut dyld_info_pos: Option<usize> = None;
     let mut chained_fixups_pos: Option<usize> = None;
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos)?;
-        let cmdsize = rd_u32(buf, pos + 4)? as usize;
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
         match cmd {
             macho::LC_DYLD_INFO | macho::LC_DYLD_INFO_ONLY => dyld_info_pos = Some(pos),
             macho::LC_DYLD_CHAINED_FIXUPS => chained_fixups_pos = Some(pos),
@@ -1717,12 +1717,12 @@ fn apply_const_data_rebases(
         }
         // Write raw unslid 64-bit target vmaddrs directly into __WHIZZLER_D
         for &(off, target_vmaddr) in rebases {
-            wr_u64(buf, d_fileoff + off, target_vmaddr);
+            write_le_u64(buf, d_fileoff + off, target_vmaddr);
         }
 
         // Read existing rebase opcode stream (already shifted), strip trailing REBASE_OPCODE_DONE (0x00)
-        let old_off = rd_u32(buf, di_pos + 8)? as usize;
-        let old_size = rd_u32(buf, di_pos + 12)? as usize;
+        let old_off = read_le_u32(buf, di_pos + 8)? as usize;
+        let old_size = read_le_u32(buf, di_pos + 12)? as usize;
         let mut stream = if old_off != 0 && old_size != 0 {
             let mut s = buf
                 .get(old_off..old_off + old_size)
@@ -1743,8 +1743,8 @@ fn apply_const_data_rebases(
             let exact_size = stream.len() as u32;
             stream.resize(stream.len() + 4096, 0x00);
             let new_off = insert_linkedit_blob(buf, &stream)?;
-            wr_u32(buf, di_pos + 8, new_off);
-            wr_u32(buf, di_pos + 12, exact_size);
+            write_le_u32(buf, di_pos + 8, new_off);
+            write_le_u32(buf, di_pos + 12, exact_size);
             return Ok(());
         }
 
@@ -1784,8 +1784,8 @@ fn apply_const_data_rebases(
 
         let new_size = stream.len() as u32;
         let new_off = insert_linkedit_blob(buf, &stream)?;
-        wr_u32(buf, di_pos + 8, new_off);
-        wr_u32(buf, di_pos + 12, new_size);
+        write_le_u32(buf, di_pos + 8, new_off);
+        write_le_u32(buf, di_pos + 12, new_size);
         return Ok(());
     }
 
@@ -1829,14 +1829,14 @@ fn apply_const_data_rebases(
                     0u64
                 };
                 let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
-                wr_u64(buf, d_fileoff + off, word);
+                write_le_u64(buf, d_fileoff + off, word);
             }
             i = j;
         }
 
         // Rebuild LC_DYLD_CHAINED_FIXUPS blob with new seg_count = old_seg_count + 2
-        let old_off = rd_u32(buf, cf_pos + 8)? as usize;
-        let old_size = rd_u32(buf, cf_pos + 12)? as usize;
+        let old_off = read_le_u32(buf, cf_pos + 8)? as usize;
+        let old_size = read_le_u32(buf, cf_pos + 12)? as usize;
         let old = buf
             .get(old_off..old_off + old_size)
             .ok_or_else(|| "LC_DYLD_CHAINED_FIXUPS out of bounds".to_string())?
@@ -1844,17 +1844,17 @@ fn apply_const_data_rebases(
         if old.len() < 28 {
             return Err("truncated dyld_chained_fixups_header".into());
         }
-        let fixups_ver = rd_u32(&old, 0)?;
-        let starts_off = rd_u32(&old, 4)? as usize;
-        let imports_off = rd_u32(&old, 8)? as usize;
-        let symbols_off = rd_u32(&old, 12)? as usize;
-        let imports_count = rd_u32(&old, 16)?;
-        let imports_format = rd_u32(&old, 20)?;
-        let symbols_format = rd_u32(&old, 24)?;
+        let fixups_ver = read_le_u32(&old, 0)?;
+        let starts_off = read_le_u32(&old, 4)? as usize;
+        let imports_off = read_le_u32(&old, 8)? as usize;
+        let symbols_off = read_le_u32(&old, 12)? as usize;
+        let imports_count = read_le_u32(&old, 16)?;
+        let imports_format = read_le_u32(&old, 20)?;
+        let symbols_format = read_le_u32(&old, 24)?;
         if fixups_ver != 0 || starts_off >= old.len() || imports_off > old.len() || symbols_off > old.len() {
             return Err("unsupported dyld_chained_fixups_header layout".into());
         }
-        let old_scount = rd_u32(&old, starts_off)? as usize;
+        let old_scount = read_le_u32(&old, starts_off)? as usize;
         if old_scount > old_seg_count || d_seg_idx < old_scount - 1 {
             return Err(format!("unexpected chained fixups seg_count {old_scount}"));
         }
@@ -1866,21 +1866,21 @@ fn apply_const_data_rebases(
         // starts_in_image header: seg_count (4) + new_scount * 4, aligned to 4
         let seg_table_len = 4 + new_scount * 4;
         out.resize(new_starts_off + seg_table_len, 0);
-        wr_u32(&mut out, new_starts_off, new_scount as u32);
+        write_le_u32(&mut out, new_starts_off, new_scount as u32);
 
         // Copy each existing segment's starts_in_segment
         for sidx in 0..old_scount {
-            let rel = rd_u32(&old, starts_off + 4 + sidx * 4)? as usize;
+            let rel = read_le_u32(&old, starts_off + 4 + sidx * 4)? as usize;
             if rel == 0 {
                 continue;
             }
             let src = starts_off + rel;
-            let sz = rd_u32(&old, src)? as usize;
+            let sz = read_le_u32(&old, src)? as usize;
             if src + sz > old.len() {
                 return Err("truncated dyld_chained_starts_in_segment".into());
             }
             let dst_rel = out.len() - new_starts_off;
-            wr_u32(&mut out, new_starts_off + 4 + sidx * 4, dst_rel as u32);
+            write_le_u32(&mut out, new_starts_off + 4 + sidx * 4, dst_rel as u32);
             out.extend_from_slice(&old[src..src + sz]);
             while (out.len() & 3) != 0 {
                 out.push(0);
@@ -1889,18 +1889,18 @@ fn apply_const_data_rebases(
 
         // Append dyld_chained_starts_in_segment for __WHIZZLER_D at d_seg_idx
         let d_rel = out.len() - new_starts_off;
-        wr_u32(&mut out, new_starts_off + 4 + d_seg_idx * 4, d_rel as u32);
+        write_le_u32(&mut out, new_starts_off + 4 + d_seg_idx * 4, d_rel as u32);
         let seg_struct_size = align_up((22 + page_count * 2) as u64, 4) as usize;
         let seg_pos = out.len();
         out.resize(seg_pos + seg_struct_size, 0);
-        wr_u32(&mut out, seg_pos, seg_struct_size as u32);
-        wr_u16(&mut out, seg_pos + 4, PAGE_SIZE as u16);
-        wr_u16(&mut out, seg_pos + 6, DYLD_CHAINED_PTR_64_OFFSET);
-        wr_u64(&mut out, seg_pos + 8, d_vmaddr - text_vmaddr);
-        wr_u32(&mut out, seg_pos + 16, 0); // max_valid_pointer
-        wr_u16(&mut out, seg_pos + 20, page_count as u16);
+        write_le_u32(&mut out, seg_pos, seg_struct_size as u32);
+        write_le_u16(&mut out, seg_pos + 4, PAGE_SIZE as u16);
+        write_le_u16(&mut out, seg_pos + 6, DYLD_CHAINED_PTR_64_OFFSET);
+        write_le_u64(&mut out, seg_pos + 8, d_vmaddr - text_vmaddr);
+        write_le_u32(&mut out, seg_pos + 16, 0); // max_valid_pointer
+        write_le_u16(&mut out, seg_pos + 20, page_count as u16);
         for (p, &ps) in page_starts.iter().enumerate() {
-            wr_u16(&mut out, seg_pos + 22 + p * 2, ps);
+            write_le_u16(&mut out, seg_pos + 22 + p * 2, ps);
         }
 
         // Copy imports + symbols verbatim after starts
@@ -1914,18 +1914,18 @@ fn apply_const_data_rebases(
         out.extend_from_slice(&old[tail_start..]);
 
         // Fill header
-        wr_u32(&mut out, 0, fixups_ver);
-        wr_u32(&mut out, 4, new_starts_off as u32);
-        wr_u32(&mut out, 8, adj_imports_off as u32);
-        wr_u32(&mut out, 12, new_symbols_off as u32);
-        wr_u32(&mut out, 16, imports_count);
-        wr_u32(&mut out, 20, imports_format);
-        wr_u32(&mut out, 24, symbols_format);
+        write_le_u32(&mut out, 0, fixups_ver);
+        write_le_u32(&mut out, 4, new_starts_off as u32);
+        write_le_u32(&mut out, 8, adj_imports_off as u32);
+        write_le_u32(&mut out, 12, new_symbols_off as u32);
+        write_le_u32(&mut out, 16, imports_count);
+        write_le_u32(&mut out, 20, imports_format);
+        write_le_u32(&mut out, 24, symbols_format);
 
         let new_size = out.len() as u32;
         let new_off = insert_linkedit_blob(buf, &out)?;
-        wr_u32(buf, cf_pos + 8, new_off);
-        wr_u32(buf, cf_pos + 12, new_size);
+        write_le_u32(buf, cf_pos + 8, new_off);
+        write_le_u32(buf, cf_pos + 12, new_size);
         return Ok(());
     }
 
@@ -2008,7 +2008,7 @@ impl Drop for MmapRo {
     }
 }
 
-fn collect_needed_syms<'a>(
+fn collect_needed_symbols<'a>(
     parsed_objs: &'a [ParsedObject],
     required_roots: &'a [&'a str],
     owned_alt: &'a [String],
@@ -2116,7 +2116,7 @@ pub fn prepare_patchable_base(src_binary: &Path, dst_prepared: &Path) -> Result<
     let signed_size = std::fs::metadata(dst_prepared)
         .map(|m| m.len())
         .unwrap_or(binary.len() as u64);
-    let _ = write_symidx_for_binary(&binary, signed_size, &dst_prepared.with_extension("prepared.symidx"));
+    let _ = write_symbol_index_for_binary(&binary, signed_size, &dst_prepared.with_extension("prepared.symidx"));
     Ok(true)
 }
 
@@ -2158,27 +2158,27 @@ fn cow_clone_for_mmap(src: &Path, dst: &Path) -> Result<(), String> {
 /// in `__LINKEDIT`, returning `(di_size_field_fileoff, old_rebase_size, write_fileoff, available_bytes)`.
 #[cfg(unix)]
 fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize, usize, usize)> {
-    let ncmds = rd_u32(buf, 16).ok()?;
+    let ncmds = read_le_u32(buf, 16).ok()?;
     let mut di_pos = None;
     let mut linkedit_end = None;
     let mut next_blob_off = usize::MAX;
     let mut pos = 32usize;
     let mut blob_offs: Vec<usize> = Vec::new();
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos).ok()?;
-        let cmdsize = rd_u32(buf, pos + 4).ok()? as usize;
+        let cmd = read_le_u32(buf, pos).ok()?;
+        let cmdsize = read_le_u32(buf, pos + 4).ok()? as usize;
         match cmd {
             macho::LC_SEGMENT_64 => {
                 if cstr_from_fixed(&buf[pos + 8..pos + 24]) == "__LINKEDIT" {
-                    let foff = rd_u64(buf, pos + 40).ok()? as usize;
-                    let fsz = rd_u64(buf, pos + 48).ok()? as usize;
+                    let foff = read_le_u64(buf, pos + 40).ok()? as usize;
+                    let fsz = read_le_u64(buf, pos + 48).ok()? as usize;
                     linkedit_end = Some(foff + fsz);
                 }
             }
             macho::LC_DYLD_INFO | macho::LC_DYLD_INFO_ONLY => {
                 di_pos = Some(pos);
                 for field in [16usize, 24, 32, 40] {
-                    let o = rd_u32(buf, pos + field).ok()? as usize;
+                    let o = read_le_u32(buf, pos + field).ok()? as usize;
                     if o != 0 {
                         blob_offs.push(o);
                     }
@@ -2186,20 +2186,20 @@ fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize, usize, usize)
             }
             macho::LC_SYMTAB => {
                 for field in [8usize, 16] {
-                    let o = rd_u32(buf, pos + field).ok()? as usize;
+                    let o = read_le_u32(buf, pos + field).ok()? as usize;
                     if o != 0 {
                         blob_offs.push(o);
                     }
                 }
             }
             macho::LC_DYSYMTAB => {
-                let o = rd_u32(buf, pos + 56).ok()? as usize;
+                let o = read_le_u32(buf, pos + 56).ok()? as usize;
                 if o != 0 {
                     blob_offs.push(o);
                 }
             }
             macho::LC_FUNCTION_STARTS | macho::LC_DATA_IN_CODE | macho::LC_CODE_SIGNATURE => {
-                let o = rd_u32(buf, pos + 8).ok()? as usize;
+                let o = read_le_u32(buf, pos + 8).ok()? as usize;
                 if o != 0 {
                     blob_offs.push(o);
                 }
@@ -2209,8 +2209,8 @@ fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize, usize, usize)
         pos += cmdsize;
     }
     let di_pos = di_pos?;
-    let rebase_off = rd_u32(buf, di_pos + 8).ok()? as usize;
-    let rebase_size = rd_u32(buf, di_pos + 12).ok()? as usize;
+    let rebase_off = read_le_u32(buf, di_pos + 8).ok()? as usize;
+    let rebase_size = read_le_u32(buf, di_pos + 12).ok()? as usize;
     if rebase_off == 0 || rebase_size == 0 || rebase_off + rebase_size > buf.len() {
         return None;
     }
@@ -2245,14 +2245,14 @@ fn find_dyld_info_rebase_tail(buf: &[u8]) -> Option<(usize, usize, usize, usize)
 /// `LC_DYLD_CHAINED_FIXUPS` for `__WHIZZLER_D` at `d_seg_idx`, returning
 /// `(file_offset_of_page_starts, page_count)` if present.
 #[cfg(unix)]
-fn find_whizzler_d_chained_page_starts(buf: &[u8], d_seg_idx: usize) -> Option<(usize, usize)> {
+fn find_patch_data_chained_page_starts(buf: &[u8], d_seg_idx: usize) -> Option<(usize, usize)> {
     const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
-    let ncmds = rd_u32(buf, 16).ok()?;
+    let ncmds = read_le_u32(buf, 16).ok()?;
     let mut cf_pos = None;
     let mut pos = 32usize;
     for _ in 0..ncmds {
-        let cmd = rd_u32(buf, pos).ok()?;
-        let cmdsize = rd_u32(buf, pos + 4).ok()? as usize;
+        let cmd = read_le_u32(buf, pos).ok()?;
+        let cmdsize = read_le_u32(buf, pos + 4).ok()? as usize;
         if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
             cf_pos = Some(pos);
             break;
@@ -2260,18 +2260,18 @@ fn find_whizzler_d_chained_page_starts(buf: &[u8], d_seg_idx: usize) -> Option<(
         pos += cmdsize;
     }
     let cf_pos = cf_pos?;
-    let cf_off = rd_u32(buf, cf_pos + 8).ok()? as usize;
-    let cf_size = rd_u32(buf, cf_pos + 12).ok()? as usize;
+    let cf_off = read_le_u32(buf, cf_pos + 8).ok()? as usize;
+    let cf_size = read_le_u32(buf, cf_pos + 12).ok()? as usize;
     let cf = buf.get(cf_off..cf_off + cf_size)?;
-    if cf.len() < 28 || rd_u32(cf, 0).ok()? != 0 {
+    if cf.len() < 28 || read_le_u32(cf, 0).ok()? != 0 {
         return None;
     }
-    let starts_off = rd_u32(cf, 4).ok()? as usize;
-    let scount = rd_u32(cf, starts_off).ok()? as usize;
+    let starts_off = read_le_u32(cf, 4).ok()? as usize;
+    let scount = read_le_u32(cf, starts_off).ok()? as usize;
     if d_seg_idx >= scount {
         return None;
     }
-    let d_rel = rd_u32(cf, starts_off + 4 + d_seg_idx * 4).ok()? as usize;
+    let d_rel = read_le_u32(cf, starts_off + 4 + d_seg_idx * 4).ok()? as usize;
     if d_rel == 0 {
         return None;
     }
@@ -2507,7 +2507,7 @@ fn try_patch_mmap_in_place(
             let d_vmaddr = dseg.vmaddr;
             let d_fileoff = dseg.fileoff as usize;
             let d_filesize = dseg.filesize as usize;
-            let chained_info = find_whizzler_d_chained_page_starts(mmap.as_slice(), d_seg_idx);
+            let chained_info = find_patch_data_chained_page_starts(mmap.as_slice(), d_seg_idx);
             let dyld_tail = if chained_info.is_none() {
                 find_dyld_info_rebase_tail(mmap.as_slice())
             } else {
@@ -2612,7 +2612,7 @@ fn try_patch_mmap_in_place(
                             0u64
                         };
                         let word = (target_off & 0x000F_FFFF_FFFF) | ((next_units & 0xFFF) << 51);
-                        wr_u64(&mut data_buf, off, word);
+                        write_le_u64(&mut data_buf, off, word);
                     }
                     i = j;
                 }
@@ -2626,7 +2626,7 @@ fn try_patch_mmap_in_place(
                 if !rebases.is_empty() {
                     ops.push(0x10 | 1); // REBASE_OPCODE_SET_TYPE_IMM(REBASE_TYPE_POINTER)
                     for &(off, target_vmaddr) in &rebases {
-                        wr_u64(&mut data_buf, off, target_vmaddr);
+                        write_le_u64(&mut data_buf, off, target_vmaddr);
                         ops.push(0x20 | (d_seg_idx as u8)); // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
                         push_uleb128(&mut ops, off as u64);
                         ops.push(0x50 | 1); // REBASE_OPCODE_DO_REBASE_IMM_TIMES(1)
@@ -2799,10 +2799,10 @@ pub fn patch_macho_arm64_with_roots(
     changed_objects: &[&Path],
     required_roots: &[&str],
 ) -> Result<PatchOutcome, ObjectError> {
-    patch_macho_arm64_with_roots_and_symidx(binary_path, changed_objects, required_roots, None, false)
+    patch_macho_arm64_with_roots_and_symbol_index(binary_path, changed_objects, required_roots, None, false)
 }
 
-pub fn patch_macho_arm64_with_roots_and_symidx(
+pub fn patch_macho_arm64_with_roots_and_symbol_index(
     binary_path: &Path,
     changed_objects: &[&Path],
     required_roots: &[&str],
@@ -2831,7 +2831,7 @@ pub fn patch_macho_arm64_with_roots_and_symidx(
         .filter(|r| !r.is_empty() && !r.starts_with('_'))
         .map(|r| format!("_{r}"))
         .collect();
-    let needed_syms = collect_needed_syms(&parsed_objs, required_roots, &alt_roots);
+    let needed_syms = collect_needed_symbols(&parsed_objs, required_roots, &alt_roots);
 
     // Fast path: zero-copy MAP_SHARED mmap + incremental LC_CODE_SIGNATURE SHA-256 page updates.
     #[cfg(unix)]
@@ -2947,7 +2947,7 @@ pub fn patch_macho_arm64_with_roots_and_symidx(
         // Pad remaining slot bytes with ARM64 NOPs
         let mut pad_off = p.fileoff + p.bytes.len();
         while pad_off + 4 <= p.fileoff + p.slot_size {
-            wr_u32(&mut binary, pad_off, ARM64_NOP);
+            write_le_u32(&mut binary, pad_off, ARM64_NOP);
             pad_off += 4;
         }
     }

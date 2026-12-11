@@ -114,7 +114,7 @@ fn same_edit(a: &Edit, b: &Edit, insts: &[MInst], remat_def: &[u32]) -> bool {
 }
 
 /// The edits before instruction `i`.
-fn gap(edits: &[Edit], i: u32) -> &[Edit] {
+fn edits_at(edits: &[Edit], i: u32) -> &[Edit] {
     let k = edits.partition_point(|e| e.gap < i);
     let n = edits[k..].partition_point(|e| e.gap == i);
     &edits[k..k + n]
@@ -207,7 +207,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 let max = (be - bs).min(he - hs).min(MAX_TAIL);
                 // The jumps (same target) and the edits before them.
                 let same_gap = |i: u32, j: u32| {
-                    let (x, y) = (gap(edits, i), gap(edits, j));
+                    let (x, y) = (edits_at(edits, i), edits_at(edits, j));
                     x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_edit(p, q, &lc.insts, remat_def))
                 };
                 let same_end = match (lc.insts[be as usize - 1], lc.insts[he as usize - 1]) {
@@ -232,7 +232,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 }
                 // Something to save: an instruction that emits code, or an edit.
                 let weight = lc.insts[(be - l) as usize..(be - 1) as usize].iter().filter(|mi| !super::elided_copy(mi)).count()
-                    + (be - l..be).map(|i| gap(edits, i).len()).sum::<usize>();
+                    + (be - l..be).map(|i| edits_at(edits, i).len()).sum::<usize>();
                 // A tail that falls into the target, or a cold block: the
                 // path runs as many jumps as before, or nobody counts
                 // them. Else it gains one, for a tail worth it.
@@ -310,14 +310,14 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             after[h as usize].push(s);
         }
         let mut seq = Vec::with_capacity(lc.mblocks.len());
-        fn place(li: u32, after: &[Vec<u32>], seq: &mut Vec<u32>) {
+        fn place_block_order(li: u32, after: &[Vec<u32>], seq: &mut Vec<u32>) {
             seq.push(li);
             for &s in after[li as usize].iter().rev() {
-                place(s, after, seq);
+                place_block_order(s, after, seq);
             }
         }
         for &li in &lc.emit_seq {
-            place(li, &after, &mut seq);
+            place_block_order(li, &after, &mut seq);
         }
         lc.emit_seq = seq;
     }

@@ -107,7 +107,7 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
                 args.push(f.append_block_param(pad, f.value_type(pv)));
             }
             f.blocks[body.index()].params = params;
-            let ptr_ty = f.ptr_ty();
+            let ptr_ty = f.pointer_type();
             let p = f.append_block_param(body, ptr_ty);
             f.blocks[body.index()].insts = rest.into_iter().collect();
             f.replace_uses(v, p);
@@ -286,14 +286,14 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     let at = f.block_insts(b).len() - 1;
     let x = if let Some((op, imm)) = adjust {
         let (ki, k) = make_const(f, ty, imm as u128).unwrap();
-        let (i, x) = make1(f, InstData::Binary { op, args: [arg, k] }, ty);
+        let (i, x) = make_single_result_inst(f, InstData::Binary { op, args: [arg, k] }, ty);
         f.blocks[b.index()].insts.splice(at..at, [ki, i]);
         x
     } else {
         arg
     };
     let (ki, k) = make_const(f, ty, limit as u128).unwrap();
-    let (cmp, cond) = make1(f, InstData::Icmp { cc, args: [x, k] }, Type::I8);
+    let (cmp, cond) = make_single_result_inst(f, InstData::Icmp { cc, args: [x, k] }, Type::I8);
     let at = f.block_insts(b).len() - 1;
     f.blocks[b.index()].insts.splice(at..at, [ki, cmp]);
     f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
@@ -777,7 +777,7 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
         }
     }
     // The constant behind an operand, if it is one.
-    fn konst(f: &Function, v: Value) -> Option<InstData> {
+    fn emit_const(f: &Function, v: Value) -> Option<InstData> {
         match f.value_inst_data(v) {
             Some(d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. })) => Some(*d),
             _ => None,
@@ -785,7 +785,7 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
     }
     fn same_value(f: &Function, a: Value, b: Value) -> bool {
         let (a, b) = (f.resolve(a), f.resolve(b));
-        a == b || konst(f, a).is_some_and(|x| konst(f, b) == Some(x))
+        a == b || emit_const(f, a).is_some_and(|x| emit_const(f, b) == Some(x))
     }
     // The calls (the constants in between are only their operands).
     fn calls(f: &Function, b: Block) -> impl Iterator<Item = (FuncId, ValueList)> + '_ {
@@ -898,7 +898,7 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
             let mut list: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
             let mut changed = false;
             for v in list.iter_mut() {
-                let Some(d) = konst(f, *v) else { continue };
+                let Some(d) = emit_const(f, *v) else { continue };
                 let new = match own.iter().find(|&&(o, _)| o == *v) {
                     Some(&(_, n)) => n,
                     None => {
@@ -1143,7 +1143,7 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                     if f.value_type(v) == Type::I32 {
                         v
                     } else {
-                        let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: v }, Type::I32);
+                        let (ei, ev) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: v }, Type::I32);
                         f.blocks[pb.index()].insts.insert(pos, ei);
                         ev
                     }
@@ -1165,10 +1165,10 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                 )
             } else {
                 let pos = f.blocks[pb.index()].insts.len() - 1;
-                let (li, lv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg }, Type::I32);
+                let (li, lv) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg }, Type::I32);
                 let (c32i, c32v) = make_const(f, Type::I64, 32).unwrap();
-                let (shi, shv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [arg, c32v] }, Type::I64);
-                let (hi, hv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: shv }, Type::I32);
+                let (shi, shv) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Ushr, args: [arg, c32v] }, Type::I64);
+                let (hi, hv) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: shv }, Type::I32);
                 f.blocks[pb.index()].insts.splice(pos..pos, [li, c32i, shi, hi]);
                 (lv, hv)
             };

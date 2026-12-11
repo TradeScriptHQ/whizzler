@@ -18,18 +18,18 @@ pub const X17: PReg = PReg(17);
 pub const X8: PReg = PReg(8);
 
 #[inline]
-pub const fn x(n: u8) -> PReg {
+pub const fn gpr(n: u8) -> PReg {
     PReg(n)
 }
 #[inline]
-pub const fn v(n: u8) -> PReg {
+pub const fn fpr(n: u8) -> PReg {
     PReg(32 + n)
 }
 #[inline]
-pub fn xr(n: u8) -> Reg {
-    Reg::preg(x(n))
+pub fn gpr_reg(n: u8) -> Reg {
+    Reg::preg(gpr(n))
 }
-pub fn zr() -> Reg {
+pub fn zero_reg() -> Reg {
     Reg::preg(XZR)
 }
 pub fn sp() -> Reg {
@@ -43,7 +43,7 @@ pub fn is_fpr(p: PReg) -> bool {
 
 /// Hardware register number (0-31) of a physical register.
 #[inline]
-pub fn hw(p: PReg) -> u32 {
+pub fn hw_encoding(p: PReg) -> u32 {
     (p.0 & 31) as u32
 }
 
@@ -54,14 +54,14 @@ pub fn hw(p: PReg) -> u32 {
 pub fn caller_saved(x18: bool) -> PRegSet {
     let mut s = PRegSet::EMPTY;
     for i in 0..=17 {
-        s.insert(x(i));
+        s.insert(gpr(i));
     }
     if x18 {
-        s.insert(x(18));
+        s.insert(gpr(18));
     }
     s.insert(LR);
     for i in (0..8).chain(16..32) {
-        s.insert(v(i));
+        s.insert(fpr(i));
     }
     s
 }
@@ -69,10 +69,10 @@ pub fn caller_saved(x18: bool) -> PRegSet {
 pub fn callee_saved() -> PRegSet {
     let mut s = PRegSet::EMPTY;
     for i in 19..=28 {
-        s.insert(x(i));
+        s.insert(gpr(i));
     }
     for i in 8..16 {
-        s.insert(v(i));
+        s.insert(fpr(i));
     }
     s
 }
@@ -82,7 +82,7 @@ pub fn callee_saved() -> PRegSet {
 pub fn partially_saved() -> PRegSet {
     let mut s = PRegSet::EMPTY;
     for i in 8..16 {
-        s.insert(v(i));
+        s.insert(fpr(i));
     }
     s
 }
@@ -90,23 +90,23 @@ pub fn partially_saved() -> PRegSet {
 /// The allocator's registers. `x18`: the platform leaves x18 to the
 /// program (Linux; Darwin, Windows and Android reserve it).
 pub fn reg_env(x18: bool) -> RegEnv {
-    let mut ints: Vec<PReg> = (9..=15).map(x).collect();
+    let mut ints: Vec<PReg> = (9..=15).map(gpr).collect();
     if x18 {
-        ints.push(x(18));
+        ints.push(gpr(18));
     }
-    ints.push(x(8));
-    ints.extend((0..8).rev().map(x));
-    ints.extend((19..=28).map(x));
-    let mut floats: Vec<PReg> = (16..32).map(v).collect();
-    floats.extend((0..8).rev().map(v));
-    floats.extend((8..16).map(v));
+    ints.push(gpr(8));
+    ints.extend((0..8).rev().map(gpr));
+    ints.extend((19..=28).map(gpr));
+    let mut floats: Vec<PReg> = (16..32).map(fpr).collect();
+    floats.extend((0..8).rev().map(fpr));
+    floats.extend((8..16).map(fpr));
     RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: partially_saved() }
 }
 
 /// Allocatable-or-ABI register (appears as an allocator operand). x18
 /// counts: where it is reserved, no instruction names it.
 #[inline]
-pub fn is_ra_preg(p: PReg) -> bool {
+pub fn is_allocatable_preg(p: PReg) -> bool {
     p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP && p != LR
 }
 

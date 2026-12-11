@@ -13,8 +13,8 @@ use rustc_span::Spanned;
 use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
 use smallvec::{SmallVec, smallvec};
 
-use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, ptr_ty, scalar_to_ir};
-use crate::place::{CPlace, CValue, Pointer, bug};
+use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, pointer_type, scalar_to_ir};
+use crate::place::{CPlace, CValue, Pointer, codegen_ice};
 
 fn reg_type(reg: Reg) -> Type {
     match (reg.kind, reg.size.bytes()) {
@@ -33,7 +33,7 @@ fn reg_type(reg: Reg) -> Type {
     }
 }
 
-fn ext_of(attrs: ArgAttributes) -> ArgExt {
+fn arg_extension_of(attrs: ArgAttributes) -> ArgExt {
     match attrs.arg_ext {
         ArgExtension::None => ArgExt::None,
         ArgExtension::Zext => ArgExt::Zext,
@@ -88,16 +88,16 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
     match arg.mode {
         PassMode::Ignore => smallvec![],
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
-            BackendRepr::Scalar(s) => smallvec![AbiParam::ext(scalar_to_ir(tcx, s), ext_of(attrs))],
+            BackendRepr::Scalar(s) => smallvec![AbiParam::with_extension(scalar_to_ir(tcx, s), arg_extension_of(attrs))],
             BackendRepr::SimdVector { .. } => smallvec![AbiParam::new(crate::simd::simd_abi_type(tcx, arg.layout))],
             _ => tcx.dcx().fatal(format!("rustc_codegen_whizzler: unsupported direct argument {:?}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
             BackendRepr::ScalarPair { a, b, .. } => smallvec![
-                AbiParam::ext(scalar_to_ir(tcx, a), ext_of(a_attrs)),
-                AbiParam::ext(scalar_to_ir(tcx, b), ext_of(b_attrs)),
+                AbiParam::with_extension(scalar_to_ir(tcx, a), arg_extension_of(a_attrs)),
+                AbiParam::with_extension(scalar_to_ir(tcx, b), arg_extension_of(b_attrs)),
             ],
-            _ => bug(format_args!("pair pass mode on {:?}", arg.layout.ty)),
+            _ => codegen_ice(format_args!("pair pass mode on {:?}", arg.layout.ty)),
         },
         PassMode::Cast { ref cast, pad_i32_count } => {
             let mut v: SmallVec<[AbiParam; 2]> = (0..pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
@@ -106,11 +106,11 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
         }
         #[cfg(not(whizzler_rustc_1_102))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => {
-            let ptr = ptr_ty(tcx);
+            let ptr = pointer_type(tcx);
             smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
         }
         PassMode::Indirect { attrs, mode, .. } => {
-            let ptr = ptr_ty(tcx);
+            let ptr = pointer_type(tcx);
             if mode == IndirectMode::OnStack {
                 if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
                     tcx.dcx().fatal("rustc_codegen_whizzler: byval arguments require a SysV x86-64 target");
@@ -126,11 +126,11 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             } else {
                 whizzler_ir::ArgPurpose::Normal
             };
-            smallvec![AbiParam { ty: ptr, ext: ext_of(attrs), purpose }]
+            smallvec![AbiParam { ty: ptr, ext: arg_extension_of(attrs), purpose }]
         }
         #[cfg(whizzler_rustc_1_102)]
         PassMode::IndirectUnsized { .. } => {
-            let ptr = ptr_ty(tcx);
+            let ptr = pointer_type(tcx);
             smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
         }
     }
@@ -139,10 +139,10 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
 fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Option<AbiParam>, Vec<AbiParam>) {
     match ret.mode {
         #[cfg(not(whizzler_rustc_1_102))]
-        PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return value")),
-        PassMode::Indirect { .. } => (Some(AbiParam::sret_for(ptr_ty(tcx))), vec![]),
+        PassMode::Indirect { meta_attrs: Some(_), .. } => codegen_ice(format_args!("unsized return value")),
+        PassMode::Indirect { .. } => (Some(AbiParam::sret_for(pointer_type(tcx))), vec![]),
         #[cfg(whizzler_rustc_1_102)]
-        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return value")),
+        PassMode::IndirectUnsized { .. } => codegen_ice(format_args!("unsized return value")),
         _ => (None, arg_abi_params(tcx, ret).into_vec()),
     }
 }
@@ -198,7 +198,7 @@ fn mode_facts(mode: &PassMode) -> SmallVec<[PointerFacts; 2]> {
 }
 
 /// The facts of every parameter of a (non-variadic) function, in the order
-/// of [`sig_from_fn_abi`]: the return slot first.
+/// of [`signature_from_fn_abi`]: the return slot first.
 pub(crate) fn for_each_pointer_fact<'tcx>(
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     limit: usize,
@@ -275,7 +275,7 @@ pub(crate) fn native_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, abi: &'tcx FnAbi<'tcx, Ty<'
     tcx.arena.alloc(abi)
 }
 
-pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
+pub(crate) fn signature_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
     let call_conv = match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => whizzler_ir::CallConv::Default,
         CanonAbi::X86(rustc_abi::X86Call::SysV64) if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => {
@@ -387,7 +387,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
             slot.store(fx, first, MemFlags::default());
             CPlace::for_ptr(slot, layout)
         } else if Some(local) == fx.mir.spread_arg {
-            let ty::Tuple(tys) = info.layout.ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
+            let ty::Tuple(tys) = info.layout.ty.kind() else { codegen_ice(format_args!("spread arg isn't a tuple")) };
             let place = make_local_place(fx, local, info);
             for i in 0..tys.len() {
                 if let Some(v) = cvalue_for_param(fx, arg_abis.next().unwrap(), &mut params) {
@@ -465,7 +465,7 @@ fn to_casted_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>, c
         return smallvec![fx.bitcast_to(a, parts[0].1), fx.bitcast_to(b, parts[1].1)];
     }
     if let Some(v) = arg.try_scalar() && let [(Size::ZERO, ty)] = parts.as_slice()
-        && fx.bcx.ty(v).bytes() == ty.bytes() && arg.layout().size.bytes() == u64::from(ty.bytes())
+        && fx.bcx.value_type(v).bytes() == ty.bytes() && arg.layout().size.bytes() == u64::from(ty.bytes())
     {
         return smallvec![fx.bitcast_to(v, *ty)];
     }
@@ -627,13 +627,13 @@ fn emit_call<'tcx>(
             fx.bcx.call(id, args, &rets)
         }
         CallTarget::Direct(id) => {
-            let sig = sig_from_fn_abi(fx.tcx, fn_abi);
+            let sig = signature_from_fn_abi(fx.tcx, fn_abi);
             let sig = fx.bcx.func.import_signature(sig);
             let addr = fx.symbol_addr(IrSym::Func(id));
             fx.bcx.call_indirect(sig, addr, args)
         }
         CallTarget::Indirect(callee) => {
-            let sig = sig_from_fn_abi(fx.tcx, fn_abi);
+            let sig = signature_from_fn_abi(fx.tcx, fn_abi);
             let sig = fx.bcx.func.import_signature(sig);
             fx.bcx.call_indirect(sig, callee, args)
         }
@@ -682,7 +682,7 @@ fn with_call_return_arg<'tcx>(
             }
         }
         #[cfg(not(whizzler_rustc_1_102))]
-        PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return")),
+        PassMode::Indirect { meta_attrs: Some(_), .. } => codegen_ice(format_args!("unsized return")),
         PassMode::Indirect { .. } => {
             if let Some(tmp) = tmp_place {
                 let v = tmp.to_cvalue(fx);
@@ -690,7 +690,7 @@ fn with_call_return_arg<'tcx>(
             }
         }
         #[cfg(whizzler_rustc_1_102)]
-        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
+        PassMode::IndirectUnsized { .. } => codegen_ice(format_args!("unsized return")),
     }
 }
 
@@ -786,14 +786,14 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
             [self_arg, pack] => (Some(self_arg), pack),
-            _ => bug(format_args!("rust-call abi requires one or two arguments")),
+            _ => codegen_ice(format_args!("rust-call abi requires one or two arguments")),
         };
         let mut v = SmallVec::new();
         if let Some(s) = self_arg {
             v.push(CallArg { value: codegen_operand(fx, &s.node), is_owned: matches!(s.node, Operand::Move(_)) });
         }
         let pack_v = codegen_operand(fx, &pack.node);
-        let ty::Tuple(tys) = pack_v.layout().ty.kind() else { bug(format_args!("rust-call pack isn't a tuple")) };
+        let ty::Tuple(tys) = pack_v.layout().ty.kind() else { codegen_ice(format_args!("rust-call pack isn't a tuple")) };
         for i in 0..tys.len() {
             v.push(CallArg { value: pack_v.value_field(fx, FieldIdx::new(i)), is_owned: matches!(pack.node, Operand::Move(_)) });
         }
@@ -909,10 +909,10 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
     let fn_abi = fx.fn_abi;
     match fn_abi.ret.mode {
         #[cfg(not(whizzler_rustc_1_102))]
-        PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return")),
+        PassMode::Indirect { meta_attrs: Some(_), .. } => codegen_ice(format_args!("unsized return")),
         PassMode::Ignore | PassMode::Indirect { .. } => fx.bcx.ret(&[]),
         #[cfg(whizzler_rustc_1_102)]
-        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
+        PassMode::IndirectUnsized { .. } => codegen_ice(format_args!("unsized return")),
         PassMode::Direct(_) => {
             let place = fx.get_local_place(RETURN_PLACE);
             let v = place.to_cvalue(fx).load_scalar(fx);

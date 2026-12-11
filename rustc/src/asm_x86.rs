@@ -103,7 +103,7 @@ impl Reg {
         }
     }
 }
-fn explicit(name: &str) -> Option<Reg> {
+fn parse_explicit_register(name: &str) -> Option<Reg> {
     for (prefix, width) in [("xmm", VecWidth::Xmm), ("ymm", VecWidth::Ymm), ("zmm", VecWidth::Zmm)] {
         if let Some(n) = name.strip_prefix(prefix).and_then(|s| parse_reg_index(s, 32)) {
             return Some(Reg {
@@ -146,7 +146,7 @@ enum Clobber {
 /// Wide vector clobbers on `0..15` (including from `clobber_abi`) alias `xmm0..15`
 /// without forcing AVX/AVX-512 save/restore or `vzeroupper`.
 fn explicit_clobber(name: &str) -> Option<Clobber> {
-    if let Some(r) = explicit(name) {
+    if let Some(r) = parse_explicit_register(name) {
         return Some(match r.kind {
             RegKind::Vec(_) if r.n < 16 => Clobber::Tracked(Reg {
                 kind: RegKind::Vec(VecWidth::Xmm),
@@ -261,7 +261,7 @@ fn buffer_layout(ops: &[Op], inputs: &[bool], outputs: &[bool]) -> (Vec<usize>, 
 
 /// Render the wrapper independently of rustc so register preservation and
 /// input/output staging can be tested directly.
-fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool, win64: bool) -> String {
+fn render_asm_wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool, win64: bool) -> String {
     let buffer = if win64 { "rcx" } else { "rdi" };
     let (buf_offs, _) = buffer_layout(ops, inputs, outputs);
     let any_wide_vec = ops.iter().any(|o| matches!(o, Op::Reg(r) if r.is_wide_vector()));
@@ -486,7 +486,7 @@ pub(crate) fn codegen<'tcx>(
                             None => return false,
                         }
                     } else {
-                        let Some(reg) = explicit(&r.name()) else {
+                        let Some(reg) = parse_explicit_register(&r.name()) else {
                             return false;
                         };
                         mark_used(reg, early, late, &mut early_used, &mut late_used);
@@ -609,7 +609,7 @@ pub(crate) fn codegen<'tcx>(
     for s in &syms {
         fx.mcx.asm_syms.push(s.name.clone());
     }
-    let w = wrapper(&body, &ops, &inputs, &outputs, att, win64);
+    let w = render_asm_wrapper(&body, &ops, &inputs, &outputs, att, win64);
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -671,7 +671,7 @@ pub(crate) fn codegen<'tcx>(
                     let (src_ptr, _) = v.force_stack(fx);
                     fx.emit_memcpy(slot, src_ptr, bytes, layout.align.bytes().min(16));
                     if bytes < width_bytes {
-                        let z = zero(fx, Type::V128);
+                        let z = emit_zero_const(fx, Type::V128);
                         let mut off = bytes;
                         while off < width_bytes {
                             slot.offset_i64(fx, off as i64)
@@ -684,7 +684,7 @@ pub(crate) fn codegen<'tcx>(
                         return false;
                     };
                     if carrier != Type::V128 || width_bytes > 16 {
-                        let z = zero(fx, Type::V128);
+                        let z = emit_zero_const(fx, Type::V128);
                         let mut off = if carrier == Type::V128 { 16 } else { 0 };
                         while off < width_bytes {
                             slot.offset_i64(fx, off as i64)

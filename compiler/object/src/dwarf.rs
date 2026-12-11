@@ -34,7 +34,7 @@ pub(crate) struct DebugRange<'a> {
     pub rows: &'a [(u32, u64)],
 }
 
-fn uleb(out: &mut Vec<u8>, mut v: u64) {
+fn push_uleb128(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -46,7 +46,7 @@ fn uleb(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-fn sleb(out: &mut Vec<u8>, mut v: i64) {
+fn push_sleb128(out: &mut Vec<u8>, mut v: i64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -60,7 +60,7 @@ fn sleb(out: &mut Vec<u8>, mut v: i64) {
 }
 
 #[inline]
-fn cstr(out: &mut Vec<u8>, s: &str) {
+fn push_cstr(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     if !bytes.contains(&0) {
         out.extend_from_slice(bytes);
@@ -70,7 +70,7 @@ fn cstr(out: &mut Vec<u8>, s: &str) {
     out.push(0);
 }
 
-fn abs(size: u8) -> RelocationFlags {
+fn absolute_reloc_flags(size: u8) -> RelocationFlags {
     RelocationFlags::Generic { kind: RelocationKind::Absolute, encoding: RelocationEncoding::Generic, size }
 }
 
@@ -99,7 +99,7 @@ impl Seq {
 }
 
 /// Whether a function's own location is a row (see [`line_rows`]).
-fn has_head(files: u32, head: u64) -> bool {
+fn has_valid_header_loc(files: u32, head: u64) -> bool {
     let (file, line, _) = whizzler_ir::unpack_loc(head);
     line != 0 && file < files
 }
@@ -112,7 +112,7 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
     // Rows written: the first one of the code (the one after the
     // function's own) ends the prologue.
     let mut written = 0u32;
-    let body = u32::from(has_head(files, head));
+    let body = u32::from(has_valid_header_loc(files, head));
     for (k, (off, loc)) in std::iter::once((0, head)).chain(rows).enumerate() {
         let (f, l, c) = whizzler_ir::unpack_loc(loc);
         if l == 0 || f >= files {
@@ -128,12 +128,12 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
         }
         if f + 1 != seq.file {
             line.push(4); // DW_LNS_set_file
-            uleb(line, f as u64 + 1);
+            push_uleb128(line, f as u64 + 1);
             seq.file = f + 1;
         }
         if c != seq.col {
             line.push(5); // DW_LNS_set_column
-            uleb(line, c as u64);
+            push_uleb128(line, c as u64);
             seq.col = c;
         }
         if prologue_end {
@@ -144,7 +144,7 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
         seq.ln = l;
         if !(0..i64::from(LINE_RANGE)).contains(&step) {
             line.push(3); // DW_LNS_advance_line
-            sleb(line, step + i64::from(LINE_BASE));
+            push_sleb128(line, step + i64::from(LINE_BASE));
             step = -i64::from(LINE_BASE);
         }
         let step = step as u32;
@@ -158,7 +158,7 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
                 pc -= u64::from(CONST_ADD_PC);
             } else {
                 line.push(2); // DW_LNS_advance_pc
-                uleb(line, pc);
+                push_uleb128(line, pc);
                 pc = 0;
             }
         }
@@ -169,7 +169,7 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
 /// The end of the sequence, `end` bytes from its start.
 fn line_end(line: &mut Vec<u8>, seq: &Seq, end: u64) {
     line.push(2);
-    uleb(line, end.saturating_sub(seq.at));
+    push_uleb128(line, end.saturating_sub(seq.at));
     line.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
 }
 
@@ -191,7 +191,7 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
         let r = &fns[k];
         let head = whizzler_ir::pack_loc(r.func.file, r.func.line, 0);
         let joins = shared
-            && has_head(files, head)
+            && has_valid_header_loc(files, head)
             && open.as_ref().is_some_and(|&(sym, _, _, end)| sym == r.sym && r.addend >= end);
         if !joins {
             if let Some((_, start, seq, end)) = open.take() {
@@ -278,7 +278,7 @@ pub(crate) fn emit(
     line.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
     line.push(0); // no include directories: names are relative to comp_dir
     for f in &dbg.files {
-        cstr(&mut line, f);
+        push_cstr(&mut line, f);
         line.extend_from_slice(&[0, 0, 0]);
     }
     line.push(0);
@@ -290,7 +290,7 @@ pub(crate) fn emit(
     line[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(line_sec, &line, 1);
     for (at, sym, addend) in line_relocs {
-        obj.add_relocation(line_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
+        obj.add_relocation(line_sec, Relocation { offset: at, symbol: sym, addend, flags: absolute_reloc_flags(64) }).map_err(err)?;
     }
 
     // ---- .debug_info
@@ -306,10 +306,10 @@ pub(crate) fn emit(
     info.extend_from_slice(&[0; 4]); // abbrev offset
     info.push(8); // address size
     info.push(1);
-    cstr(&mut info, &dbg.producer);
+    push_cstr(&mut info, &dbg.producer);
     info.extend_from_slice(&0x1cu16.to_le_bytes()); // DW_LANG_Rust
-    cstr(&mut info, &dbg.name);
-    cstr(&mut info, &dbg.comp_dir);
+    push_cstr(&mut info, &dbg.name);
+    push_cstr(&mut info, &dbg.comp_dir);
     let stmt_at = info.len() as u64;
     info.extend_from_slice(&[0; 4]);
     let mut info_relocs = Vec::with_capacity(fns.len() + 1);
@@ -323,26 +323,26 @@ pub(crate) fn emit(
         info_relocs.push((info.len() as u64, r.sym, r.addend));
         info.extend_from_slice(&[0; 8]);
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
-        cstr(&mut info, &r.func.name);
-        cstr(&mut info, crate::parse_symbol_name(&r.func.linkage_name).0);
+        push_cstr(&mut info, &r.func.name);
+        push_cstr(&mut info, crate::parse_symbol_name(&r.func.linkage_name).0);
         // (0: no file, for an index that is none of the unit's files.)
-        uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
-        uleb(&mut info, r.func.line as u64);
+        push_uleb128(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
+        push_uleb128(&mut info, r.func.line as u64);
     }
     info.push(0); // end of the unit's children
     let len = (info.len() - 4) as u32;
     info[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(info_sec, &info, 1);
     for (at, sym, addend) in info_relocs {
-        obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
+        obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: absolute_reloc_flags(64) }).map_err(err)?;
     }
     if !macho {
         // Section offsets are relocated on ELF and COFF (the linker
         // concatenates the sections); Mach-O keeps them as written.
         let a = obj.section_symbol(abbrev_sec);
         let l = obj.section_symbol(line_sec);
-        obj.add_relocation(info_sec, Relocation { offset: abbrev_at, symbol: a, addend: 0, flags: abs(32) }).map_err(err)?;
-        obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: abs(32) }).map_err(err)?;
+        obj.add_relocation(info_sec, Relocation { offset: abbrev_at, symbol: a, addend: 0, flags: absolute_reloc_flags(32) }).map_err(err)?;
+        obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: absolute_reloc_flags(32) }).map_err(err)?;
     }
     Ok(())
 }

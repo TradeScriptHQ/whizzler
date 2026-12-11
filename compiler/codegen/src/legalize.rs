@@ -185,7 +185,7 @@ impl Legalizer<'_> {
 
     // -------------------------------------------------------- helpers
 
-    fn v(&self, v: Value) -> Value {
+    fn mapped_value(&self, v: Value) -> Value {
         let m = self.map[self.old.resolve(v).index()];
         debug_assert!(m.0.is_valid(), "unmapped value {v}");
         m.0
@@ -193,11 +193,11 @@ impl Legalizer<'_> {
     fn pair(&self, v: Value) -> (Value, Value) {
         self.map[self.old.resolve(v).index()]
     }
-    fn is128(&self, v: Value) -> bool {
+    fn is_i128(&self, v: Value) -> bool {
         self.old.value_type(self.old.resolve(v)) == Type::I128
     }
     /// Values passed for `v` in a flattened argument list.
-    fn flat(&self, v: Value, out: &mut SmallVec<[Value; 8]>) {
+    fn push_flattened_value(&self, v: Value, out: &mut SmallVec<[Value; 8]>) {
         let (a, b) = self.pair(v);
         out.push(a);
         if b.is_valid() {
@@ -211,24 +211,24 @@ impl Legalizer<'_> {
         self.new.append_inst(b, i);
         i
     }
-    fn add1(&mut self, b: Block, data: InstData, ty: Type) -> Value {
+    fn emit_value(&mut self, b: Block, data: InstData, ty: Type) -> Value {
         let i = self.add(b, data, &[ty]);
         self.new.first_result(i)
     }
     fn iconst(&mut self, b: Block, ty: Type, imm: i64) -> Value {
-        self.add1(b, InstData::Iconst { ty, imm }, ty)
+        self.emit_value(b, InstData::Iconst { ty, imm }, ty)
     }
     /// The constant an `i64` value was built from, if any. The helpers
     /// below fold on it: the halves of a zero-extended or constant `i128`
     /// are constants, so a widening multiply or a shift by a constant
     /// would otherwise expand to the general sequence.
-    fn k(&self, v: Value) -> Option<i64> {
+    fn const_i64(&self, v: Value) -> Option<i64> {
         if self.new.value_type(v) != Type::I64 {
             return None;
         }
         self.new.iconst_value(v)
     }
-    fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
+    fn emit_binary(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
         use BinaryOp::*;
         let ty = self.new.value_type(x);
         if ty == Type::I8 && matches!(op, Bor | Band) {
@@ -247,7 +247,7 @@ impl Legalizer<'_> {
                     _ => {}
                 }
             }
-            let (cx, cy) = (self.k(x), self.k(y));
+            let (cx, cy) = (self.const_i64(x), self.const_i64(y));
             if let (Some(p), Some(q)) = (cx, cy) {
                 let (pu, qu) = (p as u64, q as u64);
                 let r = match op {
@@ -284,19 +284,19 @@ impl Legalizer<'_> {
                 && (0..64).contains(&c2)
                 && let Some(&InstData::Binary { op: op1, args: [v, c1v] }) = self.new.value_inst_data(x)
                 && op1 == op
-                && let Some(c1) = self.k(c1v)
+                && let Some(c1) = self.const_i64(c1v)
                 && (0..64).contains(&c1)
             {
                 if c1 + c2 >= 64 {
                     return self.iconst(b, Type::I64, 0);
                 }
                 let c = self.iconst(b, Type::I64, c1 + c2);
-                return self.add1(b, InstData::Binary { op, args: [v, c] }, ty);
+                return self.emit_value(b, InstData::Binary { op, args: [v, c] }, ty);
             }
         }
-        self.add1(b, InstData::Binary { op, args: [x, y] }, ty)
+        self.emit_value(b, InstData::Binary { op, args: [x, y] }, ty)
     }
-    fn un(&mut self, b: Block, op: UnaryOp, ty: Type, x: Value) -> Value {
+    fn emit_unary(&mut self, b: Block, op: UnaryOp, ty: Type, x: Value) -> Value {
         use UnaryOp::*;
         let from = self.new.value_type(x);
         if ty == Type::I64 && let Some(c) = self.new.iconst_value(x) {
@@ -309,7 +309,7 @@ impl Legalizer<'_> {
                 Popcnt => c.count_ones() as i64,
                 Bswap => c.swap_bytes(),
                 Bitrev => c.reverse_bits(),
-                _ => return self.add1(b, InstData::Unary { op, ty, arg: x }, ty),
+                _ => return self.emit_value(b, InstData::Unary { op, ty, arg: x }, ty),
             };
             return self.iconst(b, ty, k);
         }
@@ -319,14 +319,14 @@ impl Legalizer<'_> {
         {
             return arg;
         }
-        self.add1(b, InstData::Unary { op, ty, arg: x }, ty)
+        self.emit_value(b, InstData::Unary { op, ty, arg: x }, ty)
     }
     fn icmp(&mut self, b: Block, cc: IntCC, x: Value, y: Value) -> Value {
         if x == y {
             let equal = matches!(cc, IntCC::Eq | IntCC::Sge | IntCC::Sle | IntCC::Uge | IntCC::Ule);
             return self.iconst(b, Type::I8, equal as i64);
         }
-        let (cx, cy) = (self.k(x), self.k(y));
+        let (cx, cy) = (self.const_i64(x), self.const_i64(y));
         if let (Some(p), Some(q)) = (cx, cy) {
             let (pu, qu) = (p as u64, q as u64);
             let r = match cc {
@@ -354,10 +354,10 @@ impl Legalizer<'_> {
             IntCC::Ule if never_greater => return self.iconst(b, Type::I8, 1),
             _ => {}
         }
-        self.add1(b, InstData::Icmp { cc, args: [x, y] }, Type::I8)
+        self.emit_value(b, InstData::Icmp { cc, args: [x, y] }, Type::I8)
     }
     fn select(&mut self, b: Block, c: Value, x: Value, y: Value) -> Value {
-        if x == y || self.k(x).is_some_and(|k| Some(k) == self.k(y)) {
+        if x == y || self.const_i64(x).is_some_and(|k| Some(k) == self.const_i64(y)) {
             return x;
         }
         if self.new.value_type(c) == Type::I8
@@ -366,11 +366,11 @@ impl Legalizer<'_> {
             return if k as u8 != 0 { x } else { y };
         }
         let ty = self.new.value_type(x);
-        self.add1(b, InstData::Select { cond: c, args: [x, y] }, ty)
+        self.emit_value(b, InstData::Select { cond: c, args: [x, y] }, ty)
     }
-    fn ovf(&mut self, b: Block, op: OverflowOp, x: Value, y: Value) -> (Value, Value) {
+    fn emit_overflow(&mut self, b: Block, op: OverflowOp, x: Value, y: Value) -> (Value, Value) {
         if matches!(op, OverflowOp::Uadd | OverflowOp::Usub) && self.new.value_type(x) == Type::I64 {
-            let (cx, cy) = (self.k(x), self.k(y));
+            let (cx, cy) = (self.const_i64(x), self.const_i64(y));
             let add = op == OverflowOp::Uadd;
             let folded = match (cx, cy) {
                 (Some(p), Some(q)) => {
@@ -391,14 +391,14 @@ impl Legalizer<'_> {
     fn set(&mut self, old: Value, v: Value) {
         self.map[old.index()] = (v, Value::INVALID);
     }
-    fn set2(&mut self, old: Value, lo: Value, hi: Value) {
+    fn map_pair(&mut self, old: Value, lo: Value, hi: Value) {
         self.map[old.index()] = (lo, hi);
     }
 
     fn block_call(&mut self, bc: &BlockCall) -> BlockCall {
         let mut args: SmallVec<[Value; 8]> = SmallVec::new();
         for &a in self.old.list(bc.args) {
-            self.flat(a, &mut args);
+            self.push_flattened_value(a, &mut args);
         }
         self.new.block_call(bc.block, &args)
     }
@@ -425,7 +425,7 @@ impl Legalizer<'_> {
     /// Shift or rotate two words. `out` supplies the carry bits to `into`.
     /// Each word shift already takes its count modulo 64. Bit 6 decides
     /// whether the result crosses the word boundary.
-    fn shift128(&mut self, b: Block, op: BinaryOp, lo: Value, hi: Value, n: Value) -> (Value, Value) {
+    fn shift_i128(&mut self, b: Block, op: BinaryOp, lo: Value, hi: Value, n: Value) -> (Value, Value) {
         use BinaryOp::*;
         let left = matches!(op, Ishl | Rotl);
         let rotate = matches!(op, Rotl | Rotr);
@@ -436,18 +436,18 @@ impl Legalizer<'_> {
         let fill = |me: &mut Self| {
             if op == Sshr {
                 let c = me.iconst(b, Type::I64, 63);
-                me.bin(b, Sshr, hi, c)
+                me.emit_binary(b, Sshr, hi, c)
             } else {
                 me.iconst(b, Type::I64, 0)
             }
         };
 
-        let k = self.k(n).map(|k| k & 127);
+        let k = self.const_i64(n).map(|k| k & 127);
         let (amount, complement) = if let Some(k) = k {
             if k >= 64 {
                 if !rotate {
                     let count = self.iconst(b, Type::I64, k - 64);
-                    let word = self.bin(b, outer_shift, out, count);
+                    let word = self.emit_binary(b, outer_shift, out, count);
                     return pair(fill(self), word);
                 }
                 std::mem::swap(&mut out, &mut into);
@@ -458,23 +458,23 @@ impl Legalizer<'_> {
             }
             (self.iconst(b, Type::I64, m), self.iconst(b, Type::I64, 64 - m))
         } else {
-            (n, self.un(b, UnaryOp::Bnot, Type::I64, n))
+            (n, self.emit_unary(b, UnaryOp::Bnot, Type::I64, n))
         };
         let carry = |me: &mut Self, mut word| {
             if k.is_none() {
                 // Split 64 - m into 1 + (63 - m) so m == 0 contributes zero.
                 let one = me.iconst(b, Type::I64, 1);
-                word = me.bin(b, cross, word, one);
+                word = me.emit_binary(b, cross, word, one);
             }
-            me.bin(b, cross, word, complement)
+            me.emit_binary(b, cross, word, complement)
         };
-        let shifted_out = self.bin(b, outer_shift, out, amount);
+        let shifted_out = self.emit_binary(b, outer_shift, out, amount);
         let carry_into = carry(self, out);
-        let shifted_into = self.bin(b, shift, into, amount);
-        let small_into = self.bin(b, Bor, shifted_into, carry_into);
+        let shifted_into = self.emit_binary(b, shift, into, amount);
+        let small_into = self.emit_binary(b, Bor, shifted_into, carry_into);
         let small_out = if rotate {
             let carry_out = carry(self, into);
-            self.bin(b, Bor, shifted_out, carry_out)
+            self.emit_binary(b, Bor, shifted_out, carry_out)
         } else {
             shifted_out
         };
@@ -482,18 +482,18 @@ impl Legalizer<'_> {
             return pair(small_out, small_into);
         }
         let bit = self.iconst(b, Type::I64, 64);
-        let mask = self.bin(b, Band, n, bit);
+        let mask = self.emit_binary(b, Band, n, bit);
         let zero = self.iconst(b, Type::I64, 0);
         let big = self.icmp(b, IntCC::Ne, mask, zero);
         let big_out = if rotate { small_into } else { fill(self) };
         pair(self.select(b, big, big_out, small_out), self.select(b, big, small_out, small_into))
     }
 
-    fn sub128(&mut self, b: Block, alo: Value, ahi: Value, blo: Value, bhi: Value) -> (Value, Value) {
-        let (lo, c) = self.ovf(b, OverflowOp::Usub, alo, blo);
-        let cx = self.un(b, UnaryOp::Uext, Type::I64, c);
-        let t = self.bin(b, BinaryOp::Isub, ahi, bhi);
-        let hi = self.bin(b, BinaryOp::Isub, t, cx);
+    fn sub_i128(&mut self, b: Block, alo: Value, ahi: Value, blo: Value, bhi: Value) -> (Value, Value) {
+        let (lo, c) = self.emit_overflow(b, OverflowOp::Usub, alo, blo);
+        let cx = self.emit_unary(b, UnaryOp::Uext, Type::I64, c);
+        let t = self.emit_binary(b, BinaryOp::Isub, ahi, bhi);
+        let hi = self.emit_binary(b, BinaryOp::Isub, t, cx);
         (lo, hi)
     }
 
@@ -501,45 +501,45 @@ impl Legalizer<'_> {
     /// Checked multiplication also needs word 1 of the very same carry chain.
     fn wide_product(&mut self, b: Block, (a0, a1): (Value, Value), (b0, b1): (Value, Value), signed: bool) -> (Value, Value, Value) {
         use BinaryOp::*;
-        let hi00 = self.bin(b, Umulhi, a0, b0);
-        let lo01 = self.bin(b, Imul, a0, b1);
-        let hi01 = self.bin(b, Umulhi, a0, b1);
-        let lo10 = self.bin(b, Imul, a1, b0);
-        let hi10 = self.bin(b, Umulhi, a1, b0);
-        let lo11 = self.bin(b, Imul, a1, b1);
-        let hi11 = self.bin(b, Umulhi, a1, b1);
+        let hi00 = self.emit_binary(b, Umulhi, a0, b0);
+        let lo01 = self.emit_binary(b, Imul, a0, b1);
+        let hi01 = self.emit_binary(b, Umulhi, a0, b1);
+        let lo10 = self.emit_binary(b, Imul, a1, b0);
+        let hi10 = self.emit_binary(b, Umulhi, a1, b0);
+        let lo11 = self.emit_binary(b, Imul, a1, b1);
+        let hi11 = self.emit_binary(b, Umulhi, a1, b1);
         // carry out of the middle column: hi00 + lo01 + lo10
-        let (t, ca) = self.ovf(b, OverflowOp::Uadd, hi00, lo01);
-        let (middle, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
-        let cax = self.un(b, UnaryOp::Uext, Type::I64, ca);
-        let cbx = self.un(b, UnaryOp::Uext, Type::I64, cb);
-        let cmid = self.bin(b, Iadd, cax, cbx);
+        let (t, ca) = self.emit_overflow(b, OverflowOp::Uadd, hi00, lo01);
+        let (middle, cb) = self.emit_overflow(b, OverflowOp::Uadd, t, lo10);
+        let cax = self.emit_unary(b, UnaryOp::Uext, Type::I64, ca);
+        let cbx = self.emit_unary(b, UnaryOp::Uext, Type::I64, cb);
+        let cmid = self.emit_binary(b, Iadd, cax, cbx);
         // low word of the result: lo11 + hi01 + hi10 + cmid
-        let (r0, cc) = self.ovf(b, OverflowOp::Uadd, lo11, hi01);
-        let (r1, cd) = self.ovf(b, OverflowOp::Uadd, r0, hi10);
-        let (r2, ce) = self.ovf(b, OverflowOp::Uadd, r1, cmid);
-        let ccx = self.un(b, UnaryOp::Uext, Type::I64, cc);
-        let cdx = self.un(b, UnaryOp::Uext, Type::I64, cd);
-        let cex = self.un(b, UnaryOp::Uext, Type::I64, ce);
-        let h = self.bin(b, Iadd, hi11, ccx);
-        let h = self.bin(b, Iadd, h, cdx);
-        let h = self.bin(b, Iadd, h, cex);
+        let (r0, cc) = self.emit_overflow(b, OverflowOp::Uadd, lo11, hi01);
+        let (r1, cd) = self.emit_overflow(b, OverflowOp::Uadd, r0, hi10);
+        let (r2, ce) = self.emit_overflow(b, OverflowOp::Uadd, r1, cmid);
+        let ccx = self.emit_unary(b, UnaryOp::Uext, Type::I64, cc);
+        let cdx = self.emit_unary(b, UnaryOp::Uext, Type::I64, cd);
+        let cex = self.emit_unary(b, UnaryOp::Uext, Type::I64, ce);
+        let h = self.emit_binary(b, Iadd, hi11, ccx);
+        let h = self.emit_binary(b, Iadd, h, cdx);
+        let h = self.emit_binary(b, Iadd, h, cex);
         if !signed {
             return (middle, r2, h);
         }
         // mulhs(a,b) = mulhu(a,b) - (a < 0 ? b : 0) - (b < 0 ? a : 0).
         let c63 = self.iconst(b, Type::I64, 63);
-        let sa = self.bin(b, Sshr, a1, c63);
-        let sb = self.bin(b, Sshr, b1, c63);
-        let (xlo, xhi) = (self.bin(b, Band, sa, b0), self.bin(b, Band, sa, b1));
-        let (ylo, yhi) = (self.bin(b, Band, sb, a0), self.bin(b, Band, sb, a1));
-        let (l, h) = self.sub128(b, r2, h, xlo, xhi);
-        let (l, h) = self.sub128(b, l, h, ylo, yhi);
+        let sa = self.emit_binary(b, Sshr, a1, c63);
+        let sb = self.emit_binary(b, Sshr, b1, c63);
+        let (xlo, xhi) = (self.emit_binary(b, Band, sa, b0), self.emit_binary(b, Band, sa, b1));
+        let (ylo, yhi) = (self.emit_binary(b, Band, sb, a0), self.emit_binary(b, Band, sb, a1));
+        let (l, h) = self.sub_i128(b, r2, h, xlo, xhi);
+        let (l, h) = self.sub_i128(b, l, h, ylo, yhi);
         (middle, l, h)
     }
 
     /// i128 comparison `a cc b`, returns i8.
-    fn cmp128(&mut self, b: Block, cc: IntCC, (alo, ahi): (Value, Value), (blo, bhi): (Value, Value)) -> Value {
+    fn cmp_i128(&mut self, b: Block, cc: IntCC, (alo, ahi): (Value, Value), (blo, bhi): (Value, Value)) -> Value {
         let lcc = match cc {
             IntCC::Slt => IntCC::Ult,
             IntCC::Sle => IntCC::Ule,
@@ -547,26 +547,26 @@ impl Legalizer<'_> {
             IntCC::Sge => IntCC::Uge,
             cc => cc,
         };
-        let same = |x, y| x == y || self.k(x).is_some_and(|k| self.k(y) == Some(k));
+        let same = |x, y| x == y || self.const_i64(x).is_some_and(|k| self.const_i64(y) == Some(k));
         if same(ahi, bhi) {
             return self.icmp(b, lcc, alo, blo);
         }
-        if same(alo, blo) || (self.k(ahi).is_some() && self.k(bhi).is_some()) {
+        if same(alo, blo) || (self.const_i64(ahi).is_some() && self.const_i64(bhi).is_some()) {
             return self.icmp(b, cc, ahi, bhi);
         }
         match cc {
             IntCC::Eq | IntCC::Ne => {
-                let x = self.bin(b, BinaryOp::Bxor, alo, blo);
-                let y = self.bin(b, BinaryOp::Bxor, ahi, bhi);
-                let o = self.bin(b, BinaryOp::Bor, x, y);
+                let x = self.emit_binary(b, BinaryOp::Bxor, alo, blo);
+                let y = self.emit_binary(b, BinaryOp::Bxor, ahi, bhi);
+                let o = self.emit_binary(b, BinaryOp::Bor, x, y);
                 let z = self.iconst(b, Type::I64, 0);
                 self.icmp(b, cc, o, z)
             }
             _ => {
                 if !cc.is_signed() {
                     for (lo, hi, kl, kh, pred) in [(alo, ahi, blo, bhi, cc), (blo, bhi, alo, ahi, cc.swap())] {
-                        if self.k(kh) != Some(0) { continue; }
-                        let Some(k) = self.k(kl) else { continue };
+                        if self.const_i64(kh) != Some(0) { continue; }
+                        let Some(k) = self.const_i64(kl) else { continue };
                         let limit = match pred {
                             IntCC::Ult | IntCC::Uge => Some(k as u64),
                             _ => (k as u64).checked_add(1),
@@ -575,8 +575,8 @@ impl Legalizer<'_> {
                             // x < 2^k iff (hi | (lo >> k)) == 0; x <= 0
                             // and x > 0 are the k == 0 case.
                             let n = self.iconst(b, Type::I64, i64::from(limit.trailing_zeros()));
-                            let bits = self.bin(b, BinaryOp::Ushr, lo, n);
-                            let bits = self.bin(b, BinaryOp::Bor, hi, bits);
+                            let bits = self.emit_binary(b, BinaryOp::Ushr, lo, n);
+                            let bits = self.emit_binary(b, BinaryOp::Bor, hi, bits);
                             let z = self.iconst(b, Type::I64, 0);
                             let test = if matches!(pred, IntCC::Ult | IntCC::Ule) { IntCC::Eq } else { IntCC::Ne };
                             return self.icmp(b, test, bits, z);
@@ -594,10 +594,10 @@ impl Legalizer<'_> {
                     let cc = if k == 0 { hcc } else { hcc.swap().inverse() };
                     return self.icmp(b, cc, ahi, bhi);
                 }
-                if !cc.is_signed() && (self.k(ahi) == Some(0) || self.k(bhi) == Some(0)) {
-                    let high_wins = (hcc == IntCC::Ult) == (self.k(ahi) == Some(0));
+                if !cc.is_signed() && (self.const_i64(ahi) == Some(0) || self.const_i64(bhi) == Some(0)) {
+                    let high_wins = (hcc == IntCC::Ult) == (self.const_i64(ahi) == Some(0));
                     let hc = self.icmp(b, if high_wins { IntCC::Ne } else { IntCC::Eq }, ahi, bhi);
-                    return self.bin(b, if high_wins { BinaryOp::Bor } else { BinaryOp::Band }, hc, lc);
+                    return self.emit_binary(b, if high_wins { BinaryOp::Bor } else { BinaryOp::Band }, hc, lc);
                 }
                 let heq = self.icmp(b, IntCC::Eq, ahi, bhi);
                 let hc = self.icmp(b, hcc, ahi, bhi);
@@ -614,7 +614,7 @@ impl Legalizer<'_> {
         let res: SmallVec<[Value; 2]> = old.inst_results(inst).collect();
         let any128 = res.iter().any(|&r| old.value_type(r) == Type::I128) || {
             let mut a = false;
-            old.for_each_arg(inst, |v| a |= self.is128(v));
+            old.for_each_arg(inst, |v| a |= self.is_i128(v));
             a
         };
         let calls = matches!(d, InstData::Call { .. } | InstData::CallIndirect { .. });
@@ -635,7 +635,7 @@ impl Legalizer<'_> {
             InstData::Iconst { imm, .. } => {
                 let lo = self.iconst(b, Type::I64, imm);
                 let hi = self.iconst(b, Type::I64, imm >> 63);
-                self.set2(res[0], lo, hi);
+                self.map_pair(res[0], lo, hi);
             }
             InstData::Unary { op, ty, arg } => self.unary(b, op, ty, arg, res[0])?,
             InstData::Binary { op, args } => self.binary(b, op, args, res[0])?,
@@ -643,118 +643,118 @@ impl Legalizer<'_> {
                 let ((alo, ahi), (blo, bhi)) = (self.pair(args[0]), self.pair(args[1]));
                 let (lo, hi, flag) = match op {
                     OverflowOp::Uadd => {
-                        let (lo, c1) = self.ovf(b, OverflowOp::Uadd, alo, blo);
-                        let (t, c2) = self.ovf(b, OverflowOp::Uadd, ahi, bhi);
-                        let c1x = self.un(b, UnaryOp::Uext, Type::I64, c1);
-                        let (hi, c3) = self.ovf(b, OverflowOp::Uadd, t, c1x);
-                        let f = self.bin(b, BinaryOp::Bor, c2, c3);
+                        let (lo, c1) = self.emit_overflow(b, OverflowOp::Uadd, alo, blo);
+                        let (t, c2) = self.emit_overflow(b, OverflowOp::Uadd, ahi, bhi);
+                        let c1x = self.emit_unary(b, UnaryOp::Uext, Type::I64, c1);
+                        let (hi, c3) = self.emit_overflow(b, OverflowOp::Uadd, t, c1x);
+                        let f = self.emit_binary(b, BinaryOp::Bor, c2, c3);
                         (lo, hi, f)
                     }
                     OverflowOp::Usub => {
-                        let (lo, c1) = self.ovf(b, OverflowOp::Usub, alo, blo);
-                        let (t, c2) = self.ovf(b, OverflowOp::Usub, ahi, bhi);
-                        let c1x = self.un(b, UnaryOp::Uext, Type::I64, c1);
-                        let (hi, c3) = self.ovf(b, OverflowOp::Usub, t, c1x);
-                        let f = self.bin(b, BinaryOp::Bor, c2, c3);
+                        let (lo, c1) = self.emit_overflow(b, OverflowOp::Usub, alo, blo);
+                        let (t, c2) = self.emit_overflow(b, OverflowOp::Usub, ahi, bhi);
+                        let c1x = self.emit_unary(b, UnaryOp::Uext, Type::I64, c1);
+                        let (hi, c3) = self.emit_overflow(b, OverflowOp::Usub, t, c1x);
+                        let f = self.emit_binary(b, BinaryOp::Bor, c2, c3);
                         (lo, hi, f)
                     }
                     OverflowOp::Sadd | OverflowOp::Ssub => {
                         let add = op == OverflowOp::Sadd;
-                        let (lo, c1) = self.ovf(b, if add { OverflowOp::Uadd } else { OverflowOp::Usub }, alo, blo);
-                        let c1x = self.un(b, UnaryOp::Uext, Type::I64, c1);
+                        let (lo, c1) = self.emit_overflow(b, if add { OverflowOp::Uadd } else { OverflowOp::Usub }, alo, blo);
+                        let c1x = self.emit_unary(b, UnaryOp::Uext, Type::I64, c1);
                         let hop = if add { BinaryOp::Iadd } else { BinaryOp::Isub };
-                        let t = self.bin(b, hop, ahi, bhi);
-                        let hi = self.bin(b, hop, t, c1x);
+                        let t = self.emit_binary(b, hop, ahi, bhi);
+                        let hi = self.emit_binary(b, hop, t, c1x);
                         // add: overflow iff sign(a)==sign(b) && sign(r)!=sign(a)
                         // sub: overflow iff sign(a)!=sign(b) && sign(r)!=sign(a)
-                        let x1 = self.bin(b, BinaryOp::Bxor, ahi, hi);
-                        let x2 = if add { self.bin(b, BinaryOp::Bxor, bhi, hi) } else { self.bin(b, BinaryOp::Bxor, ahi, bhi) };
-                        let a = self.bin(b, BinaryOp::Band, x1, x2);
+                        let x1 = self.emit_binary(b, BinaryOp::Bxor, ahi, hi);
+                        let x2 = if add { self.emit_binary(b, BinaryOp::Bxor, bhi, hi) } else { self.emit_binary(b, BinaryOp::Bxor, ahi, bhi) };
+                        let a = self.emit_binary(b, BinaryOp::Band, x1, x2);
                         let z = self.iconst(b, Type::I64, 0);
                         let f = self.icmp(b, IntCC::Slt, a, z);
                         (lo, hi, f)
                     }
                     OverflowOp::Umul | OverflowOp::Smul => {
                         // low 128 bits of the product
-                        let lo = self.bin(b, BinaryOp::Imul, alo, blo);
+                        let lo = self.emit_binary(b, BinaryOp::Imul, alo, blo);
                         let (hi, plo, phi) = self.wide_product(b, (alo, ahi), (blo, bhi), op == OverflowOp::Smul);
                         // overflow iff the high half is not the extension of the low half
                         let ext = if op == OverflowOp::Umul {
                             self.iconst(b, Type::I64, 0)
                         } else {
                             let c63 = self.iconst(b, Type::I64, 63);
-                            self.bin(b, BinaryOp::Sshr, hi, c63)
+                            self.emit_binary(b, BinaryOp::Sshr, hi, c63)
                         };
-                        let x0 = self.bin(b, BinaryOp::Bxor, plo, ext);
-                        let x1 = self.bin(b, BinaryOp::Bxor, phi, ext);
-                        let o = self.bin(b, BinaryOp::Bor, x0, x1);
+                        let x0 = self.emit_binary(b, BinaryOp::Bxor, plo, ext);
+                        let x1 = self.emit_binary(b, BinaryOp::Bxor, phi, ext);
+                        let o = self.emit_binary(b, BinaryOp::Bor, x0, x1);
                         let z = self.iconst(b, Type::I64, 0);
                         let f = self.icmp(b, IntCC::Ne, o, z);
                         (lo, hi, f)
                     }
                 };
-                self.set2(res[0], lo, hi);
+                self.map_pair(res[0], lo, hi);
                 self.set(res[1], flag);
             }
             InstData::Icmp { cc, args } => {
                 let (a, c) = (self.pair(args[0]), self.pair(args[1]));
-                let r = self.cmp128(b, cc, a, c);
+                let r = self.cmp_i128(b, cc, a, c);
                 self.set(res[0], r);
             }
             InstData::Select { cond, args } => {
-                let c = if self.is128(cond) {
+                let c = if self.is_i128(cond) {
                     let (lo, hi) = self.pair(cond);
-                    let o = self.bin(b, BinaryOp::Bor, lo, hi);
+                    let o = self.emit_binary(b, BinaryOp::Bor, lo, hi);
                     let z = self.iconst(b, Type::I64, 0);
                     self.icmp(b, IntCC::Ne, o, z)
                 } else {
-                    self.v(cond)
+                    self.mapped_value(cond)
                 };
-                if self.is128(args[0]) {
+                if self.is_i128(args[0]) {
                     let ((alo, ahi), (blo, bhi)) = (self.pair(args[0]), self.pair(args[1]));
                     let lo = self.select(b, c, alo, blo);
                     let hi = self.select(b, c, ahi, bhi);
-                    self.set2(res[0], lo, hi);
+                    self.map_pair(res[0], lo, hi);
                 } else {
-                    let (x, y) = (self.v(args[0]), self.v(args[1]));
+                    let (x, y) = (self.mapped_value(args[0]), self.mapped_value(args[1]));
                     let r = self.select(b, c, x, y);
                     self.set(res[0], r);
                 }
             }
             InstData::Load { ty: Type::I128, flags, addr, offset } => {
-                let a = self.v(addr);
-                let lo = self.add1(b, InstData::Load { ty: Type::I64, flags, addr: a, offset }, Type::I64);
-                let hi = self.add1(b, InstData::Load { ty: Type::I64, flags, addr: a, offset: offset + 8 }, Type::I64);
-                self.set2(res[0], lo, hi);
+                let a = self.mapped_value(addr);
+                let lo = self.emit_value(b, InstData::Load { ty: Type::I64, flags, addr: a, offset }, Type::I64);
+                let hi = self.emit_value(b, InstData::Load { ty: Type::I64, flags, addr: a, offset: offset + 8 }, Type::I64);
+                self.map_pair(res[0], lo, hi);
             }
-            InstData::Store { flags, value, addr, offset } if self.is128(value) => {
-                let a = self.v(addr);
+            InstData::Store { flags, value, addr, offset } if self.is_i128(value) => {
+                let a = self.mapped_value(addr);
                 let (lo, hi) = self.pair(value);
                 self.add(b, InstData::Store { flags, value: lo, addr: a, offset }, &[]);
                 self.add(b, InstData::Store { flags, value: hi, addr: a, offset: offset + 8 }, &[]);
             }
             InstData::Call { callee, args } => {
                 let sig = &self.decls.func(callee).sig;
-                if sig.variadic_from.is_some() && old.list(args).iter().any(|&a| self.is128(a)) {
+                if sig.variadic_from.is_some() && old.list(args).iter().any(|&a| self.is_i128(a)) {
                     return Err("variadic i128 arguments are not supported".into());
                 }
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
                 for &a in old.list(args) {
-                    self.flat(a, &mut fa);
+                    self.push_flattened_value(a, &mut fa);
                 }
                 let list = self.new.make_list(&fa);
-                let rtys = self.flat_tys(&res);
+                let rtys = self.flatten_types(&res);
                 let i = self.add(b, InstData::Call { callee, args: list }, &rtys);
                 self.map_results(i, &res);
             }
             InstData::CallIndirect { sig, callee, args } => {
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
                 for &a in old.list(args) {
-                    self.flat(a, &mut fa);
+                    self.push_flattened_value(a, &mut fa);
                 }
                 let list = self.new.make_list(&fa);
-                let c = self.v(callee);
-                let rtys = self.flat_tys(&res);
+                let c = self.mapped_value(callee);
+                let rtys = self.flatten_types(&res);
                 let i = self.add(b, InstData::CallIndirect { sig, callee: c, args: list }, &rtys);
                 self.map_results(i, &res);
             }
@@ -763,11 +763,11 @@ impl Legalizer<'_> {
                 self.add(b, InstData::Jump { dest }, &[]);
             }
             InstData::Brif { cond, then_dest, else_dest } => {
-                let c = if self.is128(cond) {
+                let c = if self.is_i128(cond) {
                     let (lo, hi) = self.pair(cond);
-                    self.bin(b, BinaryOp::Bor, lo, hi)
+                    self.emit_binary(b, BinaryOp::Bor, lo, hi)
                 } else {
-                    self.v(cond)
+                    self.mapped_value(cond)
                 };
                 let t = self.block_call(&then_dest);
                 let e = self.block_call(&else_dest);
@@ -780,10 +780,10 @@ impl Legalizer<'_> {
                     cases.push((*v, self.block_call(bc)));
                 }
                 let default = self.block_call(&data.default);
-                if self.is128(arg) {
+                if self.is_i128(arg) {
                     // hi != 0 -> default; else switch on lo.
                     let (lo, hi) = self.pair(arg);
-                    if let Some(k) = self.k(hi) {
+                    if let Some(k) = self.const_i64(hi) {
                         if k == 0 {
                             let table = self.new.create_switch(SwitchData { cases, default });
                             self.add(b, InstData::Switch { arg: lo, table }, &[]);
@@ -804,7 +804,7 @@ impl Legalizer<'_> {
                     let d2 = self.block_call(&data.default);
                     self.add(b, InstData::Brif { cond: c, then_dest: d2, else_dest: to_sw }, &[]);
                 } else {
-                    let a = self.v(arg);
+                    let a = self.mapped_value(arg);
                     let tbl = self.new.create_switch(SwitchData { cases, default });
                     self.add(b, InstData::Switch { arg: a, table: tbl }, &[]);
                 }
@@ -812,7 +812,7 @@ impl Legalizer<'_> {
             InstData::Return { args } => {
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
                 for &a in old.list(args) {
-                    self.flat(a, &mut fa);
+                    self.push_flattened_value(a, &mut fa);
                 }
                 let list = self.new.make_list(&fa);
                 self.add(b, InstData::Return { args: list }, &[]);
@@ -830,7 +830,7 @@ impl Legalizer<'_> {
         Ok(())
     }
 
-    fn flat_tys(&self, res: &[Value]) -> SmallVec<[Type; 4]> {
+    fn flatten_types(&self, res: &[Value]) -> SmallVec<[Type; 4]> {
         let mut t = SmallVec::new();
         for &r in res {
             let ty = self.old.value_type(r);
@@ -849,7 +849,7 @@ impl Legalizer<'_> {
         for &r in res {
             if self.old.value_type(r) == Type::I128 {
                 let (lo, hi) = (self.new.result(i, k), self.new.result(i, k + 1));
-                self.set2(r, lo, hi);
+                self.map_pair(r, lo, hi);
                 k += 2;
             } else {
                 let v = self.new.result(i, k);
@@ -861,7 +861,7 @@ impl Legalizer<'_> {
 
     /// Remaps the operands of a non-i128, non-list instruction.
     fn remap_simple(&self, d: &mut InstData) -> R<()> {
-        let m = |v: &mut Value| *v = self.v(*v);
+        let m = |v: &mut Value| *v = self.mapped_value(*v);
         match d {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
@@ -926,22 +926,22 @@ impl Legalizer<'_> {
             // Result is i128.
             match op {
                 Sext | Uext => {
-                    let a = self.v(arg);
-                    let lo = if aty == Type::I64 { a } else { self.un(b, op, Type::I64, a) };
+                    let a = self.mapped_value(arg);
+                    let lo = if aty == Type::I64 { a } else { self.emit_unary(b, op, Type::I64, a) };
                     let hi = if op == Sext {
                         let c = self.iconst(b, Type::I64, 63);
-                        self.bin(b, BinaryOp::Sshr, lo, c)
+                        self.emit_binary(b, BinaryOp::Sshr, lo, c)
                     } else {
                         self.iconst(b, Type::I64, 0)
                     };
-                    self.set2(res, lo, hi);
+                    self.map_pair(res, lo, hi);
                 }
                 FToSSat | FToUSat if aty == Type::F16 => {
                     // Every finite half fits in i64. Only the infinities
                     // need different saturation endpoints at 128 bits.
-                    let a = self.v(arg);
-                    let word = self.un(b, op, Type::I64, a);
-                    let bits = self.un(b, Bitcast, Type::I16, a);
+                    let a = self.mapped_value(arg);
+                    let word = self.emit_unary(b, op, Type::I64, a);
+                    let bits = self.emit_unary(b, Bitcast, Type::I16, a);
                     let inf = self.iconst(b, Type::I16, 0x7c00);
                     let pos_inf = self.icmp(b, IntCC::Eq, bits, inf);
                     let z = self.iconst(b, Type::I64, 0);
@@ -952,17 +952,17 @@ impl Legalizer<'_> {
                         let ninf = self.iconst(b, Type::I16, 0xfc00);
                         let neg_inf = self.icmp(b, IntCC::Eq, bits, ninf);
                         let c63 = self.iconst(b, Type::I64, 63);
-                        let sign = self.bin(b, BinaryOp::Sshr, word, c63);
+                        let sign = self.emit_binary(b, BinaryOp::Sshr, word, c63);
                         let hi_max = self.iconst(b, Type::I64, i64::MAX);
                         let hi_min = self.iconst(b, Type::I64, i64::MIN);
                         let lo = self.select(b, pos_inf, ones, word);
                         let hi = self.select(b, pos_inf, hi_max, sign);
                         (self.select(b, neg_inf, z, lo), self.select(b, neg_inf, hi_min, hi))
                     };
-                    self.set2(res, lo, hi);
+                    self.map_pair(res, lo, hi);
                 }
                 FToSSat | FToUSat => {
-                    let a = self.v(arg);
+                    let a = self.mapped_value(arg);
                     let lc = match (op, aty) {
                         (FToSSat, Type::F64) => LibCall::FixDfTi,
                         (FToUSat, Type::F64) => LibCall::FixUnsDfTi,
@@ -974,10 +974,10 @@ impl Legalizer<'_> {
                     // out of range): clamp explicitly (Rust `as`).
                     let fc = |me: &mut Self, f64bits: u64, f32bits: u32| {
                         let bits = if aty == Type::F64 { f64bits } else { f32bits as u64 };
-                        me.add1(b, InstData::Fconst { ty: aty, bits }, aty)
+                        me.emit_value(b, InstData::Fconst { ty: aty, bits }, aty)
                     };
                     let fcmp = |me: &mut Self, cc: FloatCC, x: Value, y: Value| {
-                        me.add1(b, InstData::Fcmp { cc, args: [x, y] }, Type::I8)
+                        me.emit_value(b, InstData::Fcmp { cc, args: [x, y] }, Type::I8)
                     };
                     let z = self.iconst(b, Type::I64, 0);
                     let ones = self.iconst(b, Type::I64, -1);
@@ -1003,25 +1003,25 @@ impl Legalizer<'_> {
                         let hi1 = self.select(b, pos, r[1], z);
                         (self.select(b, big, ones, lo1), self.select(b, big, ones, hi1))
                     };
-                    self.set2(res, lo, hi);
+                    self.map_pair(res, lo, hi);
                 }
                 Bitcast if aty == Type::V128 => {
-                    let a = self.v(arg);
+                    let a = self.mapped_value(arg);
                     if let Some(&InstData::Vconst { bits: [lo, hi] }) = self.new.value_inst_data(a) {
                         let lo = self.iconst(b, Type::I64, lo as i64);
                         let hi = self.iconst(b, Type::I64, hi as i64);
-                        self.set2(res, lo, hi);
+                        self.map_pair(res, lo, hi);
                         return Ok(());
                     }
                     if let Some(i) = self.new.value_inst(a) && is_v128_concat(&self.new, i)
                         && let InstData::Binary { args: [lo, hi], .. } = *self.new.inst(i)
                     {
-                        self.set2(res, lo, hi);
+                        self.map_pair(res, lo, hi);
                         return Ok(());
                     }
                     let i = self.add(b, InstData::Unary { op: Bitcast, ty: Type::I64, arg: a }, &[Type::I64, Type::I64]);
                     let (lo, hi) = (self.new.result(i, 0), self.new.result(i, 1));
-                    self.set2(res, lo, hi);
+                    self.map_pair(res, lo, hi);
                 }
                 _ => return Err(format!("{} to i128", op.name())),
             }
@@ -1030,8 +1030,8 @@ impl Legalizer<'_> {
         let (lo, hi) = self.pair(arg);
         match op {
             Bitcast if ty == Type::V128 => {
-                let v = if let (Some(l), Some(h)) = (self.k(lo), self.k(hi)) {
-                    self.add1(b, InstData::Vconst { bits: [l as u64, h as u64] }, ty)
+                let v = if let (Some(l), Some(h)) = (self.const_i64(lo), self.const_i64(hi)) {
+                    self.emit_value(b, InstData::Vconst { bits: [l as u64, h as u64] }, ty)
                 } else if let ValueDef::Result(i, 0) = self.new.value_def(lo)
                     && self.new.value_def(hi) == ValueDef::Result(i, 1)
                     && is_v128_split(&self.new, i)
@@ -1039,46 +1039,46 @@ impl Legalizer<'_> {
                 {
                     arg
                 } else {
-                    self.add1(b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, ty)
+                    self.emit_value(b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, ty)
                 };
                 self.set(res, v);
             }
             Trunc => {
-                let v = if ty == Type::I64 { lo } else { self.un(b, Trunc, ty, lo) };
+                let v = if ty == Type::I64 { lo } else { self.emit_unary(b, Trunc, ty, lo) };
                 self.set(res, v);
             }
             Bnot => {
-                let l = self.un(b, Bnot, Type::I64, lo);
-                let h = self.un(b, Bnot, Type::I64, hi);
-                self.set2(res, l, h);
+                let l = self.emit_unary(b, Bnot, Type::I64, lo);
+                let h = self.emit_unary(b, Bnot, Type::I64, hi);
+                self.map_pair(res, l, h);
             }
             Ineg => {
                 let z = self.iconst(b, Type::I64, 0);
-                let (l, h) = self.sub128(b, z, z, lo, hi);
-                self.set2(res, l, h);
+                let (l, h) = self.sub_i128(b, z, z, lo, hi);
+                self.map_pair(res, l, h);
             }
             Clz | Ctz => {
                 let z = self.iconst(b, Type::I64, 0);
                 let c64 = self.iconst(b, Type::I64, 64);
                 let (first, second) = if op == Clz { (hi, lo) } else { (lo, hi) };
                 let nz = self.icmp(b, IntCC::Ne, first, z);
-                let a = self.un(b, op, Type::I64, first);
-                let s = self.un(b, op, Type::I64, second);
-                let s64 = self.bin(b, BinaryOp::Iadd, s, c64);
+                let a = self.emit_unary(b, op, Type::I64, first);
+                let s = self.emit_unary(b, op, Type::I64, second);
+                let s64 = self.emit_binary(b, BinaryOp::Iadd, s, c64);
                 let r = self.select(b, nz, a, s64);
-                self.set2(res, r, z);
+                self.map_pair(res, r, z);
             }
             Popcnt => {
-                let a = self.un(b, Popcnt, Type::I64, lo);
-                let c = self.un(b, Popcnt, Type::I64, hi);
-                let r = self.bin(b, BinaryOp::Iadd, a, c);
+                let a = self.emit_unary(b, Popcnt, Type::I64, lo);
+                let c = self.emit_unary(b, Popcnt, Type::I64, hi);
+                let r = self.emit_binary(b, BinaryOp::Iadd, a, c);
                 let z = self.iconst(b, Type::I64, 0);
-                self.set2(res, r, z);
+                self.map_pair(res, r, z);
             }
             Bswap | Bitrev => {
-                let l = self.un(b, op, Type::I64, hi);
-                let h = self.un(b, op, Type::I64, lo);
-                self.set2(res, l, h);
+                let l = self.emit_unary(b, op, Type::I64, hi);
+                let h = self.emit_unary(b, op, Type::I64, lo);
+                self.map_pair(res, l, h);
             }
             SToF | UToF => {
                 let lc = match (op, ty) {
@@ -1089,7 +1089,7 @@ impl Legalizer<'_> {
                 };
                 let r = self.libcall(b, lc, &[lo, hi]);
                 // All integers in the finite binary16 range are exact in f32.
-                let v = if ty == Type::F16 { self.un(b, FDemote, ty, r[0]) } else { r[0] };
+                let v = if ty == Type::F16 { self.emit_unary(b, FDemote, ty, r[0]) } else { r[0] };
                 self.set(res, v);
             }
             _ => return Err(format!("{} on i128", op.name())),
@@ -1102,35 +1102,35 @@ impl Legalizer<'_> {
         use BinaryOp::*;
         let (lo, hi) = match op {
             Iadd => {
-                let (lo, c) = self.ovf(b, OverflowOp::Uadd, alo, blo);
-                let cx = self.un(b, UnaryOp::Uext, Type::I64, c);
-                let t = self.bin(b, Iadd, ahi, bhi);
-                let hi = self.bin(b, Iadd, t, cx);
+                let (lo, c) = self.emit_overflow(b, OverflowOp::Uadd, alo, blo);
+                let cx = self.emit_unary(b, UnaryOp::Uext, Type::I64, c);
+                let t = self.emit_binary(b, Iadd, ahi, bhi);
+                let hi = self.emit_binary(b, Iadd, t, cx);
                 (lo, hi)
             }
-            Isub => self.sub128(b, alo, ahi, blo, bhi),
+            Isub => self.sub_i128(b, alo, ahi, blo, bhi),
             Imul => {
                 for (x, y, low, high) in [(alo, ahi, blo, bhi), (blo, bhi, alo, ahi)] {
-                    if let (Some(l), Some(h)) = (self.k(low), self.k(high)) {
+                    if let (Some(l), Some(h)) = (self.const_i64(low), self.const_i64(high)) {
                         let factor = (u128::from(h as u64) << 64) | u128::from(l as u64);
                         if factor.is_power_of_two() {
                             let n = self.iconst(b, Type::I64, i64::from(factor.trailing_zeros()));
-                            let (lo, hi) = self.shift128(b, Ishl, x, y, n);
-                            self.set2(res, lo, hi);
+                            let (lo, hi) = self.shift_i128(b, Ishl, x, y, n);
+                            self.map_pair(res, lo, hi);
                             return Ok(());
                         }
                     }
                 }
-                let lo = self.bin(b, Imul, alo, blo);
-                let h0 = self.bin(b, Umulhi, alo, blo);
-                let h1 = self.bin(b, Imul, alo, bhi);
-                let h2 = self.bin(b, Imul, ahi, blo);
-                let t = self.bin(b, Iadd, h0, h1);
-                let hi = self.bin(b, Iadd, t, h2);
+                let lo = self.emit_binary(b, Imul, alo, blo);
+                let h0 = self.emit_binary(b, Umulhi, alo, blo);
+                let h1 = self.emit_binary(b, Imul, alo, bhi);
+                let h2 = self.emit_binary(b, Imul, ahi, blo);
+                let t = self.emit_binary(b, Iadd, h0, h1);
+                let hi = self.emit_binary(b, Iadd, t, h2);
                 (lo, hi)
             }
-            Band | Bor | Bxor => (self.bin(b, op, alo, blo), self.bin(b, op, ahi, bhi)),
-            Ishl | Ushr | Sshr | Rotl | Rotr => self.shift128(b, op, alo, ahi, blo),
+            Band | Bor | Bxor => (self.emit_binary(b, op, alo, blo), self.emit_binary(b, op, ahi, bhi)),
+            Ishl | Ushr | Sshr | Rotl | Rotr => self.shift_i128(b, op, alo, ahi, blo),
             Smin | Smax | Umin | Umax => {
                 let cc = match op {
                     Smin => IntCC::Slt,
@@ -1138,7 +1138,7 @@ impl Legalizer<'_> {
                     Umin => IntCC::Ult,
                     _ => IntCC::Ugt,
                 };
-                let c = self.cmp128(b, cc, (alo, ahi), (blo, bhi));
+                let c = self.cmp_i128(b, cc, (alo, ahi), (blo, bhi));
                 (self.select(b, c, alo, blo), self.select(b, c, ahi, bhi))
             }
             Umulhi | Smulhi => {
@@ -1157,7 +1157,7 @@ impl Legalizer<'_> {
             }
             _ => return Err(format!("{} on i128", op.name())),
         };
-        self.set2(res, lo, hi);
+        self.map_pair(res, lo, hi);
         Ok(())
     }
 }

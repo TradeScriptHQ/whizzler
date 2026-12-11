@@ -43,13 +43,13 @@ fn other(args: [Value; 2], v: Value) -> Option<Value> {
 
 fn stepped(f: &Function, v: Value, base: Value, step: i64) -> bool {
     matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Iadd, args })
-        if other(args, base).and_then(|k| iconst_sext(f, k)) == Some(step))
+        if other(args, base).and_then(|k| iconst_signed(f, k)) == Some(step))
 }
 
 fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
     // Every pointer, count and field is `usize` wide; the guards of
     // `expand` compare unsigned distances, which hold modulo 2^32 too.
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     let params = f.block_params(h);
     if params.len() != 3 || params.iter().any(|&v| f.value_type(v) != pty) {
         return None;
@@ -150,7 +150,7 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     if dest.block != c.header {
         return None;
     }
-    let pty = f.ptr_ty();
+    let pty = f.pointer_type();
     let initial: [Value; 3] = f.list(dest.args).try_into().ok()?;
     let (n, src, zero) = (initial[c.count], initial[c.cursor], initial[c.len]);
     if f.iconst_value(zero) != Some(0) {
@@ -194,10 +194,10 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
         ValueDef::Result(i, _) => *inst_blocks(f).get(i.index())?,
         _ => return None,
     };
-    if !a.dt().dominates(end_block, pre) {
+    if !a.dom_tree().dominates(end_block, pre) {
         return None;
     }
-    let alias = AliasInfo::compute_cx(f, cx);
+    let alias = AliasInfo::compute_with_ctx(f, cx);
     let range = |v| loc(f, v, 0, u64::MAX);
     let check_fields = [src, dst].map(|v| alias.may_alias(&range(v), &slot));
     let overlap = alias.may_alias(&range(src), &range(dst));
@@ -206,7 +206,7 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     f.emit_order.clear();
     f.blocks[pre.index()].insts.pop();
     let emit = |f: &mut Function, b, d, ty| {
-        let (i, v) = make1(f, d, ty);
+        let (i, v) = make_single_result_inst(f, d, ty);
         f.append_inst(b, i);
         v
     };

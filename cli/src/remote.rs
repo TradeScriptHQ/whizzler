@@ -236,13 +236,13 @@ fn serve_listener(v1_root: PathBuf, listener: TcpListener) -> io::Result<()> {
         let Ok(stream) = stream else { continue };
         let root = v1_root.clone();
         thread::spawn(move || {
-            let _ = handle_conn(&root, stream);
+            let _ = handle_connection(&root, stream);
         });
     }
     Ok(())
 }
 
-fn handle_conn(v1_root: &Path, mut stream: TcpStream) -> io::Result<()> {
+fn handle_connection(v1_root: &Path, mut stream: TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut req_line = String::new();

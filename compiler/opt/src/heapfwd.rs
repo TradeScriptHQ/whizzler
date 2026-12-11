@@ -311,7 +311,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     // Joining the allocation with a constant empty pointer can extend the
     // pointer set beyond the region dominated by the source definition.
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let (sb, si) = match f.value_def(src) {
         ValueDef::Param(b, _) => (b, None),
         ValueDef::Result(i, _) => {
@@ -335,7 +335,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     }
     // Every read must be after the copy, and no path from the copy to a read
     // may write `src` or call anything.
-    let alias = AliasInfo::compute_cx(f, cx);
+    let alias = AliasInfo::compute_with_ctx(f, cx);
     let sl = loc(f, src, 0, u64::MAX);
     let nb = f.blocks.len();
     // Blocks reachable from the copy (after it) and blocks reaching a read.

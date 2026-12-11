@@ -11,7 +11,7 @@ use rustc_session::config::EntryFnType;
 use rustc_span::DUMMY_SP;
 use rustc_symbol_mangling::mangle_internal_symbol;
 
-use crate::base::{ModuleCx, ptr_ty};
+use crate::base::{ModuleCx, pointer_type};
 
 pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu: bool) {
     let tcx = mcx.tcx;
@@ -33,7 +33,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         ty::Unnormalized::new_wip(main_ret_ty.no_bound_vars().unwrap()),
     );
 
-    let ptr = ptr_ty(tcx);
+    let ptr = pointer_type(tcx);
     let needs_argc_argv = tcx.sess.target.options.main_needs_argc_argv;
     let cmain_sig = if needs_argc_argv {
         Signature::new(&[Type::I32, ptr], &[Type::I32])
@@ -87,7 +87,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
 
 pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMethod]) {
     let tcx = mcx.tcx;
-    let ptr = ptr_ty(tcx);
+    let ptr = pointer_type(tcx);
     for method in methods {
         let mut params = Vec::new();
         for input in method.inputs.iter() {

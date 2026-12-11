@@ -247,7 +247,7 @@ fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::AtomicLoad { addr: arg, .. }
                     | InstData::Splat { arg, .. } => rec!(arg),
                     InstData::Binary { op, args: [x, y] } => {
-                        if !has_inc_cand && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && f.value_type(x) == f.ptr_ty() {
+                        if !has_inc_cand && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && f.value_type(x) == f.pointer_type() {
                             has_inc_cand = true;
                         }
                         rec!(x);
@@ -316,7 +316,7 @@ fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
                 BinaryOp::Isub if crate::util::iconst_of(f, y).is_some() => x,
                 _ => continue,
             };
-            if f.value_type(p) != f.ptr_ty() {
+            if f.value_type(p) != f.pointer_type() {
                 continue;
             }
             // The pointer and its `nonnull` view.
@@ -466,7 +466,7 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
                                 const_ncd[idx] = b;
                                 any_candidate = true;
                             } else if cur != b {
-                                let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+                                let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dom_tree();
                                 if !dt.is_reachable(b) || !dt.is_reachable(cur) {
                                     const_ncd[idx] = def_b;
                                 } else {
@@ -550,12 +550,12 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
         if !ncd.is_valid() || ncd == b || sc.fp_heavy[b.index()] || sc.fp_heavy[ncd.index()] {
             continue;
         }
-        let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+        let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dom_tree();
         if !dt.is_reachable(b) || !dt.is_reachable(ncd) || !dt.dominates(b, ncd) {
             continue;
         }
         if may_loop {
-            let li = loops_ana.get_or_insert_with(|| crate::util::analyses_loops(f)).li();
+            let li = loops_ana.get_or_insert_with(|| crate::util::analyses_loops(f)).loop_info();
             let inner_ok = match li.block_loop[ncd.index()] {
                 None => true,
                 Some(l) => {

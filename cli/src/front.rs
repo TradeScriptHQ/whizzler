@@ -24,7 +24,7 @@ use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::sha256::Sha256;
-use crate::store::{self, GcOpts, Store, human};
+use crate::store::{self, GcOpts, Store, format_bytes};
 use crate::wrapper::{WHIZZLER_TARGETS, HOST_TARGET};
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -274,7 +274,7 @@ pub(crate) fn config_names_target_dir(cwd: &Path) -> bool {
 /// files are cargo's to resolve. `?`: cargo could not.
 fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
     let unknown = || Some("?".to_string());
-    let Ok(place) = ConfigPlace::of(args) else { return unknown() };
+    let Ok(place) = ConfigPlace::from_args(args) else { return unknown() };
     let query = || match query_config(tc, &args.config_args, &place, "build.jobs") {
         Ok(Some(Json::Num(jobs) | Json::Str(jobs))) => Some(jobs),
         Ok(None) => None,
@@ -310,7 +310,7 @@ fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
 fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
     let var = |name: &str| std::env::var(name).ok();
     let mode = Mode::choose(parsed.power.as_deref(), var("WHIZZLER_POWER").as_deref(), crate::power::unattended(&var))?;
-    let budget = Budget::of(mode, &Host).with_threads(var("WHIZZLER_THREADS").as_deref())?;
+    let budget = Budget::for_mode(mode, &Host).with_threads(var("WHIZZLER_THREADS").as_deref())?;
     let whizzler = var("WHIZZLER_JOBS").filter(|v| !v.trim().is_empty());
     let cargo = if parsed.jobs.is_some() || whizzler.is_some() { None } else { config_jobs(parsed, tc) };
     let settings = JobSettings {
@@ -609,7 +609,7 @@ fn home() -> PathBuf {
 
 /// The rustup proxy, which resolves the toolchain the way `cargo` does for
 /// the user. Not the first `cargo` on PATH: that may be another shim.
-pub(super) fn proxy(tool: &str) -> PathBuf {
+pub(super) fn rustup_proxy_path(tool: &str) -> PathBuf {
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
     let p = cargo_home.join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
     if p.exists() { p } else { PathBuf::from(tool) }
@@ -807,7 +807,7 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
     let direct = |name: &str, source: Source| toolchain_dirs(rustup_home, name).iter().find_map(|dir| Toolchain::in_dir(dir, source));
     let via_rustup = |name: Option<&str>, source: Source| {
         let which = |tool: &str| {
-            let mut c = Command::new(proxy("rustup"));
+            let mut c = Command::new(rustup_proxy_path("rustup"));
             c.args(["which", tool]);
             if let Some(n) = name {
                 c.args(["--toolchain", n]);
@@ -1335,7 +1335,7 @@ struct ConfigPlace {
 }
 
 impl ConfigPlace {
-    fn of(args: &CargoArgs) -> Result<ConfigPlace, String> {
+    fn from_args(args: &CargoArgs) -> Result<ConfigPlace, String> {
         let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         if let Some(dir) = &args.config_args.directory {
             cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1405,7 +1405,7 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
     if !args.targets.is_empty() {
         return Ok(args.targets.clone());
     }
-    let place = ConfigPlace::of(args)?;
+    let place = ConfigPlace::from_args(args)?;
     let query = || query_targets(tc, &args.config_args, &place);
     if !args.config_args.overrides.is_empty() {
         return query();
@@ -1662,7 +1662,7 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
-fn exdev_note(text: &str) -> Option<String> {
+fn cross_device_note(text: &str) -> Option<String> {
     let store = text
         .lines()
         .find_map(|line| line.strip_prefix("exdev\t"))
@@ -1672,7 +1672,7 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
-fn summarize(text: &str) -> Option<String> {
+fn summarize_session_log(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
     for line in text.lines() {
@@ -1702,7 +1702,7 @@ fn summarize(text: &str) -> Option<String> {
     let how = if copied { "copied" } else { "cloned, no extra disk" };
     let mut s = format!("whizzler: {hits} unit{} from the store", if hits == 1 { "" } else { "s" });
     if hits > 0 {
-        s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
+        s += &format!(" ({} {how}; {:.1} s of rustc skipped)", format_bytes(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
     if native_hits + native_misses > 0 {
@@ -1713,12 +1713,12 @@ fn summarize(text: &str) -> Option<String> {
 
 /// Runs cargo for `args` (everything after `whizzler`). Returns the exit code.
 pub fn cargo(args: &[String]) -> i32 {
-    cargo_with(args, None)
+    cargo_with_timings_log(args, None)
 }
 
 /// [`cargo`], with `WHIZZLER_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
-pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
+pub fn cargo_with_timings_log(args: &[String], timings_log: Option<&Path>) -> i32 {
     let mut parsed = parse_cargo_args(args);
     parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
@@ -1726,11 +1726,11 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        let mut cmd = Command::new(proxy("cargo"));
+        let mut cmd = Command::new(rustup_proxy_path("cargo"));
         if let Some(log) = timings_log {
             cmd.env(crate::timings::ENV, log);
         }
-        return finish(cmd.args(args).status());
+        return cargo_exit_code(cmd.args(args).status());
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
@@ -2650,13 +2650,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     if !parsed.quiet
         && !run
-        && let Some(s) = summarize(&log)
+        && let Some(s) = summarize_session_log(&log)
     {
         eprintln!("{s}");
     }
     if !parsed.quiet
         && !run
-        && let Some(note) = exdev_note(&log)
+        && let Some(note) = cross_device_note(&log)
     {
         eprintln!("{note}");
     }
@@ -2723,10 +2723,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
-    CargoRun { code: finish(status), stdout, rustc_version: tc.version }
+    CargoRun { code: cargo_exit_code(status), stdout, rustc_version: tc.version }
 }
 
-fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
+fn cargo_exit_code(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     match status {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -2773,7 +2773,7 @@ fn store_config_usage(to_stderr: bool) {
     }
 }
 
-fn store_config_cmd(args: &[String]) -> i32 {
+fn run_store_config(args: &[String]) -> i32 {
     let home = store::whizzler_home();
     let cwd = std::env::current_dir().unwrap_or_default();
     let cfg_file = store::config_path(&home);
@@ -2954,7 +2954,7 @@ fn store_config_cmd(args: &[String]) -> i32 {
 }
 
 /// `whizzler store status | gc | verify | path | config`.
-pub fn store_cmd(args: &[String]) -> i32 {
+pub fn run_store(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
@@ -2962,7 +2962,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             );
             return 0;
         }
-        Some("config") => return store_config_cmd(&args[1..]),
+        Some("config") => return run_store_config(&args[1..]),
         _ => {}
     }
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -2975,20 +2975,20 @@ pub fn store_cmd(args: &[String]) -> i32 {
             let Ok(store) = open() else { return 1 };
             let st = store.status();
             println!("store            {} ({})", root.display(), resolved.source.label());
-            println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
-            println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            println!("compiled units   {} ({} of manifests)", st.units, format_bytes(st.manifest_bytes));
+            println!("files            {} ({})", st.blobs, format_bytes(st.blob_bytes));
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
-            println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
+            println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", format_bytes(st.hit_bytes_cloned));
             if st.hit_bytes_copied > 0 {
-                println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", human(st.hit_bytes_copied));
+                println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", format_bytes(st.hit_bytes_copied));
             }
-            println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
+            println!("                 {} of the store shares its blocks with the target dir that built it", format_bytes(st.put_bytes_cloned));
             #[cfg(unix)]
             {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
-                    native.units, human(native.blob_bytes + native.manifest_bytes), native.hits, native.hit_ms as f64 / 1000.0
+                    native.units, format_bytes(native.blob_bytes + native.manifest_bytes), native.hits, native.hit_ms as f64 / 1000.0
                 );
             }
             let target = project_target_dir(&cwd);
@@ -3024,14 +3024,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 "removed {} units and {} files ({}); {} units left ({})",
                 r.units_removed,
                 r.blobs_removed,
-                human(r.bytes_freed),
+                format_bytes(r.bytes_freed),
                 r.units_kept,
-                human(r.bytes_left)
+                format_bytes(r.bytes_left)
             );
             #[cfg(unix)]
             {
                 let r = Store::new(&crate::native_objects::default_root()).gc(&opts);
-                println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
+                println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, format_bytes(r.bytes_freed), r.units_kept, format_bytes(r.bytes_left));
             }
         }
         Some("serve") => {
@@ -3124,7 +3124,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
 /// `whizzler du [DIR]`: what a directory really costs on disk, given that
 /// cloned files share their blocks with the store.
-pub fn du_cmd(args: &[String]) -> i32 {
+pub fn run_disk_usage(args: &[String]) -> i32 {
     fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, total: &mut (u64, u64, bool)) {
         // Windows has no inode to tell hard links apart.
         #[cfg(not(unix))]
@@ -3155,9 +3155,9 @@ pub fn du_cmd(args: &[String]) -> i32 {
         let mut total = (0, 0, false);
         walk(&dir, &mut HashSet::new(), &mut total);
         #[cfg(windows)]
-        println!("{}: {} across files", dir.display(), human(total.0));
+        println!("{}: {} across files", dir.display(), format_bytes(total.0));
         #[cfg(unix)]
-        println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
+        println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), format_bytes(total.0), format_bytes(total.0 - total.1), format_bytes(total.1));
         #[cfg(unix)]
         if total.2 {
             println!("  (this filesystem does not report shared blocks)");
@@ -3204,7 +3204,7 @@ fn plugin_dest(backend_dir: &Path, source: &Path, tc: &Toolchain) -> PathBuf {
 
 /// `whizzler setup [--backend PATH]...`: installs the plugin(s) (and this binary)
 /// under `~/.whizzler`, and records the toolchain each plugin was built for.
-pub fn setup_cmd(args: &[String]) -> i32 {
+pub fn run_setup(args: &[String]) -> i32 {
     let mut explicit = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -4315,17 +4315,17 @@ mod tests {
 
     #[test]
     fn exdev_note_parses_session_log_once_and_does_not_affect_summary() {
-        assert_eq!(exdev_note(""), None);
-        assert_eq!(exdev_note("hit\tfoo\t1024\t10\tcloned\n"), None);
-        assert_eq!(exdev_note("exdev\t\n"), None);
+        assert_eq!(cross_device_note(""), None);
+        assert_eq!(cross_device_note("hit\tfoo\t1024\t10\tcloned\n"), None);
+        assert_eq!(cross_device_note("exdev\t\n"), None);
 
         let log = "miss\ta\t0\t5\tstored\nexdev\t/mnt/ssd/whizzler-store\nexdev\t/mnt/ssd/whizzler-store\nhit\tb\t2048\t20\tcopy\n";
-        let note = exdev_note(log).expect("expected exdev note");
+        let note = cross_device_note(log).expect("expected exdev note");
         assert_eq!(
             note,
             "whizzler: note: store (/mnt/ssd/whizzler-store) and target are on different filesystems; reflinks disabled — move store with 'whizzler store config set --project <path>'"
         );
-        let summary = summarize(log).expect("expected summary");
+        let summary = summarize_session_log(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
     }

@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::front::{self, Marker, Source, Toolchain, project_toolchain};
-use crate::store::{self, ResolvedStore, Store, human};
+use crate::store::{self, ResolvedStore, Store, format_bytes};
 use crate::wrapper::{self, HOST_TARGET};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,7 +255,7 @@ fn store_check(resolved: &ResolvedStore, target: Option<&Path>) -> Check {
                 "{path}: {} units, {} files ({}), reused {} times ({source})",
                 st.units,
                 st.blobs,
-                human(st.blob_bytes),
+                format_bytes(st.blob_bytes),
                 st.hits
             );
             if let Some(target) = target

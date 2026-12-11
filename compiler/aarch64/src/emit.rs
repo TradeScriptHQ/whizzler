@@ -209,15 +209,15 @@ const BLK_LOOP: u8 = 2;
 /// Callee-saved register pairs saved and restored together in the frame
 /// prologue/epilogue (`stp`/`ldp`), so using one makes its mate free.
 const CALLEE_PAIRS: &[(PReg, PReg)] = &[
-    (x(19), x(20)),
-    (x(21), x(22)),
-    (x(23), x(24)),
-    (x(25), x(26)),
-    (x(27), x(28)),
-    (v(8), v(9)),
-    (v(10), v(11)),
-    (v(12), v(13)),
-    (v(14), v(15)),
+    (gpr(19), gpr(20)),
+    (gpr(21), gpr(22)),
+    (gpr(23), gpr(24)),
+    (gpr(25), gpr(26)),
+    (gpr(27), gpr(28)),
+    (fpr(8), fpr(9)),
+    (fpr(10), fpr(11)),
+    (fpr(12), fpr(13)),
+    (fpr(14), fpr(15)),
 ];
 
 /// Full X-register values. Scratch, frame, link and stack registers may
@@ -337,11 +337,11 @@ struct Emitter<'a> {
     block_cold: &'a mut Vec<(u32, u8)>,
     dead_ends: &'a mut Vec<u32>,
     raw_branch_reg: &'a mut bool,
-    /// `Some((base, b))`: x16 holds `base + b` (see [`Emitter::far_disp`]).
+    /// `Some((base, b))`: x16 holds `base + b` (see [`Emitter::far_pair_offset`]).
     far_base: Option<(u32, i64)>,
     /// x17 holds this register plus this signed displacement: a multiple
     /// of 4096 (see [`Emitter::address_page`]), or any value for a vector
-    /// access to a far slot (see [`Emitter::vec_far`]).
+    /// access to a far slot (see [`Emitter::materialize_far_vec_base`]).
     page_base: Option<(u32, i64)>,
     /// Per-function use counts of multi-instruction integer constants
     /// (`(bits, is_w, count)`) for literal-pool pricing.
@@ -445,7 +445,7 @@ fn shared_epilogue_returns() -> u32 {
 
 type R<T> = Result<T, CodegenError>;
 
-fn err<T>(s: impl Into<String>) -> R<T> {
+fn internal_err<T>(s: impl Into<String>) -> R<T> {
     Err(CodegenError::Invalid(s.into()))
 }
 
@@ -486,7 +486,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
         }
     }
-    build_ra_func(lc, ec)?;
+    build_regalloc_func(lc, ec)?;
     ec.regalloc.set_callee_pairs(CALLEE_PAIRS, env);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     // Rewrite virtual registers.
@@ -664,7 +664,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         for fx in ec.fixups.iter() {
             let Some(target) = fx.target(ec) else { continue };
             if target == NONE {
-                return err(format!("unbound label {}", fx.label));
+                return internal_err(format!("unbound label {}", fx.label));
             }
             let at = fx.at as usize;
             match fx.kind {
@@ -731,7 +731,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                     Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
                     None => {
                         if no_pool {
-                            return err("literal pool out of range");
+                            return internal_err("literal pool out of range");
                         }
                         no_pool = true;
                         break;
@@ -766,7 +766,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 for &(start, pad, catch) in ec.call_sites.iter() {
                     let pad = ec.label_off[ec.forward[pad as usize] as usize];
                     if pad == NONE || start == NONE {
-                        return err("landing pad without code");
+                        return internal_err("landing pad without code");
                     }
                     sites.push(whizzler_codegen::CallSite { start, len: 4, pad, catch });
                 }
@@ -805,7 +805,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             });
         }
         if long == 2 {
-            return err("branch out of range even with long branches");
+            return internal_err("branch out of range even with long branches");
         }
         // A function of 32 KB to 1 MB: only some bit tests are out of
         // reach, and only those hop over a `b` next time. (The set only
@@ -868,7 +868,7 @@ fn starts_run(code: &[u8], at: u32) -> bool {
     if !(w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000) {
         return false;
     }
-    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 && is_hop(word(at - 8)) {
+    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 && is_long_branch_skip(word(at - 8)) {
         return false;
     }
     true
@@ -878,7 +878,7 @@ fn starts_run(code: &[u8], at: u32) -> bool {
 /// `Emitter::cond_branch`): it hops over the `b` after it, to the next
 /// instruction. (Branches with a label have a zero offset until the fixups
 /// are resolved; no other conditional branch the emitter writes hops 8.)
-fn is_hop(c: u32) -> bool {
+fn is_long_branch_skip(c: u32) -> bool {
     ((c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000) && (c >> 5) & 0x7ffff == 2)
         || (c & 0x7e00_0000 == 0x3600_0000 && (c >> 5) & 0x3fff == 2)
 }
@@ -985,14 +985,14 @@ fn sibling_tail_min() -> (u32, bool) {
 
 /// `WHIZZLER_SIBLING_COLD=<n>` (tuning): the minimum length in cold blocks
 /// (0: the general one).
-fn cold_min() -> u32 {
+fn cold_tail_min_len() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("WHIZZLER_SIBLING_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
 /// `WHIZZLER_SIBLING_WHOLE=0` (tuning): a tail that is only reached by
 /// branches needs the minimum length too.
-fn whole_min() -> u32 {
+fn whole_tail_min_len() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("WHIZZLER_SIBLING_WHOLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
@@ -1242,15 +1242,15 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 // Nothing falls into the tail and no block starts at the
                 // `b`: the tail is only reached by branches, which go to
                 // the copy instead at no cost, whatever its length.
-                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !labeled;
+                let closed = k != 0 && whole_tail_min_len() != 0 && starts_run(&ec.code, start) && !labeled;
                 // In a cold block the extra jump does not count; outside loops
                 // a 2-instruction tail already saves code without hot-loop cost.
                 let blk_flags = {
                     let b = ec.block_cold.partition_point(|x| x.0 <= a);
                     if b > 0 { ec.block_cold[b - 1].1 } else { 0 }
                 };
-                let min = if cold_min() != 0 && blk_flags & BLK_COLD != 0 {
-                    cold_min()
+                let min = if cold_tail_min_len() != 0 && blk_flags & BLK_COLD != 0 {
+                    cold_tail_min_len()
                 } else if !min_override && blk_flags & BLK_LOOP == 0 {
                     min.min(2)
                 } else {
@@ -2309,7 +2309,7 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         }
         let jf = fix_at[gi - 1];
         let j = ec.fixups[jf as usize];
-        if !is_b(word(&ec.code, guard - 4)) || is_hop(word(&ec.code, guard - 8)) || !matches!(j.kind, FixKind::B26 | FixKind::B26At) || j.target(ec) != Some(body as u32) {
+        if !is_b(word(&ec.code, guard - 4)) || is_long_branch_skip(word(&ec.code, guard - 8)) || !matches!(j.kind, FixKind::B26 | FixKind::B26At) || j.target(ec) != Some(body as u32) {
             continue;
         }
         let (c1, c2) = (wl & 15, wg & 15);
@@ -2675,7 +2675,7 @@ fn remove_fallthrough_jumps(ec: &mut EmitCtx) -> u32 {
         if fx.target(ec) != Some(fx.at + 4) {
             continue;
         }
-        if fx.at >= 4 && is_hop(word_at(&ec.code, fx.at - 4).unwrap()) {
+        if fx.at >= 4 && is_long_branch_skip(word_at(&ec.code, fx.at - 4).unwrap()) {
             continue;
         }
         ec.fixups[i].kind = FixKind::Gone;
@@ -2717,7 +2717,7 @@ fn fold_leaf_returns(ec: &mut EmitCtx) -> u32 {
     let cuts: Vec<_> = targets.into_iter().filter(|&at| {
         starts_run(&ec.code, at)
             // A long conditional branch still skips its now-replaced B.
-            && (at < 8 || !is_hop(word_at(&ec.code, at - 8).unwrap()))
+            && (at < 8 || !is_long_branch_skip(word_at(&ec.code, at - 8).unwrap()))
             && incoming.binary_search(&at).is_err()
     }).map(|at| (at, at + 4, at, at)).collect();
     if cuts.is_empty() { return 0; }
@@ -2951,7 +2951,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
     whizzler_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w as usize);
 }
 
-fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
+fn terminator_successors(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
@@ -2976,7 +2976,7 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     }
 }
 
-fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
+fn build_regalloc_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     let ra = &mut ec.ra;
     ra.clear();
     ra.vreg_class.extend_from_slice(&lc.vreg_class);
@@ -3037,14 +3037,14 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
         }
         if mb.start == mb.end {
             lc.call_infos = infos;
-            return err("empty machine block");
+            return internal_err("empty machine block");
         }
-        term_succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut succs);
+        terminator_successors(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut succs);
         for &s in &succs {
             let li = ec.id_to_index[s as usize];
             if li == NONE {
                 lc.call_infos = infos;
-                return err(format!("branch to unknown block id {s}"));
+                return internal_err(format!("branch to unknown block id {s}"));
             }
             ra.add_succ(li);
         }
@@ -3067,13 +3067,13 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
     let mut pairs = Vec::new();
     for (a, b) in [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)] {
-        if used.contains(x(a)) || used.contains(x(b)) {
-            pairs.push((x(a), x(b)));
+        if used.contains(gpr(a)) || used.contains(gpr(b)) {
+            pairs.push((gpr(a), gpr(b)));
         }
     }
     for (a, b) in [(8, 9), (10, 11), (12, 13), (14, 15)] {
-        if used.contains(v(a)) || used.contains(v(b)) {
-            pairs.push((v(a), v(b)));
+        if used.contains(fpr(a)) || used.contains(fpr(b)) {
+            pairs.push((fpr(a), fpr(b)));
         }
     }
     let cs_size = 16 * pairs.len() as u32;
@@ -3082,7 +3082,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let spill_base = outgoing;
     // Placed in u64: frames past u32 are rejected rather than wrapped.
     const FRAME_MAX: u64 = u32::MAX as u64;
-    let too_big = || err(format!("stack frame of `{}` exceeds 4 GiB", f.name));
+    let too_big = || internal_err(format!("stack frame of `{}` exceeds 4 GiB", f.name));
     let spill_end = outgoing as u64 + 8 * ec.ra_out.num_spill_slots as u64;
     if spill_end > FRAME_MAX {
         return too_big();
@@ -3157,7 +3157,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         weight.clear();
         weight.resize(f.slots.len(), 0);
         // Q pairs of two registers are the chunks of inline copies: from a
-        // far slot they share one base register (see `vec_far`), so they
+        // far slot they share one base register (see `materialize_far_vec_base`), so they
         // do not claim the window. A zeroed register stored twice (a zero
         // fill, or `stp xzr` runs turned into `stp q`) counts as the two
         // `stp xzr` it replaces, so that the slot keeps its place.
@@ -3389,7 +3389,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     if merged {
         for forward in &mut ec.forward[..n] {
             let t = *forward as usize;
-            if direct[t] != NONE && lc_is_merged(direct, t) {
+            if direct[t] != NONE && is_merged_move_block(direct, t) {
                 *forward = direct[t];
             }
         }
@@ -3399,7 +3399,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
 /// `direct[t]` was set by the merge of identical move blocks (its target is
 /// a kept block, which forwards nowhere).
 #[inline]
-fn lc_is_merged(direct: &[u32], t: usize) -> bool {
+fn is_merged_move_block(direct: &[u32], t: usize) -> bool {
     direct[direct[t] as usize] == NONE
 }
 
@@ -4107,7 +4107,7 @@ fn emit_body(
                 _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
             };
             if !em.code.is_empty() {
-                em.row(loc);
+                em.emit_line_row(loc);
             }
         }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
@@ -4141,7 +4141,7 @@ fn emit_body(
             em.at = i;
             // A line-table row where the source location changes.
             if dbg {
-                em.row(inst_locs[i as usize]);
+                em.emit_line_row(inst_locs[i as usize]);
             }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -4159,7 +4159,7 @@ fn emit_body(
                     && let Loc::Reg(a) = e.from
                     && let Some(&(_, v)) = fwd.iter().find(|x| x.0 == a)
                 {
-                    em.remat(v, e.to)?;
+                    em.emit_rematerialize(v, e.to)?;
                     ek += 1;
                     continue;
                 }
@@ -4168,7 +4168,7 @@ fn emit_body(
                 if ek + 1 < gap_end
                     && let Some(word) = em.pair_edits(&edits[gap_start..gap_end], ek - gap_start)
                 {
-                    em.put(word);
+                    em.emit_word(word);
                     ek += 2;
                     continue;
                 }
@@ -4176,9 +4176,9 @@ fn emit_body(
                     (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => {
                         em.copy(b, a);
                     }
-                    (Loc::Remat(v), to) => em.remat(v, to)?,
+                    (Loc::Remat(v), to) => em.emit_rematerialize(v, to)?,
                     (_, Loc::Reg(b)) => {
-                        em.cp_def(b);
+                        em.invalidate_tracked_reg(b);
                         em.emit_edit(e.from, e.to, vec)?;
                     }
                     _ => em.emit_edit(e.from, e.to, vec)?,
@@ -4190,13 +4190,13 @@ fn emit_body(
                 let k = selects.partition_point(|s| s.gap < i);
                 for s in selects[k..].iter().take_while(|s| s.gap == i) {
                     if let edge_csel::SelSrc::Temp(t, v) = s.src {
-                        em.remat(v, Loc::Reg(t))?;
+                        em.emit_rematerialize(v, Loc::Reg(t))?;
                         em.last_cmp = None;
                     }
                     let mi = s.inst();
                     em.track_flags(&mi);
                     em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
-                    em.cp_after(&mi);
+                    em.invalidate_copies_after_inst(&mi);
                 }
             }
             let mi = lc.insts[i as usize];
@@ -4209,9 +4209,9 @@ fn emit_body(
                     bumped = None;
                     em.track_flags(&mi);
                     em.track_flags(&lc.insts[at as usize]);
-                    em.cp_after(&mi);
-                    em.cp_after(&lc.insts[at as usize]);
-                    em.put(word);
+                    em.invalidate_copies_after_inst(&mi);
+                    em.invalidate_copies_after_inst(&lc.insts[at as usize]);
+                    em.emit_word(word);
                     continue;
                 }
             } else if skip_at == NONE
@@ -4222,9 +4222,9 @@ fn emit_body(
                 } else {
                     em.track_flags(&mi);
                     em.track_flags(&lc.insts[j as usize]);
-                    em.cp_after(&mi);
-                    em.cp_after(&lc.insts[j as usize]);
-                    em.put(word);
+                    em.invalidate_copies_after_inst(&mi);
+                    em.invalidate_copies_after_inst(&lc.insts[j as usize]);
+                    em.emit_word(word);
                     skip_at = j;
                 }
                 continue;
@@ -4250,7 +4250,7 @@ fn emit_body(
                 && let Some((j, fused, exact)) = alu_compare_at(lc, &edits[ek..], i, mb.end)
             {
                 em.emit_inst(&fused, next, forward, &lc.jt_targets)?;
-                em.cp_after(&mi);
+                em.invalidate_copies_after_inst(&mi);
                 em.last_cmp = exact.then_some(lc.insts[j as usize]);
                 skip_at = j;
                 continue;
@@ -4269,7 +4269,7 @@ fn emit_body(
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                     && !edge_csel::has_selects(selects, i + 1)
                     && let MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd, rn, bits } = mi
-                    && rd == zr()
+                    && rd == zero_reg()
                     && let Some(val) = em.constants.get(rn.to_preg())
                     && let Some(mask) = decode_logical_imm(bits, sz)
                     && let MInst::CondBr { kind: CondBrKind::Cond(c @ (Cond::Eq | Cond::Ne)), taken, not_taken } = lc.insts[i as usize + 1]
@@ -4298,7 +4298,7 @@ fn emit_body(
                     continue;
                 }
                 em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
-                em.cp_after(&mi);
+                em.invalidate_copies_after_inst(&mi);
                 em.last_cmp = Some(mi);
                 continue;
             }
@@ -4335,7 +4335,7 @@ fn emit_body(
                 MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
                     em.copy(rd.to_preg(), rn.to_preg());
                 }
-                MInst::LoadConst { sz, rd, value } => em.int_const(hw(rd.to_preg()), value, sz),
+                MInst::LoadConst { sz, rd, value } => em.int_const(hw_encoding(rd.to_preg()), value, sz),
                 MInst::CondBr { kind, taken, not_taken } => {
                     let folded = match kind {
                         CondBrKind::Zero(r, sz) => em.constants.get(r.to_preg()).map(|v| {
@@ -4358,11 +4358,11 @@ fn emit_body(
                         last_cond_br = Some(mi);
                         em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
                     }
-                    em.cp_after(&mi);
+                    em.invalidate_copies_after_inst(&mi);
                 }
                 _ => {
                     em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
-                    em.cp_after(&mi);
+                    em.invalidate_copies_after_inst(&mi);
                 }
             }
         }
@@ -4391,7 +4391,7 @@ fn emit_body(
                         CondBrKind::Zero(r, Size::X) => Some((tk, r.to_preg(), 0u64)),
                         CondBrKind::Cond(cc @ (Cond::Eq | Cond::Ne)) => match em.last_cmp {
                             Some(MInst::AluRRImm12 { op: op @ (AluOp::Subs | AluOp::Adds), sz: Size::X, rd, rn, imm, lsl12 })
-                                if rd == zr() =>
+                                if rd == zero_reg() =>
                             {
                                 let raw = if lsl12 { u64::from(imm) << 12 } else { u64::from(imm) };
                                 let val = if op == AluOp::Subs { raw } else { raw.wrapping_neg() };
@@ -4399,7 +4399,7 @@ fn emit_body(
                                 Some((tgt, rn.to_preg(), val))
                             }
                             Some(MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd, rn, rm })
-                                if rd == zr() =>
+                                if rd == zero_reg() =>
                             {
                                 let tgt = if cc == Cond::Eq { tk } else { ft };
                                 match em.constants.get(rm.to_preg()) {
@@ -4489,7 +4489,7 @@ fn copy_producer(
 /// instructions or allocator edits. Keep instruction indices intact for
 /// rematerialization and branch fixups. A self-copy emits no code.
 fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
-    let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
+    let int = |r: PReg| is_allocatable_preg(r) && !is_fpr(r);
     const WINDOW: usize = 16;
     let mut recent_buf = [AllocSite::Inst(0); WINDOW];
     let mut k = 0usize;
@@ -4558,7 +4558,7 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
 /// after the definition or copy being checked, possibly part-way through a
 /// gap. Successors may read any live-out. Calls and returns have ABI uses.
 fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, r: PReg) -> bool {
-    if !is_ra_preg(r) { return false; }
+    if !is_allocatable_preg(r) { return false; }
     let mut k = 0;
     for j in start..end {
         while k < edits.len() && edits[k].gap == j {
@@ -4667,7 +4667,7 @@ fn writeback_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allo
         _ if allow_bump_first => (base_increment(first)?.0, true),
         _ => return None,
     };
-    if !is_ra_preg(base.to_preg()) { return None; }
+    if !is_allocatable_preg(base.to_preg()) { return None; }
     // Most accesses are fields. One already at the new address fuses with
     // the next instruction only.
     let first_off = match first {
@@ -4708,7 +4708,7 @@ fn base_increment(mi: MInst) -> Option<(Reg, i32)> {
 /// The access that also adds `bump` to its base. `bumped`: its offset is
 /// from the new base.
 fn writeback_word(access: MInst, base: Reg, bumped: bool, bump: i32) -> Option<u32> {
-    let h = |r: Reg| hw(r.to_preg());
+    let h = |r: Reg| hw_encoding(r.to_preg());
     let mode = |mem| {
         let AMode::RegOff { rn, off } = mem else { return None };
         // From the old base.
@@ -4748,7 +4748,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
     let (op, rd, _) = alu_fields(&mut alu)?;
     let rd = *rd;
     if !matches!(*op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands)
-        || !is_ra_preg(rd.to_preg())
+        || !is_allocatable_preg(rd.to_preg())
     {
         return None;
     }
@@ -4804,7 +4804,7 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
     let mut expected = alu;
     let (op, dst, sz) = alu_fields(&mut alu)?;
     let dst = *dst;
-    if !is_ra_preg(dst.to_preg()) { return None; }
+    if !is_allocatable_preg(dst.to_preg()) { return None; }
     *op = match *op {
         AluOp::Add | AluOp::Adds => AluOp::Adds,
         AluOp::Sub | AluOp::Subs => AluOp::Subs,
@@ -4813,13 +4813,13 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
     };
     let (cmp_op, cmp_dst, _) = alu_fields(&mut expected)?;
     *cmp_op = *op;
-    *cmp_dst = zr();
+    *cmp_dst = zero_reg();
     if cmp == expected {
         let mut overwritten = false;
         expected.visit_operands_ref(&[], |r, kind| overwritten |= kind == OperandKind::Use && r == dst);
         return (!overwritten).then_some((alu, true));
     }
-    if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zr() && rn == dst) {
+    if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zero_reg() && rn == dst) {
         return None;
     }
     // CMP r,#0 supplies C=1 and V=0. Only N and Z are guaranteed to
@@ -4854,7 +4854,7 @@ fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool
     let mi = lc.insts[i as usize];
     let MInst::Bfm { rd, rn, .. } = mi else { return false };
     let (d, n) = (rd.to_preg(), rn.to_preg());
-    if d == n || !is_ra_preg(d) || !is_ra_preg(n) {
+    if d == n || !is_allocatable_preg(d) || !is_allocatable_preg(n) {
         return false;
     }
     for p in (start.max(i.saturating_sub(8))..i).rev() {
@@ -4881,7 +4881,7 @@ fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool
 
 /// A flag-setting compare with no other effect.
 fn is_compare(mi: &MInst) -> bool {
-    let s = |op: AluOp, rd: Reg| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands) && rd == zr();
+    let s = |op: AluOp, rd: Reg| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands) && rd == zero_reg();
     match *mi {
         MInst::AluRRR { op, rd, .. }
         | MInst::AluRRRShift { op, rd, .. }
@@ -4973,8 +4973,8 @@ impl Emitter<'_> {
         }
         // Emitter scratch registers have implicit writes. Cross-bank moves
         // transfer only 64 bits and do not establish full-register equality.
-        if !is_ra_preg(d) || !(is_ra_preg(s) || s == XZR) || is_fpr(d) != is_fpr(s) {
-            self.cp_def(d);
+        if !is_allocatable_preg(d) || !(is_allocatable_preg(s) || s == XZR) || is_fpr(d) != is_fpr(s) {
+            self.invalidate_tracked_reg(d);
             self.mov_preg(d, s);
             return;
         }
@@ -4987,7 +4987,7 @@ impl Emitter<'_> {
             return;
         }
         let value = self.constants.get(s);
-        self.cp_def(d);
+        self.invalidate_tracked_reg(d);
         self.copies[d.index()] = root.0;
         self.copies_active |= 1u64 << d.0;
         self.copy_sources |= 1u64 << root.0;
@@ -5004,7 +5004,7 @@ impl Emitter<'_> {
     fn zero_test(&self, cmp: &MInst, br: &MInst) -> Option<MInst> {
         let MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm } = *cmp else { return None };
         let MInst::CondBr { kind: CondBrKind::Cond(c), taken, not_taken } = *br else { return None };
-        if rd != zr() {
+        if rd != zero_reg() {
             return None;
         }
         let sign: u8 = if sz == Size::W { 31 } else { 63 };
@@ -5036,8 +5036,8 @@ impl Emitter<'_> {
 
     /// `r` was overwritten: forget every copy relation involving it.
     #[inline]
-    fn cp_def(&mut self, r: PReg) {
-        if !is_ra_preg(r) {
+    fn invalidate_tracked_reg(&mut self, r: PReg) {
+        if !is_allocatable_preg(r) {
             return;
         }
         let bit = 1u64 << r.0;
@@ -5064,7 +5064,7 @@ impl Emitter<'_> {
 
     /// Updates copy tracking after a non-move instruction.
     #[inline]
-    fn cp_after(&mut self, mi: &MInst) {
+    fn invalidate_copies_after_inst(&mut self, mi: &MInst) {
         if self.copies_active == 0 && self.constants.known == 0 {
             return;
         }
@@ -5078,7 +5078,7 @@ impl Emitter<'_> {
         mi.visit_operands_ref(self.infos, |r, k| {
             if k != whizzler_codegen::OperandKind::Use {
                 let p = r.to_preg();
-                if is_ra_preg(p) {
+                if is_allocatable_preg(p) {
                     defs |= 1u64 << p.0;
                 }
             }
@@ -5086,12 +5086,12 @@ impl Emitter<'_> {
         while defs != 0 {
             let p = defs.trailing_zeros() as u8;
             defs &= defs - 1;
-            self.cp_def(PReg(p));
+            self.invalidate_tracked_reg(PReg(p));
         }
     }
 
     #[inline]
-    fn put(&mut self, w: u32) {
+    fn emit_word(&mut self, w: u32) {
         if self.far_base.is_some_and(|(base, _)| !keeps_address_regs(w, 16, base)) {
             self.far_base = None;
         }
@@ -5105,20 +5105,20 @@ impl Emitter<'_> {
     #[inline]
     fn line_row(&mut self, info: u32) {
         if let Some(&loc) = self.call_locs.get(info as usize) {
-            self.row(loc);
+            self.emit_line_row(loc);
         }
     }
 
     /// A line-table row for the code that follows, unless `loc` (none: 0)
     /// is already in effect.
     #[inline]
-    fn row(&mut self, loc: u64) {
+    fn emit_line_row(&mut self, loc: u64) {
         let at = self.code.len() as u32;
         whizzler_codegen::lines::line_row(self.lines, &mut self.cur_row, at, loc);
     }
 
     #[inline]
-    fn pos(&self) -> u32 {
+    fn code_offset(&self) -> u32 {
         self.code.len() as u32
     }
 
@@ -5137,14 +5137,14 @@ impl Emitter<'_> {
         let word = |p: usize| u32::from_le_bytes([self.code[p], self.code[p + 1], self.code[p + 2], self.code[p + 3]]);
         let w = word(n - 4);
         if w & 0xfc00_0000 == 0x1400_0000 {
-            return !(n >= 8 && is_hop(word(n - 8)));
+            return !(n >= 8 && is_long_branch_skip(word(n - 8)));
         }
         w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
     }
 
     fn branch(&mut self, word: u32, label: u32, kind: FixKind) {
-        self.fixups.push(Fixup { at: self.pos(), label, kind, src: self.at });
-        self.put(word);
+        self.fixups.push(Fixup { at: self.code_offset(), label, kind, src: self.at });
+        self.emit_word(word);
     }
 
     // ----------------------------------------------------------- frame
@@ -5157,26 +5157,26 @@ impl Emitter<'_> {
         let cs = fr.cs_size;
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -((16 + fr.varargs_home) as i32)));
+            self.emit_word(enc_ldp_stp(false, false, 3, 29, 30, 31, -((16 + fr.varargs_home) as i32)));
         } else {
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs + fr.varargs_home) as i32)));
+            self.emit_word(enc_ldp_stp(false, is_fpr(a), 3, hw_encoding(lo), hw_encoding(hi), 31, -((16 + cs + fr.varargs_home) as i32)));
             for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
                 let (a, _) = pair;
                 let (lo, hi) = order(pair);
-                self.put(enc_ldp_stp(false, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
+                self.emit_word(enc_ldp_stp(false, is_fpr(a), 2, hw_encoding(lo), hw_encoding(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
-            self.put(enc_ldp_stp(false, false, 2, 29, 30, 31, cs as i32));
+            self.emit_word(enc_ldp_stp(false, false, 2, 29, 30, 31, cs as i32));
         }
         // add x29, sp, #cs
-        self.put(enc_alu_imm12(AluOp::Add, Size::X, 29, 31, cs as u16, false));
+        self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 29, 31, cs as u16, false));
         // The save area is immediately below the caller's stack arguments.
         // x0-x7 are volatile, so these stores need no unwind operations.
         if fr.varargs_home != 0 {
             for reg in (0..8).step_by(2) {
-                self.put(enc_ldp_stp(false, false, 2, reg, reg + 1, 29, (16 + 8 * reg) as i32));
+                self.emit_word(enc_ldp_stp(false, false, 2, reg, reg + 1, 29, (16 + 8 * reg) as i32));
             }
         }
         // Stack-clash protection (the inline form of `___chkstk_darwin` /
@@ -5196,35 +5196,35 @@ impl Emitter<'_> {
                 let pages = l / STACK_PROBE_PAGE;
                 if pages <= 8 {
                     for _ in 0..pages {
-                        self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
-                        self.put(STR_XZR_SP);
+                        self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
+                        self.emit_word(STR_XZR_SP);
                     }
                 } else {
-                    materialize_const(17, pages as u64, Size::X, |w| self.put(w));
-                    let top = self.pos();
-                    self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
-                    self.put(STR_XZR_SP);
-                    self.put(enc_alu_imm12(AluOp::Subs, Size::X, 17, 17, 1, false));
-                    let off = top as i64 - self.pos() as i64;
-                    self.put(enc_bcond(Cond::Ne, off));
+                    materialize_const(17, pages as u64, Size::X, |w| self.emit_word(w));
+                    let top = self.code_offset();
+                    self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
+                    self.emit_word(STR_XZR_SP);
+                    self.emit_word(enc_alu_imm12(AluOp::Subs, Size::X, 17, 17, 1, false));
+                    let off = top as i64 - self.code_offset() as i64;
+                    self.emit_word(enc_bcond(Cond::Ne, off));
                 }
                 l %= STACK_PROBE_PAGE;
             }
             if l > 0 {
-                self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, l as u16, false));
+                self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, l as u16, false));
             }
         }
         // Realigning drops sp by up to `realign - 16` more bytes.
         let slack = fr.realign.saturating_sub(16);
         if l > 0 && l + slack > STACK_PROBE_MAX_UNPROBED {
-            self.put(STR_XZR_SP);
+            self.emit_word(STR_XZR_SP);
             l = 0;
         }
         if fr.realign > 0 {
             // mov x16, sp ; and sp, x16, #-align
-            self.put(enc_alu_imm12(AluOp::Add, Size::X, 16, 31, 0, false));
+            self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 16, 31, 0, false));
             let bits = logical_imm(!(fr.realign as u64 - 1), 64).unwrap();
-            self.put(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
+            self.emit_word(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
             if fr.realign > STACK_PROBE_PAGE {
                 // Touch every page from the old sp (x16) down to the new one
                 // with a non-destructive load (if locals == 0 and sp was
@@ -5232,23 +5232,23 @@ impl Emitter<'_> {
                 //   mov x17, sp
                 //   top: sub x16, x16, #1, lsl #12 ; cmp x16, x17
                 //        csel x16, x16, x17, hi ; ldr xzr, [x16] ; b.hi top
-                self.put(enc_alu_imm12(AluOp::Add, Size::X, 17, 31, 0, false));
-                let top = self.pos();
-                self.put(enc_alu_imm12(AluOp::Sub, Size::X, 16, 16, 1, true));
-                self.put(CMP_X16_X17);
-                self.put(CSEL_X16_X16_X17_HI);
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
-                let off = top as i64 - self.pos() as i64;
-                self.put(enc_bcond(Cond::Hi, off));
+                self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 17, 31, 0, false));
+                let top = self.code_offset();
+                self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, 16, 16, 1, true));
+                self.emit_word(CMP_X16_X17);
+                self.emit_word(CSEL_X16_X16_X17_HI);
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
+                let off = top as i64 - self.code_offset() as i64;
+                self.emit_word(enc_bcond(Cond::Hi, off));
             } else if l + slack > STACK_PROBE_MAX_UNPROBED {
-                self.put(LDR_XZR_SP);
+                self.emit_word(LDR_XZR_SP);
             }
         }
     }
 
     fn epilogue(&mut self) {
         self.restore_frame();
-        self.put(RET);
+        self.emit_word(RET);
     }
 
     /// The epilogue a return here branches to instead of restoring the
@@ -5283,27 +5283,27 @@ impl Emitter<'_> {
             return;
         }
         if fr.ms {
-            self.win_epilogues.push(self.pos());
+            self.win_epilogues.push(self.code_offset());
         }
         let cs = fr.cs_size;
         if fr.locals > 0 || fr.realign > 0 {
             // sub sp, x29, #cs
-            self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 29, cs as u16, false));
+            self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, 31, 29, cs as u16, false));
         }
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, (16 + fr.varargs_home) as i32));
+            self.emit_word(enc_ldp_stp(true, false, 1, 29, 30, 31, (16 + fr.varargs_home) as i32));
         } else {
-            self.put(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
+            self.emit_word(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
             for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
                 let (a, _) = pair;
                 let (lo, hi) = order(pair);
-                self.put(enc_ldp_stp(true, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
+                self.emit_word(enc_ldp_stp(true, is_fpr(a), 2, hw_encoding(lo), hw_encoding(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs + fr.varargs_home) as i32));
+            self.emit_word(enc_ldp_stp(true, is_fpr(a), 1, hw_encoding(lo), hw_encoding(hi), 31, (16 + cs + fr.varargs_home) as i32));
         }
     }
 
@@ -5342,7 +5342,7 @@ impl Emitter<'_> {
     /// `sp + off` is out of the reach of a pair of `size`-byte registers,
     /// from sp and from x29.
     fn is_far(&self, off: i64, size: i64) -> bool {
-        !(off >= 0 && pair_fits(off, size)) && !self.fp_dist(off).is_some_and(|d| d % size == 0 && (1..=64 * size).contains(&d))
+        !(off >= 0 && pair_fits(off, size)) && !self.distance_to_fp(off).is_some_and(|d| d % size == 0 && (1..=64 * size).contains(&d))
     }
 
     /// The offset from x16 of a pair at `base + off` that direct addressing
@@ -5358,7 +5358,7 @@ impl Emitter<'_> {
     ///     str x21, [sp, #0x380]    =>    stp x21, x8, [x16, #16]
     ///     str x8, [sp, #0x388]
     /// ```
-    fn far_disp(&mut self, base: u32, off: i64, size: i64, more: impl FnOnce(&Self, i64) -> u32) -> Option<i64> {
+    fn far_pair_offset(&mut self, base: u32, off: i64, size: i64, more: impl FnOnce(&Self, i64) -> u32) -> Option<i64> {
         if let Some((b_reg, b)) = self.far_base
             && b_reg == base
             && pair_fits(off - b, size)
@@ -5379,11 +5379,11 @@ impl Emitter<'_> {
 
     /// A vector access (a pair when `pair`) of `size`-byte registers at
     /// `sp + off` reaches it directly from sp or x29.
-    fn vec_near(&self, off: i64, size: i64, pair: bool) -> bool {
+    fn is_near_vec_access(&self, off: i64, size: i64, pair: bool) -> bool {
         if pair {
             !self.is_far(off, size)
         } else {
-            fits_ldst(off, size) || self.fp_dist(off).is_some_and(|d| (1..=256).contains(&d))
+            fits_ldst(off, size) || self.distance_to_fp(off).is_some_and(|d| (1..=256).contains(&d))
         }
     }
 
@@ -5397,7 +5397,7 @@ impl Emitter<'_> {
     /// a copy through registers, and kept while [`keeps_address_regs`] says
     /// so. A new base replaces one that no later far vector access within
     /// the lookahead window needs.
-    fn vec_far(&mut self, off: i64, size: i64, pair: bool) -> Option<(u32, i64)> {
+    fn materialize_far_vec_base(&mut self, off: i64, size: i64, pair: bool) -> Option<(u32, i64)> {
         let fits = |d: i64| if pair { pair_fits(d, size) } else { fits_ldst(d, size) };
         if let Some((31, b)) = self.far_base
             && fits(off - b)
@@ -5420,14 +5420,14 @@ impl Emitter<'_> {
             off
         } else if let Some(m) = [page, page + 4096].into_iter().find(|&m| imm12(m as u64).is_some() && fits(off - m)) {
             m
-        } else if pair && self.vec_far_ahead(off) >= 2 {
+        } else if pair && self.count_far_vec_accesses_ahead(off) >= 2 {
             off
         } else {
             return None;
         };
         // From 16 MiB, `add_imm` builds the offset in x16 first.
         let far = b >= 1 << 24;
-        let needed = |em: &Self, base: Option<i64>| base.is_some_and(|b| em.vec_far_ahead(b) > 0);
+        let needed = |em: &Self, base: Option<i64>| base.is_some_and(|b| em.count_far_vec_accesses_ahead(b) > 0);
         let x17 = needed(self, self.far_base.and_then(|(r, b)| (r == 31).then_some(b)))
             && !needed(self, self.page_base.and_then(|(r, b)| (r == 31).then_some(b)));
         let rd = if x17 { 17 } else { 16 };
@@ -5446,7 +5446,7 @@ impl Emitter<'_> {
     /// The vector accesses out of reach of sp and x29 within reach of
     /// `sp + b` among the instructions after the current one, up to a call
     /// or a branch.
-    fn vec_far_ahead(&self, b: i64) -> u32 {
+    fn count_far_vec_accesses_ahead(&self, b: i64) -> u32 {
         let mut n = 0;
         for j in self.at + 1..(self.at + 1 + 16).min(self.blk_end) {
             let (mem, size, pair) = match self.insts[j as usize] {
@@ -5458,14 +5458,14 @@ impl Emitter<'_> {
             let AMode::Slot { slot, off } = mem else { continue };
             let o = self.slot_off[slot as usize] as i64 + off;
             let d = o - b;
-            if !self.vec_near(o, size, pair) && if pair { pair_fits(d, size) } else { fits_ldst(d, size) } {
+            if !self.is_near_vec_access(o, size, pair) && if pair { pair_fits(d, size) } else { fits_ldst(d, size) } {
                 n += 1;
             }
         }
         n
     }
 
-    /// The far pairs (see [`Emitter::far_disp`]) within reach of `base + b`
+    /// The far pairs (see [`Emitter::far_pair_offset`]) within reach of `base + b`
     /// among the instructions after the current one, up to a call, branch,
     /// or modification of `base` / `x16`.
     fn far_pairs_ahead(&self, base: u32, b: i64) -> u32 {
@@ -5478,7 +5478,7 @@ impl Emitter<'_> {
                     let matched_off = match mem {
                         AMode::Slot { slot, off } if base == 31 => Some(self.slot_off[slot as usize] as i64 + off),
                         AMode::OutArg { off } if base == 31 => Some(off),
-                        AMode::RegOff { rn, off } if base != 31 && hw(rn.to_preg()) == base => Some(off),
+                        AMode::RegOff { rn, off } if base != 31 && hw_encoding(rn.to_preg()) == base => Some(off),
                         _ => None,
                     };
                     if let Some(off) = matched_off {
@@ -5493,7 +5493,7 @@ impl Emitter<'_> {
                     let matched_off = match mem {
                         AMode::Slot { slot, off } if base == 31 => Some(self.slot_off[slot as usize] as i64 + off),
                         AMode::OutArg { off } if base == 31 => Some(off),
-                        AMode::RegOff { rn, off } if base != 31 && hw(rn.to_preg()) == base => Some(off),
+                        AMode::RegOff { rn, off } if base != 31 && hw_encoding(rn.to_preg()) == base => Some(off),
                         _ => None,
                     };
                     if let Some(off) = matched_off {
@@ -5511,7 +5511,7 @@ impl Emitter<'_> {
             if base != 31 {
                 let mut writes_base = false;
                 mi.visit_operands(self.infos, &mut |r, k| {
-                    if k != whizzler_codegen::OperandKind::Use && !is_fpr(r.to_preg()) && hw(r.to_preg()) == base {
+                    if k != whizzler_codegen::OperandKind::Use && !is_fpr(r.to_preg()) && hw_encoding(r.to_preg()) == base {
                         writes_base = true;
                     }
                 });
@@ -5533,11 +5533,11 @@ impl Emitter<'_> {
         let (base, off) = if (0..=504).contains(&off) {
             (31, off)
         } else {
-            match self.fp_dist(off) {
+            match self.distance_to_fp(off) {
                 Some(d) if (1..=512).contains(&d) => (29, -d),
                 _ => {
                     let scratch = gap.iter().any(|e| matches!(e.from, Loc::Scratch) || matches!(e.to, Loc::Scratch));
-                    let d = self.far_disp(31, off, 8, |em, b| {
+                    let d = self.far_pair_offset(31, off, 8, |em, b| {
                         if scratch {
                             return 0;
                         }
@@ -5560,10 +5560,10 @@ impl Emitter<'_> {
             }
         };
         if load {
-            self.cp_def(r1);
-            self.cp_def(r2);
+            self.invalidate_tracked_reg(r1);
+            self.invalidate_tracked_reg(r2);
         }
-        Some(enc_ldp_stp(load, is_fpr(r1), 2, hw(r1), hw(r2), base, off as i32))
+        Some(enc_ldp_stp(load, is_fpr(r1), 2, hw_encoding(r1), hw_encoding(r2), base, off as i32))
     }
 
     /// Emits an allocator move; `vec` moves a 128-bit vector value.
@@ -5576,12 +5576,12 @@ impl Emitter<'_> {
             (Loc::Reg(a), Loc::Stack(s)) => {
                 let op = if is_fpr(a) { StoreOp::F64 } else { StoreOp::X64 };
                 let off = self.spill_off(s);
-                self.store(op, hw(a), 31, off)?;
+                self.store(op, hw_encoding(a), 31, off)?;
             }
             (Loc::Stack(s), Loc::Reg(b)) => {
                 let op = if is_fpr(b) { LoadOp::F64 } else { LoadOp::X64 };
                 let off = self.spill_off(s);
-                self.load(op, hw(b), 31, off)?;
+                self.load(op, hw_encoding(b), 31, off)?;
             }
             (Loc::Stack(s), Loc::Stack(t)) => {
                 let (o1, o2) = (self.spill_off(s), self.spill_off(t));
@@ -5599,8 +5599,8 @@ impl Emitter<'_> {
                 self.store(StoreOp::X64, 16, 31, off)?
             }
             (Loc::Scratch, Loc::Scratch) => {}
-            (Loc::Remat(v), to) => self.remat(v, to)?,
-            (_, Loc::Remat(_)) => return err("internal: move into a rematerialized location"),
+            (Loc::Remat(v), to) => self.emit_rematerialize(v, to)?,
+            (_, Loc::Remat(_)) => return internal_err("internal: move into a rematerialized location"),
         }
         Ok(())
     }
@@ -5613,13 +5613,13 @@ impl Emitter<'_> {
             (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) && is_fpr(b) => self.vmov(b, a),
             (Loc::Reg(a), Loc::Stack(s)) if is_fpr(a) => {
                 let off = self.spill_off(s);
-                self.store(StoreOp::Q128, hw(a), 31, off)?;
+                self.store(StoreOp::Q128, hw_encoding(a), 31, off)?;
             }
             (Loc::Stack(s), Loc::Reg(b)) if is_fpr(b) => {
                 let off = self.spill_off(s);
-                self.load(LoadOp::Q128, hw(b), 31, off)?;
+                self.load(LoadOp::Q128, hw_encoding(b), 31, off)?;
             }
-            (Loc::Remat(v), to) => self.remat(v, to)?,
+            (Loc::Remat(v), to) => self.emit_rematerialize(v, to)?,
             (Loc::Stack(s), Loc::Stack(t)) => {
                 // Two 8-byte halves through x17 (x16 may hold the 64-bit
                 // scratch value of the same parallel move).
@@ -5629,45 +5629,45 @@ impl Emitter<'_> {
                     self.store(StoreOp::X64, 17, 31, o2)?;
                 }
             }
-            _ => return err(format!("internal: unsupported 128-bit move {from:?} -> {to:?}")),
+            _ => return internal_err(format!("internal: unsupported 128-bit move {from:?} -> {to:?}")),
         }
         Ok(())
     }
 
     fn vmov(&mut self, rd: PReg, rn: PReg) {
         if rd != rn {
-            self.put(enc_vmov16b(hw(rd), hw(rn)));
+            self.emit_word(enc_vmov16b(hw_encoding(rd), hw_encoding(rn)));
         }
     }
 
     /// Recomputes the constant defining vreg `v` into `to`.
-    fn remat(&mut self, v: u32, to: Loc) -> R<()> {
+    fn emit_rematerialize(&mut self, v: u32, to: Loc) -> R<()> {
         let di = self.remat_def[v as usize];
         if di == NONE {
-            return err("internal: rematerialization of a non-constant");
+            return internal_err("internal: rematerialization of a non-constant");
         }
         let definition = self.insts[di as usize];
         // int_const checks the old destination before recording the new value.
         if let Loc::Reg(p) = to && (is_fpr(p) || !matches!(definition, MInst::LoadConst { .. } | MInst::FpuLoadConst { .. })) {
-            self.cp_def(p);
+            self.invalidate_tracked_reg(p);
         }
         let (bits, is_float, sz) = match definition {
             MInst::VecLoadConst { bits, .. } => {
                 let b = bits[0] as u128 | (bits[1] as u128) << 64;
                 match to {
-                    Loc::Reg(p) if is_fpr(p) => self.vec_const(hw(p), b),
+                    Loc::Reg(p) if is_fpr(p) => self.vec_const(hw_encoding(p), b),
                     Loc::Stack(s) => {
                         for (k, bits) in bits.into_iter().enumerate() {
                             // Zero halves store xzr directly.
                             let rt = if bits == 0 { 31 } else { 17 };
                             if bits != 0 {
-                                materialize_const(17, bits, Size::X, |w| self.put(w));
+                                materialize_const(17, bits, Size::X, |w| self.emit_word(w));
                             }
                             let off = self.spill_off(s) + 8 * k as i64;
                             self.store(StoreOp::X64, rt, 31, off)?;
                         }
                     }
-                    _ => return err(format!("internal: vector constant rematerialized into {to:?}")),
+                    _ => return internal_err(format!("internal: vector constant rematerialized into {to:?}")),
                 }
                 return Ok(());
             }
@@ -5675,15 +5675,15 @@ impl Emitter<'_> {
                 let o = self.slot_off[slot as usize] as i64 + off;
                 match to {
                     Loc::Reg(p) if !is_fpr(p) => {
-                        self.sp_addr(hw(p), o);
+                        self.emit_sp_offset(hw_encoding(p), o);
                     }
-                    Loc::Scratch => self.sp_addr(16, o),
+                    Loc::Scratch => self.emit_sp_offset(16, o),
                     Loc::Stack(s) => {
-                        self.sp_addr(17, o);
+                        self.emit_sp_offset(17, o);
                         let off = self.spill_off(s);
                         self.store(StoreOp::X64, 17, 31, off)?;
                     }
-                    _ => return err(format!("internal: slot address rematerialized into {to:?}")),
+                    _ => return internal_err(format!("internal: slot address rematerialized into {to:?}")),
                 }
                 return Ok(());
             }
@@ -5691,11 +5691,11 @@ impl Emitter<'_> {
             MInst::FpuLoadConst { sz, bits, .. } => {
                 (if sz == FSize::S { bits & 0xffff_ffff } else { bits }, true, if sz == FSize::S { Size::W } else { Size::X })
             }
-            _ => return err("internal: bad remat definition"),
+            _ => return internal_err("internal: bad remat definition"),
         };
         match to {
-            Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
-            Loc::Reg(p) => self.int_const(hw(p), bits, sz),
+            Loc::Reg(p) if is_fpr(p) => self.fp_const(hw_encoding(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
+            Loc::Reg(p) => self.int_const(hw_encoding(p), bits, sz),
             Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
                 // A zero spills as `str xzr` (as ordinary integer stores do).
@@ -5706,7 +5706,7 @@ impl Emitter<'_> {
                 let off = self.spill_off(s);
                 self.store(StoreOp::X64, rt, 31, off)?;
             }
-            Loc::Remat(_) => return err("internal: remat to remat"),
+            Loc::Remat(_) => return internal_err("internal: remat to remat"),
         }
         let _ = is_float;
         Ok(())
@@ -5723,7 +5723,7 @@ impl Emitter<'_> {
             self.copy(dest, src);
             return;
         }
-        self.cp_def(dest);
+        self.invalidate_tracked_reg(dest);
         self.constants.set(dest, Some(bits));
         let byte_size = if sz == Size::W { 4 } else { 8 };
         let use_pool = !self.no_pool && (cost >= 4 || (cost >= 2 && {
@@ -5738,10 +5738,10 @@ impl Emitter<'_> {
         }));
         if use_pool {
             let idx = intern_literal(self.pool, bits as u128, byte_size);
-            self.pool_fix.push((self.pos(), idx));
-            self.put(enc_ldr_int_literal(sz, rd, 0));
+            self.pool_fix.push((self.code_offset(), idx));
+            self.emit_word(enc_ldr_int_literal(sz, rd, 0));
         } else {
-            materialize_const(rd, bits, sz, |w| self.put(w));
+            materialize_const(rd, bits, sz, |w| self.emit_word(w));
         }
     }
 
@@ -5755,12 +5755,12 @@ impl Emitter<'_> {
         }
         let (bits, isz) = if sz == FSize::S { (bits & 0xffff_ffff, Size::W) } else { (bits, Size::X) };
         if bits == 0 {
-            self.put(enc_movi_zero(rd));
+            self.emit_word(enc_movi_zero(rd));
         } else if let Some(i8) = fp_imm8(bits, sz) {
-            self.put(enc_fmov_imm(sz, rd, i8));
+            self.emit_word(enc_fmov_imm(sz, rd, i8));
         } else if self.no_pool || const_cost(bits, isz) <= 1 {
-            materialize_const(16, bits, isz, |w| self.put(w));
-            self.put(enc_mov_to_fpu(sz, rd, 16));
+            materialize_const(16, bits, isz, |w| self.emit_word(w));
+            self.emit_word(enc_mov_to_fpu(sz, rd, 16));
         } else {
             self.literal(rd, bits as u128, if sz == FSize::S { 2 } else { 3 });
         }
@@ -5770,14 +5770,14 @@ impl Emitter<'_> {
     fn literal(&mut self, rd: u32, bits: u128, log2: u32) {
         let size = 1 << log2;
         let idx = intern_literal(self.pool, bits, size);
-        self.pool_fix.push((self.pos(), idx));
-        self.put(enc_ldr_fp_literal(log2, rd, 0));
+        self.pool_fix.push((self.code_offset(), idx));
+        self.emit_word(enc_ldr_fp_literal(log2, rd, 0));
     }
 
     /// Materializes a 128-bit constant into vector register `rd` (may use x16).
     fn vec_const(&mut self, rd: u32, bits: u128) {
         if let Some((op, cmode, imm)) = vec_modimm(bits) {
-            self.put(enc_vec_modimm(rd, op, cmode, imm));
+            self.emit_word(enc_vec_modimm(rd, op, cmode, imm));
             return;
         }
         // Sign-bit patterns: fneg of an immediate (e.g. 0x8000... = -0.0).
@@ -5785,8 +5785,8 @@ impl Emitter<'_> {
         let s32 = 0x8000_0000_8000_0000_8000_0000_8000_0000u128;
         for (size, sign) in [(3u8, s64), (2, s32)] {
             if let Some((op, cmode, imm)) = vec_modimm(bits ^ sign) {
-                self.put(enc_vec_modimm(rd, op, cmode, imm));
-                self.put(enc_vec_rr(VecOp2::Fneg, size, rd, rd));
+                self.emit_word(enc_vec_modimm(rd, op, cmode, imm));
+                self.emit_word(enc_vec_rr(VecOp2::Fneg, size, rd, rd));
                 return;
             }
         }
@@ -5799,8 +5799,8 @@ impl Emitter<'_> {
             if splat == bits {
                 let sz = if size == 3 { Size::X } else { Size::W };
                 if const_cost(e as u64, sz) <= 1 {
-                    materialize_const(16, e as u64, sz, |w| self.put(w));
-                    self.put(enc_dup_gpr(size, rd, 16));
+                    materialize_const(16, e as u64, sz, |w| self.emit_word(w));
+                    self.emit_word(enc_dup_gpr(size, rd, 16));
                     return;
                 }
             }
@@ -5810,13 +5810,13 @@ impl Emitter<'_> {
             return;
         }
         let (lo, hi) = (bits as u64, (bits >> 64) as u64);
-        materialize_const(16, lo, Size::X, |w| self.put(w));
+        materialize_const(16, lo, Size::X, |w| self.emit_word(w));
         if lo == hi {
-            self.put(enc_dup_gpr(3, rd, 16));
+            self.emit_word(enc_dup_gpr(3, rd, 16));
         } else {
-            self.put(enc_mov_to_fpu(FSize::D, rd, 16));
-            materialize_const(16, hi, Size::X, |w| self.put(w));
-            self.put(enc_ins_d1(rd, 16));
+            self.emit_word(enc_mov_to_fpu(FSize::D, rd, 16));
+            materialize_const(16, hi, Size::X, |w| self.emit_word(w));
+            self.emit_word(enc_ins_d1(rd, 16));
         }
     }
 
@@ -5826,12 +5826,12 @@ impl Emitter<'_> {
             return;
         }
         match (is_fpr(rd), is_fpr(rn)) {
-            (false, false) => self.put(enc_alu_rrr(AluOp::Orr, Size::X, hw(rd), 31, hw(rn))),
+            (false, false) => self.emit_word(enc_alu_rrr(AluOp::Orr, Size::X, hw_encoding(rd), 31, hw_encoding(rn))),
             // mov.16b: a rename-time move, where fmov d, d is an FP uop
             // with latency (the upper lanes of a scalar are don't-care).
-            (true, true) => self.put(enc_vmov16b(hw(rd), hw(rn))),
-            (true, false) => self.put(enc_mov_to_fpu(FSize::D, hw(rd), hw(rn))),
-            (false, true) => self.put(enc_mov_from_fpu(FSize::D, hw(rd), hw(rn))),
+            (true, true) => self.emit_word(enc_vmov16b(hw_encoding(rd), hw_encoding(rn))),
+            (true, false) => self.emit_word(enc_mov_to_fpu(FSize::D, hw_encoding(rd), hw_encoding(rn))),
+            (false, true) => self.emit_word(enc_mov_from_fpu(FSize::D, hw_encoding(rd), hw_encoding(rn))),
         }
     }
 
@@ -5842,9 +5842,9 @@ impl Emitter<'_> {
     fn access(&mut self, base_word: u32, log2: u32, rt: u32, base: u32, off: i64) -> R<()> {
         let size = 1i64 << log2;
         if off >= 0 && off % size == 0 && off / size < 4096 {
-            self.put(enc_ldst_uimm(base_word, rt, base, (off / size) as u32));
+            self.emit_word(enc_ldst_uimm(base_word, rt, base, (off / size) as u32));
         } else if (-256..256).contains(&off) {
-            self.put(enc_ldst_simm9(base_word, rt, base, off as i32));
+            self.emit_word(enc_ldst_simm9(base_word, rt, base, off as i32));
         } else {
             // (bit 26 set: rt is a SIMD&FP register, v17 does not clash.)
             if (rt == 17 && base_word & (1 << 26) == 0) || base == 17 {
@@ -5854,13 +5854,13 @@ impl Emitter<'_> {
                 // the same parallel move, so it is saved below sp around
                 // the access. (Lowering sp keeps the frame above it safe.)
                 if rt == 16 && base_word & (1 << 26) == 0 {
-                    return err(format!("internal: x16 and x17 both taken in a large-offset access (off {off})"));
+                    return internal_err(format!("internal: x16 and x17 both taken in a large-offset access (off {off})"));
                 }
                 let off = if base == 31 { off + 16 } else { off };
-                self.put(enc_ldp_stp(false, false, 3, 16, 31, 31, -16));
-                materialize_const(16, off as u64, Size::X, |w| self.put(w));
-                self.put(enc_ldst_reg(base_word, rt, base, 16, 3, false));
-                self.put(enc_ldp_stp(true, false, 1, 16, 31, 31, 16));
+                self.emit_word(enc_ldp_stp(false, false, 3, 16, 31, 31, -16));
+                materialize_const(16, off as u64, Size::X, |w| self.emit_word(w));
+                self.emit_word(enc_ldst_reg(base_word, rt, base, 16, 3, false));
+                self.emit_word(enc_ldp_stp(true, false, 1, 16, 31, 31, 16));
                 return Ok(());
             }
             // Large fields often fit a shifted add/sub plus the load's
@@ -5876,13 +5876,13 @@ impl Emitter<'_> {
                 let scaled = low >= 0 && low % size == 0 && low / size < 4096;
                 if scaled || (-256..256).contains(&low) {
                     self.address_page(base, high);
-                    self.put(if scaled { enc_ldst_uimm(base_word, rt, 17, (low / size) as u32) }
+                    self.emit_word(if scaled { enc_ldst_uimm(base_word, rt, 17, (low / size) as u32) }
                         else { enc_ldst_simm9(base_word, rt, 17, low as i32) });
                     return Ok(());
                 }
             }
-            materialize_const(17, off as u64, Size::X, |w| self.put(w));
-            self.put(enc_ldst_reg(base_word, rt, base, 17, 3, false));
+            materialize_const(17, off as u64, Size::X, |w| self.emit_word(w));
+            self.emit_word(enc_ldst_reg(base_word, rt, base, 17, 3, false));
         }
         Ok(())
     }
@@ -5890,7 +5890,7 @@ impl Emitter<'_> {
     fn address_page(&mut self, base: u32, high: i64) {
         if self.page_base != Some((base, high * 4096)) {
             let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
-            self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
+            self.emit_word(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
             self.page_base = Some((base, high * 4096));
         }
     }
@@ -5907,25 +5907,25 @@ impl Emitter<'_> {
             AMode::Symbol { data, off } => {
                 let target = RelocTarget::Data(data);
                 self.reloc(RelocKind::Arm64Page21, target, off);
-                self.put(enc_adrp(16));
+                self.emit_word(enc_adrp(16));
                 self.reloc(RelocKind::Arm64PageOff12, target, off);
-                self.put(enc_ldst_uimm(base_word, rt, 16, 0));
+                self.emit_word(enc_ldst_uimm(base_word, rt, 16, 0));
                 Ok(())
             }
-            AMode::RegOff { rn, off } => self.access(base_word, log2, rt, hw(rn.to_preg()), off),
+            AMode::RegOff { rn, off } => self.access(base_word, log2, rt, hw_encoding(rn.to_preg()), off),
             AMode::Slot { slot, off } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
                 // A 16-byte vector access out of reach of sp (a copy tail):
                 // from x29, or from a far base its copy shares.
                 if log2 == 4 && base_word & (1 << 26) != 0 && !fits_ldst(o, 16) {
-                    if let Some(d) = self.fp_dist(o)
+                    if let Some(d) = self.distance_to_fp(o)
                         && (1..=256).contains(&d)
                     {
-                        self.put(enc_ldst_simm9(base_word, rt, 29, -d as i32));
+                        self.emit_word(enc_ldst_simm9(base_word, rt, 29, -d as i32));
                         return Ok(());
                     }
-                    if let Some((rn, d)) = self.vec_far(o, 16, false) {
-                        self.put(if d >= 0 && d % 16 == 0 && d / 16 < 4096 {
+                    if let Some((rn, d)) = self.materialize_far_vec_base(o, 16, false) {
+                        self.emit_word(if d >= 0 && d % 16 == 0 && d / 16 < 4096 {
                             enc_ldst_uimm(base_word, rt, rn, (d / 16) as u32)
                         } else {
                             enc_ldst_simm9(base_word, rt, rn, d as i32)
@@ -5938,12 +5938,12 @@ impl Emitter<'_> {
             AMode::OutArg { off } => self.access(base_word, log2, rt, 31, off),
             AMode::InArg { off } => self.access(base_word, log2, rt, 29, 16 + i64::from(self.frame.varargs_home) + off),
             AMode::RegReg { rn, rm, scaled } => {
-                self.put(enc_ldst_reg(base_word, rt, hw(rn.to_preg()), hw(rm.to_preg()), 3, scaled && log2 > 0));
+                self.emit_word(enc_ldst_reg(base_word, rt, hw_encoding(rn.to_preg()), hw_encoding(rm.to_preg()), 3, scaled && log2 > 0));
                 Ok(())
             }
             AMode::RegExt { rn, rm, signed, scaled } => {
                 let opt = if signed { 6 } else { 2 };
-                self.put(enc_ldst_reg(base_word, rt, hw(rn.to_preg()), hw(rm.to_preg()), opt, scaled && log2 > 0));
+                self.emit_word(enc_ldst_reg(base_word, rt, hw_encoding(rn.to_preg()), hw_encoding(rm.to_preg()), opt, scaled && log2 > 0));
                 Ok(())
             }
         }
@@ -5954,43 +5954,43 @@ impl Emitter<'_> {
     #[allow(clippy::too_many_arguments)]
     fn mem_pair(&mut self, load: bool, base_word: u32, log2: u32, fp: bool, r1: u32, r2: u32, m: AMode) -> R<()> {
         let (base, off) = match m {
-            AMode::RegOff { rn, off } => (hw(rn.to_preg()), off),
+            AMode::RegOff { rn, off } => (hw_encoding(rn.to_preg()), off),
             AMode::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + off),
             AMode::OutArg { off } => (31, off),
             AMode::InArg { off } => (29, 16 + i64::from(self.frame.varargs_home) + off),
-            _ => return err("internal: register-offset load/store pair"),
+            _ => return internal_err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;
         let pair = |rn, disp| enc_pair(load, fp, log2, 2, r1, r2, rn, disp);
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
-            self.put(pair(base, off as i32));
+            self.emit_word(pair(base, off as i32));
             return Ok(());
         }
         // Out of reach from sp, but within reach below x29.
         if base == 31
-            && let Some(d) = self.fp_dist(off)
+            && let Some(d) = self.distance_to_fp(off)
             && d % size == 0
             && (1..=64 * size).contains(&d)
         {
             let d = -d as i32;
-            self.put(pair(29, d));
+            self.emit_word(pair(29, d));
             return Ok(());
         }
-        // A pair of Q registers: from x16 or x17 (see `vec_far`).
+        // A pair of Q registers: from x16 or x17 (see `materialize_far_vec_base`).
         if base == 31
             && fp
             && size == 16
-            && let Some((rn, d)) = self.vec_far(off, size, true)
+            && let Some((rn, d)) = self.materialize_far_vec_base(off, size, true)
         {
-            self.put(pair(rn, d as i32));
+            self.emit_word(pair(rn, d as i32));
             return Ok(());
         }
         // Out of reach of direct addressing: from x16, when several pairs share it.
         if (base == 31 || (base != 16 && (fp || (r1 != 16 && r2 != 16))))
-            && let Some(d) = self.far_disp(base, off, size, |em, b| em.far_pairs_ahead(base, b))
+            && let Some(d) = self.far_pair_offset(base, off, size, |em, b| em.far_pairs_ahead(base, b))
         {
             let d = d as i32;
-            self.put(pair(16, d));
+            self.emit_word(pair(16, d));
             return Ok(());
         }
         if base != 17 && (fp || (r1 != 17 && r2 != 17)) && (off < -256 || off / size >= 4096) {
@@ -6000,7 +6000,7 @@ impl Emitter<'_> {
                     let low = off - high * 4096;
                     if pair_fits(low, size) {
                         self.address_page(base, high);
-                        self.put(pair(17, low as i32));
+                        self.emit_word(pair(17, low as i32));
                         return Ok(());
                     }
                 }
@@ -6018,19 +6018,19 @@ impl Emitter<'_> {
 
     /// The distance from `sp + off` up to x29, when the frame fixes it (a
     /// realigned frame does not).
-    fn fp_dist(&self, off: i64) -> Option<i64> {
+    fn distance_to_fp(&self, off: i64) -> Option<i64> {
         let fr = self.frame;
         (fr.needs_frame && fr.realign == 0).then(|| fr.locals as i64 + fr.cs_size as i64 - off)
     }
 
     /// rd = sp + off: from x29 when that takes one instruction and sp two.
-    fn sp_addr(&mut self, rd: u32, off: i64) {
+    fn emit_sp_offset(&mut self, rd: u32, off: i64) {
         if imm12(off as u64).is_none()
-            && let Some(d) = self.fp_dist(off)
+            && let Some(d) = self.distance_to_fp(off)
             && d > 0
             && let Some((i, sh)) = imm12(d as u64)
         {
-            self.put(enc_alu_imm12(AluOp::Sub, Size::X, rd, 29, i, sh));
+            self.emit_word(enc_alu_imm12(AluOp::Sub, Size::X, rd, 29, i, sh));
         } else {
             self.add_imm(rd, 31, off);
         }
@@ -6041,63 +6041,63 @@ impl Emitter<'_> {
     fn add_imm(&mut self, rd: u32, rn: u32, imm: i64) {
         let (op, mag) = if imm >= 0 { (AluOp::Add, imm as u64) } else { (AluOp::Sub, imm.unsigned_abs()) };
         if let Some((i, sh)) = imm12(mag) {
-            self.put(enc_alu_imm12(op, Size::X, rd, rn, i, sh));
+            self.emit_word(enc_alu_imm12(op, Size::X, rd, rn, i, sh));
         } else if mag < (1 << 24) {
-            self.put(enc_alu_imm12(op, Size::X, rd, rn, (mag >> 12) as u16, true));
-            self.put(enc_alu_imm12(op, Size::X, rd, rd, (mag & 0xfff) as u16, false));
+            self.emit_word(enc_alu_imm12(op, Size::X, rd, rn, (mag >> 12) as u16, true));
+            self.emit_word(enc_alu_imm12(op, Size::X, rd, rd, (mag & 0xfff) as u16, false));
         } else {
-            materialize_const(16, mag, Size::X, |w| self.put(w));
+            materialize_const(16, mag, Size::X, |w| self.emit_word(w));
             // add/sub (extended register, uxtx) allows SP as rn/rd.
-            self.put(enc_alu_rrr_ext(op, Size::X, rd, rn, 16, ExtOp::Uxtx, 0));
+            self.emit_word(enc_alu_rrr_ext(op, Size::X, rd, rn, 16, ExtOp::Uxtx, 0));
         }
     }
 
     // ------------------------------------------------------ instructions
 
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32]) -> R<()> {
-        let h = |r: Reg| hw(r.to_preg());
+        let h = |r: Reg| hw_encoding(r.to_preg());
         match *mi {
-            MInst::AluRRR { op, sz, rd, rn, rm } => self.put(enc_alu_rrr(op, sz, h(rd), h(rn), h(rm))),
+            MInst::AluRRR { op, sz, rd, rn, rm } => self.emit_word(enc_alu_rrr(op, sz, h(rd), h(rn), h(rm))),
             MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt } => {
-                self.put(enc_alu_rrr_shift(op, sz, h(rd), h(rn), h(rm), shift, amt))
+                self.emit_word(enc_alu_rrr_shift(op, sz, h(rd), h(rn), h(rm), shift, amt))
             }
             MInst::AluRRRExt { op, sz, rd, rn, rm, ext, amt } => {
                 if rn.to_preg() == XZR {
-                    return err("extended-register ALU op with zero register as rn");
+                    return internal_err("extended-register ALU op with zero register as rn");
                 }
-                self.put(enc_alu_rrr_ext(op, sz, h(rd), h(rn), h(rm), ext, amt))
+                self.emit_word(enc_alu_rrr_ext(op, sz, h(rd), h(rn), h(rm), ext, amt))
             }
-            MInst::AluRRImm12 { op, sz, rd, rn, imm, lsl12 } => self.put(enc_alu_imm12(op, sz, h(rd), h(rn), imm, lsl12)),
-            MInst::AluRRImmLogic { op, sz, rd, rn, bits } => self.put(enc_logic_imm(op, sz, h(rd), h(rn), bits)),
-            MInst::AluRRRR { op, sz, rd, rn, rm, ra } => self.put(enc_alu3(op, sz, h(rd), h(rn), h(rm), h(ra))),
-            MInst::BitRR { op, sz, rd, rn } => self.put(enc_bit(op, sz, h(rd), h(rn))),
-            MInst::Bfm { signed, sz, rd, rn, immr, imms } => self.put(enc_bfm(signed, sz, h(rd), h(rn), immr, imms)),
+            MInst::AluRRImm12 { op, sz, rd, rn, imm, lsl12 } => self.emit_word(enc_alu_imm12(op, sz, h(rd), h(rn), imm, lsl12)),
+            MInst::AluRRImmLogic { op, sz, rd, rn, bits } => self.emit_word(enc_logic_imm(op, sz, h(rd), h(rn), bits)),
+            MInst::AluRRRR { op, sz, rd, rn, rm, ra } => self.emit_word(enc_alu3(op, sz, h(rd), h(rn), h(rm), h(ra))),
+            MInst::BitRR { op, sz, rd, rn } => self.emit_word(enc_bit(op, sz, h(rd), h(rn))),
+            MInst::Bfm { signed, sz, rd, rn, immr, imms } => self.emit_word(enc_bfm(signed, sz, h(rd), h(rn), immr, imms)),
             MInst::BfmInsert { sz, rd, base, src, immr, imms } => {
                 let (d, b, s) = (h(rd), h(base), h(src));
                 if d == b {
-                    self.put(enc_bfm_insert(sz, d, s, immr, imms));
+                    self.emit_word(enc_bfm_insert(sz, d, s, immr, imms));
                 } else if d != s {
                     self.mov_preg(rd.to_preg(), base.to_preg());
-                    self.put(enc_bfm_insert(sz, d, s, immr, imms));
+                    self.emit_word(enc_bfm_insert(sz, d, s, immr, imms));
                 } else {
-                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, s));
+                    self.emit_word(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, s));
                     self.mov_preg(rd.to_preg(), base.to_preg());
-                    self.put(enc_bfm_insert(sz, d, 16, immr, imms));
+                    self.emit_word(enc_bfm_insert(sz, d, 16, immr, imms));
                 }
             }
-            MInst::Extr { sz, rd, rn, rm, lsb } => self.put(enc_extr(sz, h(rd), h(rn), h(rm), lsb)),
+            MInst::Extr { sz, rd, rn, rm, lsb } => self.emit_word(enc_extr(sz, h(rd), h(rn), h(rm), lsb)),
             MInst::LoadConst { sz, rd, value } => self.int_const(h(rd), value, sz),
             MInst::Mov { rd, rm } => self.mov_preg(rd.to_preg(), rm.to_preg()),
             MInst::FMov { rd, rn } => self.mov_preg(rd.to_preg(), rn.to_preg()),
             MInst::VMov { rd, rn } => self.vmov(rd.to_preg(), rn.to_preg()),
             MInst::VecFromHalves { rd, lo, hi } => {
-                self.put(enc_mov_to_fpu(FSize::D, h(rd), h(lo)));
-                self.put(enc_ins_d1(h(rd), h(hi)));
+                self.emit_word(enc_mov_to_fpu(FSize::D, h(rd), h(lo)));
+                self.emit_word(enc_ins_d1(h(rd), h(hi)));
             }
-            MInst::VecGetHi { rd, rn } => self.put(enc_umov_d1(h(rd), h(rn))),
-            MInst::CSel { op, sz, cond, rd, rn, rm } => self.put(enc_csel(op, sz, cond, h(rd), h(rn), h(rm))),
-            MInst::CCmp { sz, rn, rm, nzcv, cond } => self.put(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
-            MInst::CCmpImm { sz, rn, imm, nzcv, cond } => self.put(enc_ccmp_imm(sz, h(rn), imm, nzcv, cond)),
+            MInst::VecGetHi { rd, rn } => self.emit_word(enc_umov_d1(h(rd), h(rn))),
+            MInst::CSel { op, sz, cond, rd, rn, rm } => self.emit_word(enc_csel(op, sz, cond, h(rd), h(rn), h(rm))),
+            MInst::CCmp { sz, rn, rm, nzcv, cond } => self.emit_word(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
+            MInst::CCmpImm { sz, rn, imm, nzcv, cond } => self.emit_word(enc_ccmp_imm(sz, h(rn), imm, nzcv, cond)),
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
             MInst::LoadPair { op, rd1, rd2, mem } => {
@@ -6106,83 +6106,83 @@ impl Emitter<'_> {
             MInst::StorePair { op, rt1, rt2, mem } => {
                 self.mem_pair(false, ldst_base_store(op), op.log2(), !matches!(op, StoreOp::X64 | StoreOp::W32), h(rt1), h(rt2), mem)?
             }
-            MInst::FpuRR { op, sz, rd, rn } => self.put(enc_fpu_rr(op, sz, h(rd), h(rn))),
-            MInst::FpuRRR { op, sz, rd, rn, rm } => self.put(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),
-            MInst::FpuCmp { sz, rn, rm } => self.put(enc_fcmp(sz, h(rn), h(rm))),
-            MInst::FpuCsel { sz, cond, rd, rn, rm } => self.put(enc_fcsel(sz, cond, h(rd), h(rn), h(rm))),
+            MInst::FpuRR { op, sz, rd, rn } => self.emit_word(enc_fpu_rr(op, sz, h(rd), h(rn))),
+            MInst::FpuRRR { op, sz, rd, rn, rm } => self.emit_word(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),
+            MInst::FpuCmp { sz, rn, rm } => self.emit_word(enc_fcmp(sz, h(rn), h(rm))),
+            MInst::FpuCsel { sz, cond, rd, rn, rm } => self.emit_word(enc_fcsel(sz, cond, h(rd), h(rn), h(rm))),
             MInst::FpuLoadConst { sz, rd, bits } => self.fp_const(h(rd), bits, sz),
-            MInst::MovToFpu { sz, rd, rn } => self.put(enc_mov_to_fpu(sz, h(rd), h(rn))),
-            MInst::MovFromFpu { sz, rd, rn } => self.put(enc_mov_from_fpu(sz, h(rd), h(rn))),
-            MInst::IntToFpu { signed, isz, fsz, rd, rn } => self.put(enc_int_to_fpu(signed, isz, fsz, h(rd), h(rn))),
-            MInst::FpuToInt { signed, isz, fsz, rd, rn } => self.put(enc_fpu_to_int(signed, isz, fsz, h(rd), h(rn))),
+            MInst::MovToFpu { sz, rd, rn } => self.emit_word(enc_mov_to_fpu(sz, h(rd), h(rn))),
+            MInst::MovFromFpu { sz, rd, rn } => self.emit_word(enc_mov_from_fpu(sz, h(rd), h(rn))),
+            MInst::IntToFpu { signed, isz, fsz, rd, rn } => self.emit_word(enc_int_to_fpu(signed, isz, fsz, h(rd), h(rn))),
+            MInst::FpuToInt { signed, isz, fsz, rd, rn } => self.emit_word(enc_fpu_to_int(signed, isz, fsz, h(rd), h(rn))),
             MInst::FCopysign { sz, rd, rn, rm } => {
                 let d = h(rd);
-                self.put(enc_movi_zero(d));
-                self.put(enc_fpu_rr(FpuOp1::Neg, sz, d, d));
-                self.put(enc_bsl8b(d, h(rm), h(rn)));
+                self.emit_word(enc_movi_zero(d));
+                self.emit_word(enc_fpu_rr(FpuOp1::Neg, sz, d, d));
+                self.emit_word(enc_bsl8b(d, h(rm), h(rn)));
             }
-            MInst::VecCnt { rd, rn } => self.put(enc_cnt8b(h(rd), h(rn))),
-            MInst::VecRRR { op, size, rd, rn, rm } => self.put(enc_vec_rrr(op, size, h(rd), h(rn), h(rm))),
-            MInst::VecRR { op, size, rd, rn } => self.put(enc_vec_rr(op, size, h(rd), h(rn))),
-            MInst::VecReduce { op, size, rd, rn } => self.put(enc_vec_reduce(op, size, h(rd), h(rn))),
-            MInst::VecShiftImm { op, size, rd, rn, amt } => self.put(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
-            MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
-            MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
-            MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
-            MInst::VecFmulElem { rd, rn, rm, lane, scalar } => self.put(enc_fmul_elem_2d(h(rd), h(rn), h(rm), lane, scalar)),
-            MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
+            MInst::VecCnt { rd, rn } => self.emit_word(enc_cnt8b(h(rd), h(rn))),
+            MInst::VecRRR { op, size, rd, rn, rm } => self.emit_word(enc_vec_rrr(op, size, h(rd), h(rn), h(rm))),
+            MInst::VecRR { op, size, rd, rn } => self.emit_word(enc_vec_rr(op, size, h(rd), h(rn))),
+            MInst::VecReduce { op, size, rd, rn } => self.emit_word(enc_vec_reduce(op, size, h(rd), h(rn))),
+            MInst::VecShiftImm { op, size, rd, rn, amt } => self.emit_word(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
+            MInst::VecExt { rd, rn, rm, imm } => self.emit_word(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
+            MInst::VecDupGpr { size, rd, rn } => self.emit_word(enc_dup_gpr(size, h(rd), h(rn))),
+            MInst::VecDupElem { size, rd, rn, lane, scalar } => self.emit_word(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
+            MInst::VecFmulElem { rd, rn, rm, lane, scalar } => self.emit_word(enc_fmul_elem_2d(h(rd), h(rn), h(rm), lane, scalar)),
+            MInst::VecUmov { size, rd, rn, lane } => self.emit_word(enc_umov(size, h(rd), h(rn), lane)),
             MInst::VecInsGpr { size, rd, rn, rm, lane } => {
                 self.vmov(rd.to_preg(), rn.to_preg());
-                self.put(enc_ins_gpr(size, h(rd), h(rm), lane));
+                self.emit_word(enc_ins_gpr(size, h(rd), h(rm), lane));
             }
             MInst::VecInsElem { size, rd, rn, rm, dst, src } => {
                 if rd == rn {
-                    self.put(enc_ins_elem(size, h(rd), h(rm), dst, src));
+                    self.emit_word(enc_ins_elem(size, h(rd), h(rm), dst, src));
                 } else if rd != rm {
                     self.vmov(rd.to_preg(), rn.to_preg());
-                    self.put(enc_ins_elem(size, h(rd), h(rm), dst, src));
+                    self.emit_word(enc_ins_elem(size, h(rd), h(rm), dst, src));
                 } else {
                     // rd holds the lane source: go through x16.
-                    self.put(enc_umov(size, 16, h(rm), src));
+                    self.emit_word(enc_umov(size, 16, h(rm), src));
                     self.vmov(rd.to_preg(), rn.to_preg());
-                    self.put(enc_ins_gpr(size, h(rd), 16, dst));
+                    self.emit_word(enc_ins_gpr(size, h(rd), 16, dst));
                 }
             }
             MInst::VecBsl { rd, mask, a, b, .. } => {
                 let (d, m, a, b) = (h(rd), h(mask), h(a), h(b));
                 if d == m {
-                    self.put(enc_bsl_family(1, d, a, b));
+                    self.emit_word(enc_bsl_family(1, d, a, b));
                 } else if d == b {
-                    self.put(enc_bsl_family(2, d, a, m)); // bit: insert a where mask
+                    self.emit_word(enc_bsl_family(2, d, a, m)); // bit: insert a where mask
                 } else if d == a {
-                    self.put(enc_bsl_family(3, d, b, m)); // bif: insert b where !mask
+                    self.emit_word(enc_bsl_family(3, d, b, m)); // bif: insert b where !mask
                 } else {
-                    self.put(enc_vmov16b(d, m));
-                    self.put(enc_bsl_family(1, d, a, b));
+                    self.emit_word(enc_vmov16b(d, m));
+                    self.emit_word(enc_bsl_family(1, d, a, b));
                 }
             }
             MInst::VecMla { sub, size, rd, acc, rn, rm } => {
                 let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
                 if d == a {
-                    self.put(enc_mla(sub, size, d, n, m));
+                    self.emit_word(enc_mla(sub, size, d, n, m));
                 } else if d == n || d == m {
                     // rd holds a multiplicand: multiply first, then add.
-                    self.put(enc_vec_rrr(VecOp3::Mul, size, d, n, m));
+                    self.emit_word(enc_vec_rrr(VecOp3::Mul, size, d, n, m));
                     if sub {
-                        self.put(enc_vec_rrr(VecOp3::Sub, size, d, a, d));
+                        self.emit_word(enc_vec_rrr(VecOp3::Sub, size, d, a, d));
                     } else {
-                        self.put(enc_vec_rrr(VecOp3::Add, size, d, d, a));
+                        self.emit_word(enc_vec_rrr(VecOp3::Add, size, d, d, a));
                     }
                 } else {
-                    self.put(enc_vmov16b(d, a));
-                    self.put(enc_mla(sub, size, d, n, m));
+                    self.emit_word(enc_vmov16b(d, a));
+                    self.emit_word(enc_mla(sub, size, d, n, m));
                 }
             }
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
                     let (d, s) = (h(regs[0]), h(regs[n as usize]));
                     if d != s {
-                        self.put(if tied == 2 { enc_vmov16b(d, s) } else { enc_alu_rrr(AluOp::Orr, Size::X, d, 31, s) });
+                        self.emit_word(if tied == 2 { enc_vmov16b(d, s) } else { enc_alu_rrr(AluOp::Orr, Size::X, d, 31, s) });
                     }
                 }
                 let mut word = enc;
@@ -6192,34 +6192,34 @@ impl Emitter<'_> {
                 if is_branch_reg(word) {
                     *self.raw_branch_reg = true;
                 }
-                self.put(word);
+                self.emit_word(word);
             }
             MInst::VecCrypto { op, rd, acc, rn, rm } => {
                 let (d, a) = (h(rd), h(acc));
                 if op.destructive() && d != a {
-                    self.put(enc_vmov16b(d, a));
+                    self.emit_word(enc_vmov16b(d, a));
                 }
-                self.put(enc_crypto(op, d, h(rn), h(rm), a));
+                self.emit_word(enc_crypto(op, d, h(rn), h(rm), a));
             }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
-                self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
-                self.put(enc_tbx(h(rd), h(b), h(ib)));
+                self.emit_word(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
+                self.emit_word(enc_tbx(h(rd), h(b), h(ib)));
             }
             MInst::VecLoadConst { rd, bits } => self.vec_const(h(rd), bits[0] as u128 | (bits[1] as u128) << 64),
-            MInst::VecLd1r { size, rd, rn } => self.put(enc_ld1r(size, h(rd), h(rn))),
+            MInst::VecLd1r { size, rd, rn } => self.emit_word(enc_ld1r(size, h(rd), h(rn))),
             MInst::VecLane0 { rd, rn } => {
                 if rd != rn {
-                    self.put(enc_vmov16b(h(rd), h(rn)));
+                    self.emit_word(enc_vmov16b(h(rd), h(rn)));
                 }
             }
-            MInst::VecAddv { rd, rn } => self.put(enc_addv8b(h(rd), h(rn))),
-            MInst::AtomicRmw { op, size, ord, rs, rt, rn, lse: true } => self.put(enc_lse(op, size, ord, h(rs), h(rt), h(rn))),
+            MInst::VecAddv { rd, rn } => self.emit_word(enc_addv8b(h(rd), h(rn))),
+            MInst::AtomicRmw { op, size, ord, rs, rt, rn, lse: true } => self.emit_word(enc_lse(op, size, ord, h(rs), h(rt), h(rn))),
             MInst::AtomicRmw { op, size, ord, rs, rt, rn, lse: false } => {
                 // rt (early def: not rs, not rn) = old; x17 = new; w16 = status.
                 let (s, t, n) = (h(rs), h(rt), h(rn));
                 let sz = if size == 3 { Size::X } else { Size::W };
-                let top = self.pos();
-                self.put(enc_ldxr(size, ord.acquire, t, n));
+                let top = self.code_offset();
+                self.emit_word(enc_ldxr(size, ord.acquire, t, n));
                 let new = match op {
                     AtomicOp::Swp => s,
                     AtomicOp::Add | AtomicOp::Clr | AtomicOp::Eor | AtomicOp::Set => {
@@ -6229,7 +6229,7 @@ impl Emitter<'_> {
                             AtomicOp::Eor => AluOp::Eor,
                             _ => AluOp::Orr,
                         };
-                        self.put(enc_alu_rrr(alu, Size::X, 17, t, s));
+                        self.emit_word(enc_alu_rrr(alu, Size::X, 17, t, s));
                         17
                     }
                     AtomicOp::Smax | AtomicOp::Smin | AtomicOp::Umax | AtomicOp::Umin => {
@@ -6237,14 +6237,14 @@ impl Emitter<'_> {
                         // bits of rs are unspecified below 32 bits.
                         let signed = matches!(op, AtomicOp::Smax | AtomicOp::Smin);
                         if size >= 2 {
-                            self.put(enc_alu_rrr(AluOp::Subs, sz, 31, t, s));
+                            self.emit_word(enc_alu_rrr(AluOp::Subs, sz, 31, t, s));
                         } else if signed {
                             let ext = if size == 0 { ExtOp::Sxtb } else { ExtOp::Sxth };
-                            self.put(enc_bfm(true, Size::W, 17, t, 0, if size == 0 { 7 } else { 15 }));
-                            self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, 17, s, ext, 0));
+                            self.emit_word(enc_bfm(true, Size::W, 17, t, 0, if size == 0 { 7 } else { 15 }));
+                            self.emit_word(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, 17, s, ext, 0));
                         } else {
                             let ext = if size == 0 { ExtOp::Uxtb } else { ExtOp::Uxth };
-                            self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, t, s, ext, 0));
+                            self.emit_word(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, t, s, ext, 0));
                         }
                         let keep_old = match op {
                             AtomicOp::Smax => Cond::Gt,
@@ -6252,38 +6252,38 @@ impl Emitter<'_> {
                             AtomicOp::Umax => Cond::Hi,
                             _ => Cond::Lo,
                         };
-                        self.put(enc_csel(CselOp::Csel, sz, keep_old, 17, t, s));
+                        self.emit_word(enc_csel(CselOp::Csel, sz, keep_old, 17, t, s));
                         17
                     }
                 };
-                self.put(enc_stxr(size, ord.release, 16, new, n));
-                let off = top as i64 - self.pos() as i64;
-                self.put(enc_cbz(true, Size::W, 16, off));
+                self.emit_word(enc_stxr(size, ord.release, 16, new, n));
+                let off = top as i64 - self.code_offset() as i64;
+                self.emit_word(enc_cbz(true, Size::W, 16, off));
             }
             MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, lse: false } => {
                 // rd (early def) = old; stored only when it equals rexp.
                 let (d, e, n) = (h(rd), h(rexp), h(rn));
-                let top = self.pos();
-                self.put(enc_ldxr(size, ord.acquire, d, n));
+                let top = self.code_offset();
+                self.emit_word(enc_ldxr(size, ord.acquire, d, n));
                 match size {
-                    0 => self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxtb, 0)),
-                    1 => self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxth, 0)),
-                    2 => self.put(enc_alu_rrr(AluOp::Subs, Size::W, 31, d, e)),
-                    _ => self.put(enc_alu_rrr(AluOp::Subs, Size::X, 31, d, e)),
+                    0 => self.emit_word(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxtb, 0)),
+                    1 => self.emit_word(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxth, 0)),
+                    2 => self.emit_word(enc_alu_rrr(AluOp::Subs, Size::W, 31, d, e)),
+                    _ => self.emit_word(enc_alu_rrr(AluOp::Subs, Size::X, 31, d, e)),
                 }
-                self.put(enc_bcond(Cond::Ne, 12));
-                self.put(enc_stxr(size, ord.release, 16, h(rnew), n));
-                let off = top as i64 - self.pos() as i64;
-                self.put(enc_cbz(true, Size::W, 16, off));
+                self.emit_word(enc_bcond(Cond::Ne, 12));
+                self.emit_word(enc_stxr(size, ord.release, 16, h(rnew), n));
+                let off = top as i64 - self.code_offset() as i64;
+                self.emit_word(enc_cbz(true, Size::W, 16, off));
             }
             MInst::AtomicNand { size, ord, rd, rn, rv, lse: false } => {
-                let top = self.pos();
-                self.put(enc_ldxr(size, ord.acquire, h(rd), h(rn)));
-                self.put(enc_alu_rrr(AluOp::And, Size::X, 17, h(rd), h(rv)));
-                self.put(enc_alu_rrr(AluOp::Orn, Size::X, 17, 31, 17));
-                self.put(enc_stxr(size, ord.release, 16, 17, h(rn)));
-                let off = top as i64 - self.pos() as i64;
-                self.put(enc_cbz(true, Size::W, 16, off));
+                let top = self.code_offset();
+                self.emit_word(enc_ldxr(size, ord.acquire, h(rd), h(rn)));
+                self.emit_word(enc_alu_rrr(AluOp::And, Size::X, 17, h(rd), h(rv)));
+                self.emit_word(enc_alu_rrr(AluOp::Orn, Size::X, 17, 31, 17));
+                self.emit_word(enc_stxr(size, ord.release, 16, 17, h(rn)));
+                let off = top as i64 - self.code_offset() as i64;
+                self.emit_word(enc_cbz(true, Size::W, 16, off));
             }
             MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, .. } => {
                 // CAS ties its expected input to its result. The allocated
@@ -6291,11 +6291,11 @@ impl Emitter<'_> {
                 // keep the scratch path for those layouts only.
                 let result = if h(rd) != 31 && h(rd) != h(rnew) && h(rd) != h(rn) { h(rd) } else { 16 };
                 if result != h(rexp) {
-                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, result, 31, h(rexp)));
+                    self.emit_word(enc_alu_rrr(AluOp::Orr, Size::X, result, 31, h(rexp)));
                 }
-                self.put(enc_cas(size, ord, result, h(rnew), h(rn)));
+                self.emit_word(enc_cas(size, ord, result, h(rnew), h(rn)));
                 if h(rd) != result {
-                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, result));
+                    self.emit_word(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, result));
                 }
             }
             MInst::AtomicNand { size, ord, rd, rn, rv, .. } => {
@@ -6306,38 +6306,38 @@ impl Emitter<'_> {
                     _ => LoadOp::X64,
                 };
                 let sz = if size == 3 { Size::X } else { Size::W };
-                self.put(enc_ldst_uimm(ldst_base_load(lop), 16, h(rn), 0));
-                let top = self.pos();
-                self.put(enc_alu_rrr(AluOp::And, Size::X, 17, 16, h(rv)));
-                self.put(enc_alu_rrr(AluOp::Orn, Size::X, 17, 31, 17));
-                self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, 16));
-                self.put(enc_cas(size, ord, 16, 17, h(rn)));
-                self.put(enc_alu_rrr(AluOp::Subs, sz, 31, 16, h(rd)));
-                let off = top as i64 - self.pos() as i64;
-                self.put(enc_bcond(Cond::Ne, off));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(lop), 16, h(rn), 0));
+                let top = self.code_offset();
+                self.emit_word(enc_alu_rrr(AluOp::And, Size::X, 17, 16, h(rv)));
+                self.emit_word(enc_alu_rrr(AluOp::Orn, Size::X, 17, 31, 17));
+                self.emit_word(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, 16));
+                self.emit_word(enc_cas(size, ord, 16, 17, h(rn)));
+                self.emit_word(enc_alu_rrr(AluOp::Subs, sz, 31, 16, h(rd)));
+                let off = top as i64 - self.code_offset() as i64;
+                self.emit_word(enc_bcond(Cond::Ne, off));
             }
-            MInst::LoadAcquire { size, rt, rn } => self.put(enc_ldar(size, h(rt), h(rn))),
-            MInst::StoreRelease { size, rt, rn } => self.put(enc_stlr(size, h(rt), h(rn))),
-            MInst::Fence { ld } => self.put(if ld { DMB_ISHLD } else { DMB_ISH }),
+            MInst::LoadAcquire { size, rt, rn } => self.emit_word(enc_ldar(size, h(rt), h(rn))),
+            MInst::StoreRelease { size, rt, rn } => self.emit_word(enc_stlr(size, h(rt), h(rn))),
+            MInst::Fence { ld } => self.emit_word(if ld { DMB_ISHLD } else { DMB_ISH }),
             MInst::CompilerBarrier => {}
             MInst::SymbolAddr { rd, target, offset, got } => {
                 let d = h(rd);
                 if !got && (-(1 << 23)..(1 << 23)).contains(&offset) {
                     self.reloc(RelocKind::Arm64Page21, target, offset);
-                    self.put(enc_adrp(d));
+                    self.emit_word(enc_adrp(d));
                     self.reloc(RelocKind::Arm64PageOff12, target, offset);
-                    self.put(enc_alu_imm12(AluOp::Add, Size::X, d, d, 0, false));
+                    self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, d, d, 0, false));
                 } else {
                     if got {
                         self.reloc(RelocKind::Arm64GotPage21, target, 0);
-                        self.put(enc_adrp(d));
+                        self.emit_word(enc_adrp(d));
                         self.reloc(RelocKind::Arm64GotPageOff12, target, 0);
-                        self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), d, d, 0));
+                        self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), d, d, 0));
                     } else {
                         self.reloc(RelocKind::Arm64Page21, target, 0);
-                        self.put(enc_adrp(d));
+                        self.emit_word(enc_adrp(d));
                         self.reloc(RelocKind::Arm64PageOff12, target, 0);
-                        self.put(enc_alu_imm12(AluOp::Add, Size::X, d, d, 0, false));
+                        self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, d, d, 0, false));
                     }
                     if offset != 0 {
                         self.add_imm(d, d, offset);
@@ -6349,16 +6349,16 @@ impl Emitter<'_> {
                 // module's `_tls_index`; the variable sits at its section
                 // offset in that block.
                 let index = RelocTarget::LibCall(whizzler_codegen::LibCall::WinTlsIndex);
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 16, 18, 0x58 / 8));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 16, 18, 0x58 / 8));
                 self.reloc(RelocKind::Arm64Page21, index, 0);
-                self.put(enc_adrp(17));
+                self.emit_word(enc_adrp(17));
                 self.reloc(RelocKind::Arm64PageOff12, index, 0);
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::U32), 17, 17, 0));
-                self.put(enc_ldst_reg(ldst_base_load(LoadOp::X64), 16, 16, 17, 3, true));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::U32), 17, 17, 0));
+                self.emit_word(enc_ldst_reg(ldst_base_load(LoadOp::X64), 16, 16, 17, 3, true));
                 self.reloc(RelocKind::Arm64SecRelHigh12A, target, 0);
-                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 16, 0, true));
+                self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 0, 16, 0, true));
                 self.reloc(RelocKind::Arm64SecRelLow12A, target, 0);
-                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
+                self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
             }
             MInst::TlsAddr { target, model: TlsModel::Desc, .. } => {
                 // ELF TLS descriptor call. The linker relaxes these four
@@ -6367,46 +6367,46 @@ impl Emitter<'_> {
                 // The resolver returns the variable's offset from the
                 // thread pointer in x0.
                 self.reloc(RelocKind::Arm64TlsDescPage21, target, 0);
-                self.put(enc_adrp(0));
+                self.emit_word(enc_adrp(0));
                 self.reloc(RelocKind::Arm64TlsDescLd64Lo12, target, 0);
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 0, 0));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 0, 0));
                 self.reloc(RelocKind::Arm64TlsDescAddLo12, target, 0);
-                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
+                self.emit_word(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
                 self.reloc(RelocKind::Arm64TlsDescCall, target, 0);
-                self.put(enc_blr(1));
-                self.put(MRS_TPIDR_EL0 | 1);
-                self.put(enc_alu_rrr(AluOp::Add, Size::X, 0, 1, 0));
+                self.emit_word(enc_blr(1));
+                self.emit_word(MRS_TPIDR_EL0 | 1);
+                self.emit_word(enc_alu_rrr(AluOp::Add, Size::X, 0, 1, 0));
             }
             MInst::TlsAddr { target, .. } => {
                 self.reloc(RelocKind::Arm64TlvPage21, target, 0);
-                self.put(enc_adrp(0));
+                self.emit_word(enc_adrp(0));
                 self.reloc(RelocKind::Arm64TlvPageOff12, target, 0);
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 0, 0));
-                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 16, 0, 0));
-                self.put(enc_blr(16));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 0, 0));
+                self.emit_word(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 16, 0, 0));
+                self.emit_word(enc_blr(16));
             }
             MInst::StackAddr { rd, slot, off } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
-                self.sp_addr(h(rd), o);
+                self.emit_sp_offset(h(rd), o);
             }
             MInst::Call { target, info } => {
-                self.last_call = self.pos();
+                self.last_call = self.code_offset();
                 self.line_row(info);
                 self.reloc(RelocKind::Arm64Call26, target, 0);
-                self.put(enc_bl(0));
+                self.emit_word(enc_bl(0));
             }
             MInst::CallInd { rn, info } => {
-                self.last_call = self.pos();
+                self.last_call = self.code_offset();
                 self.line_row(info);
-                self.put(enc_blr(h(rn)))
+                self.emit_word(enc_blr(h(rn)))
             }
             MInst::Invoke { normal, pad, catch, noreturn } => {
                 self.call_sites.push((self.last_call, pad, catch));
                 let t = forward[normal as usize];
-                if noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
+                if noreturn && self.last_call != NONE && self.last_call + 4 == self.code_offset() {
                     // The normal edge is never taken.
-                    self.dead_end = self.pos();
-                    self.dead_ends.push(self.pos());
+                    self.dead_end = self.code_offset();
+                    self.dead_ends.push(self.code_offset());
                 } else if t != next {
                     self.branch(enc_b(0), t, FixKind::B26);
                 }
@@ -6417,10 +6417,10 @@ impl Emitter<'_> {
                     self.branch(enc_b(0), at, FixKind::B26At);
                 } else {
                     if self.epilogue_at == NONE {
-                        self.epilogue_at = self.pos();
+                        self.epilogue_at = self.code_offset();
                     }
                     if self.hot_epilogue_at == NONE && !self.cold {
-                        self.hot_epilogue_at = self.pos();
+                        self.hot_epilogue_at = self.code_offset();
                     }
                     self.epilogue();
                 }
@@ -6428,7 +6428,7 @@ impl Emitter<'_> {
             MInst::TailCall { target, .. } => {
                 self.restore_frame();
                 self.reloc(RelocKind::Arm64Call26, target, 0);
-                self.put(enc_b(0));
+                self.emit_word(enc_b(0));
             }
             MInst::Jump { target } => {
                 let t = forward[target as usize];
@@ -6467,23 +6467,23 @@ impl Emitter<'_> {
                 // case) or signed halfwords, else in bytes as words.
                 let level = self.jt_wide.iter().find(|e| e.0 == start).map_or(0, |e| e.1);
                 let extend = if sz == Size::W { 2 } else { 3 }; // UXTW or LSL
-                self.put(enc_adr(16, 16));
+                self.emit_word(enc_adr(16, 16));
                 match level {
                     0 => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, h(idx), extend, false));
-                        self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
+                        self.emit_word(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, h(idx), extend, false));
+                        self.emit_word(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
                     }
                     1 => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S16X), 17, 16, h(idx), extend, true));
-                        self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
+                        self.emit_word(enc_ldst_reg(ldst_base_load(LoadOp::S16X), 17, 16, h(idx), extend, true));
+                        self.emit_word(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
                     }
                     _ => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), extend, true));
-                        self.put(enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17));
+                        self.emit_word(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), extend, true));
+                        self.emit_word(enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17));
                     }
                 }
-                self.put(enc_br(16));
-                let base = self.pos();
+                self.emit_word(enc_br(16));
+                let base = self.code_offset();
                 for k in start..start + len {
                     let t = forward[jt[k as usize] as usize];
                     let (kind, size) = match level {
@@ -6491,23 +6491,23 @@ impl Emitter<'_> {
                         1 => (FixKind::Jt16 { base, table: start }, 2),
                         _ => (FixKind::Jt32 { base }, 4),
                     };
-                    self.fixups.push(Fixup { at: self.pos(), label: t, kind, src: NONE });
+                    self.fixups.push(Fixup { at: self.code_offset(), label: t, kind, src: NONE });
                     self.code.extend_from_slice(&[0u8; 4][..size]);
                 }
                 while self.code.len() % 4 != 0 {
                     self.code.push(0);
                 }
                 // Nothing falls through a table.
-                self.dead_end = self.pos();
+                self.dead_end = self.code_offset();
             }
             MInst::Trap { code, after_noreturn } => {
                 // Nothing after a call that does not return (as LLVM does
                 // for Rust): one instruction per panic site.
-                if after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
-                    self.dead_end = self.pos();
-                    self.dead_ends.push(self.pos());
+                if after_noreturn && self.last_call != NONE && self.last_call + 4 == self.code_offset() {
+                    self.dead_end = self.code_offset();
+                    self.dead_ends.push(self.code_offset());
                 } else {
-                    self.put(enc_brk(if code >= whizzler_ir::TRAP_BRK_IMM { code } else { 1 }))
+                    self.emit_word(enc_brk(if code >= whizzler_ir::TRAP_BRK_IMM { code } else { 1 }))
                 }
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, dst, src, len)?,
@@ -6521,7 +6521,7 @@ impl Emitter<'_> {
             // Inverted short branch over an unconditional one.
             let inv = kind.invert();
             let w = self.cond_word(inv, 8);
-            self.put(w);
+            self.emit_word(w);
             self.branch(enc_b(0), target, FixKind::B26);
             return;
         }
@@ -6536,19 +6536,19 @@ impl Emitter<'_> {
     fn cond_word(&self, kind: CondBrKind, off: i64) -> u32 {
         match kind {
             CondBrKind::Cond(c) => enc_bcond(c, off),
-            CondBrKind::Zero(r, sz) => enc_cbz(false, sz, hw(r.to_preg()), off),
-            CondBrKind::NotZero(r, sz) => enc_cbz(true, sz, hw(r.to_preg()), off),
-            CondBrKind::TestBit(r, bit, set) => enc_tbz(set, hw(r.to_preg()), bit, off),
+            CondBrKind::Zero(r, sz) => enc_cbz(false, sz, hw_encoding(r.to_preg()), off),
+            CondBrKind::NotZero(r, sz) => enc_cbz(true, sz, hw_encoding(r.to_preg()), off),
+            CondBrKind::TestBit(r, bit, set) => enc_tbz(set, hw_encoding(r.to_preg()), bit, off),
         }
     }
 
     fn reloc(&mut self, kind: RelocKind, target: RelocTarget, addend: i64) {
-        self.relocs.push(Reloc { offset: self.pos(), kind, target, addend });
+        self.relocs.push(Reloc { offset: self.code_offset(), kind, target, addend });
     }
 
     fn mem_inline(&mut self, kind: MemKind, dst: Place, src: Place, len: u32) -> R<()> {
         let base = |p: Place| match p {
-            Place::Reg(r) => (hw(r.to_preg()), 0),
+            Place::Reg(r) => (hw_encoding(r.to_preg()), 0),
             Place::Slot { slot, off } => (31, i64::from(self.slot_off[slot as usize]) + i64::from(off)),
         };
         let dst_place = dst;
@@ -6614,8 +6614,8 @@ impl Emitter<'_> {
                         self.load(lop(lg), 16, src, s)?;
                         self.store(sop(lg), 16, dst, d)?;
                     } else if pair_fits(s, 8) && pair_fits(d, 8) {
-                        self.put(enc_ldp_stp(true, false, 2, 16, 17, src, s as i32));
-                        self.put(enc_ldp_stp(false, false, 2, 16, 17, dst, d as i32));
+                        self.emit_word(enc_ldp_stp(true, false, 2, 16, 17, src, s as i32));
+                        self.emit_word(enc_ldp_stp(false, false, 2, 16, 17, dst, d as i32));
                     } else {
                         // A slot out of reach (its frame holds many spills):
                         // x17 may have to hold its address.
@@ -6628,11 +6628,11 @@ impl Emitter<'_> {
             }
             MemKind::Move => {
                 if len > 16 {
-                    return err("inline memmove longer than 16 bytes");
+                    return internal_err("inline memmove longer than 16 bytes");
                 }
                 if chunks.len() == 1 && chunks[0].1 == 4 {
-                    self.put(enc_ldp_stp(true, false, 2, 16, 17, src, 0));
-                    self.put(enc_ldp_stp(false, false, 2, 16, 17, dst, 0));
+                    self.emit_word(enc_ldp_stp(true, false, 2, 16, 17, src, 0));
+                    self.emit_word(enc_ldp_stp(false, false, 2, 16, 17, dst, 0));
                 } else {
                     let regs = [16u32, 17];
                     for (k, &(o, lg)) in chunks.iter().enumerate() {

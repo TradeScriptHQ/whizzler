@@ -1,6 +1,6 @@
 //! Fold eight reflected CRC feedback steps over a byte to two nibble lookups.
 //! A 16-entry table occupies 64 bytes. The polynomial comes from the IR.
-use crate::{OptLevel, PassCtx, dce, util::make1};
+use crate::{OptLevel, PassCtx, dce, util::make_single_result_inst};
 use whizzler_ir::*;
 
 fn byte_step(f: &Function, args: [Value; 2]) -> Option<(Value, u32)> {
@@ -33,7 +33,7 @@ fn table(decls: &mut ModuleDecls, poly: u32) -> DataId {
 fn replace(f: &mut Function, block: Block, end: Inst, mut state: Value, table: DataId, poly: u32) {
     let mut seq = Vec::new();
     let mut emit = |d, ty| {
-        let (inst, value) = make1(f, d, ty);
+        let (inst, value) = make_single_result_inst(f, d, ty);
         seq.push(inst);
         value
     };

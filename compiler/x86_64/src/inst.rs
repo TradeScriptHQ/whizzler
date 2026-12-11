@@ -46,7 +46,7 @@ impl Sz {
         }
     }
     /// 32-bit operations for everything narrower than 64 bits.
-    pub fn op(bits: u32) -> Sz {
+    pub fn min_op_size(bits: u32) -> Sz {
         if bits > 32 { Sz::Q } else { Sz::L }
     }
 }
@@ -109,7 +109,7 @@ impl Cc {
         }
     }
     #[inline]
-    pub fn enc(self) -> u8 {
+    pub fn encoding(self) -> u8 {
         debug_assert!((self as u8) < 16);
         self as u8
     }
@@ -234,11 +234,11 @@ impl SseOp {
         SseOp((pfx as u32) << 24 | opc)
     }
     #[inline]
-    pub fn pfx(self) -> u8 {
+    pub fn prefix(self) -> u8 {
         (self.0 >> 24) as u8
     }
     #[inline]
-    pub fn opc(self) -> u32 {
+    pub fn opcode(self) -> u32 {
         self.0 & 0xff_ffff
     }
 }
@@ -246,173 +246,173 @@ impl SseOp {
 #[allow(dead_code)]
 pub mod sse {
     use super::SseOp;
-    const fn p(opc: u32) -> SseOp {
+    const fn prefix_66(opc: u32) -> SseOp {
         SseOp::new(0x66, opc)
     }
-    const fn n(opc: u32) -> SseOp {
+    const fn no_prefix(opc: u32) -> SseOp {
         SseOp::new(0, opc)
     }
-    const fn s(opc: u32) -> SseOp {
+    const fn prefix_f3(opc: u32) -> SseOp {
         SseOp::new(0xF3, opc)
     }
-    const fn d(opc: u32) -> SseOp {
+    const fn prefix_f2(opc: u32) -> SseOp {
         SseOp::new(0xF2, opc)
     }
-    pub const ADDSS: SseOp = s(0x0F58);
-    pub const ADDSD: SseOp = d(0x0F58);
-    pub const ADDPS: SseOp = n(0x0F58);
-    pub const ADDPD: SseOp = p(0x0F58);
+    pub const ADDSS: SseOp = prefix_f3(0x0F58);
+    pub const ADDSD: SseOp = prefix_f2(0x0F58);
+    pub const ADDPS: SseOp = no_prefix(0x0F58);
+    pub const ADDPD: SseOp = prefix_66(0x0F58);
     /// SSE3: `[d0 + d1, s0 + s1]`.
-    pub const HADDPD: SseOp = p(0x0F7C);
-    pub const MULSS: SseOp = s(0x0F59);
-    pub const MULSD: SseOp = d(0x0F59);
-    pub const MULPS: SseOp = n(0x0F59);
-    pub const MULPD: SseOp = p(0x0F59);
-    pub const SUBSS: SseOp = s(0x0F5C);
-    pub const SUBSD: SseOp = d(0x0F5C);
-    pub const SUBPS: SseOp = n(0x0F5C);
-    pub const SUBPD: SseOp = p(0x0F5C);
-    pub const MINSS: SseOp = s(0x0F5D);
-    pub const MINSD: SseOp = d(0x0F5D);
-    pub const MINPS: SseOp = n(0x0F5D);
-    pub const MINPD: SseOp = p(0x0F5D);
-    pub const DIVSS: SseOp = s(0x0F5E);
-    pub const DIVSD: SseOp = d(0x0F5E);
-    pub const DIVPS: SseOp = n(0x0F5E);
-    pub const DIVPD: SseOp = p(0x0F5E);
-    pub const MAXSS: SseOp = s(0x0F5F);
-    pub const MAXSD: SseOp = d(0x0F5F);
-    pub const MAXPS: SseOp = n(0x0F5F);
-    pub const MAXPD: SseOp = p(0x0F5F);
-    pub const RCPPS: SseOp = n(0x0F53);
-    pub const RCPSS: SseOp = s(0x0F53);
-    pub const RSQRTPS: SseOp = n(0x0F52);
-    pub const RSQRTSS: SseOp = s(0x0F52);
-    pub const SQRTSS: SseOp = s(0x0F51);
-    pub const SQRTSD: SseOp = d(0x0F51);
-    pub const SQRTPS: SseOp = n(0x0F51);
-    pub const SQRTPD: SseOp = p(0x0F51);
-    pub const CVTSS2SD: SseOp = s(0x0F5A);
-    pub const CVTSD2SS: SseOp = d(0x0F5A);
-    pub const UCOMISS: SseOp = n(0x0F2E);
-    pub const UCOMISD: SseOp = p(0x0F2E);
-    pub const ANDPS: SseOp = n(0x0F54);
-    pub const ANDNPS: SseOp = n(0x0F55);
-    pub const ORPS: SseOp = n(0x0F56);
-    pub const XORPS: SseOp = n(0x0F57);
-    pub const MOVAPS: SseOp = n(0x0F28);
-    pub const MOVUPS: SseOp = n(0x0F10);
-    pub const MOVUPS_ST: SseOp = n(0x0F11);
-    pub const MOVSS: SseOp = s(0x0F10);
-    pub const MOVSS_ST: SseOp = s(0x0F11);
-    pub const MOVSD: SseOp = d(0x0F10);
-    pub const MOVSD_ST: SseOp = d(0x0F11);
-    pub const MOVLHPS: SseOp = n(0x0F16);
-    pub const MOVHLPS: SseOp = n(0x0F12);
-    pub const UNPCKLPS: SseOp = n(0x0F14);
-    pub const UNPCKHPS: SseOp = n(0x0F15);
-    pub const ROUNDPS: SseOp = p(0x0F3A08);
-    pub const ROUNDPD: SseOp = p(0x0F3A09);
-    pub const ROUNDSS: SseOp = p(0x0F3A0A);
-    pub const ROUNDSD: SseOp = p(0x0F3A0B);
-    pub const PCLMULQDQ: SseOp = p(0x0F3A44);
+    pub const HADDPD: SseOp = prefix_66(0x0F7C);
+    pub const MULSS: SseOp = prefix_f3(0x0F59);
+    pub const MULSD: SseOp = prefix_f2(0x0F59);
+    pub const MULPS: SseOp = no_prefix(0x0F59);
+    pub const MULPD: SseOp = prefix_66(0x0F59);
+    pub const SUBSS: SseOp = prefix_f3(0x0F5C);
+    pub const SUBSD: SseOp = prefix_f2(0x0F5C);
+    pub const SUBPS: SseOp = no_prefix(0x0F5C);
+    pub const SUBPD: SseOp = prefix_66(0x0F5C);
+    pub const MINSS: SseOp = prefix_f3(0x0F5D);
+    pub const MINSD: SseOp = prefix_f2(0x0F5D);
+    pub const MINPS: SseOp = no_prefix(0x0F5D);
+    pub const MINPD: SseOp = prefix_66(0x0F5D);
+    pub const DIVSS: SseOp = prefix_f3(0x0F5E);
+    pub const DIVSD: SseOp = prefix_f2(0x0F5E);
+    pub const DIVPS: SseOp = no_prefix(0x0F5E);
+    pub const DIVPD: SseOp = prefix_66(0x0F5E);
+    pub const MAXSS: SseOp = prefix_f3(0x0F5F);
+    pub const MAXSD: SseOp = prefix_f2(0x0F5F);
+    pub const MAXPS: SseOp = no_prefix(0x0F5F);
+    pub const MAXPD: SseOp = prefix_66(0x0F5F);
+    pub const RCPPS: SseOp = no_prefix(0x0F53);
+    pub const RCPSS: SseOp = prefix_f3(0x0F53);
+    pub const RSQRTPS: SseOp = no_prefix(0x0F52);
+    pub const RSQRTSS: SseOp = prefix_f3(0x0F52);
+    pub const SQRTSS: SseOp = prefix_f3(0x0F51);
+    pub const SQRTSD: SseOp = prefix_f2(0x0F51);
+    pub const SQRTPS: SseOp = no_prefix(0x0F51);
+    pub const SQRTPD: SseOp = prefix_66(0x0F51);
+    pub const CVTSS2SD: SseOp = prefix_f3(0x0F5A);
+    pub const CVTSD2SS: SseOp = prefix_f2(0x0F5A);
+    pub const UCOMISS: SseOp = no_prefix(0x0F2E);
+    pub const UCOMISD: SseOp = prefix_66(0x0F2E);
+    pub const ANDPS: SseOp = no_prefix(0x0F54);
+    pub const ANDNPS: SseOp = no_prefix(0x0F55);
+    pub const ORPS: SseOp = no_prefix(0x0F56);
+    pub const XORPS: SseOp = no_prefix(0x0F57);
+    pub const MOVAPS: SseOp = no_prefix(0x0F28);
+    pub const MOVUPS: SseOp = no_prefix(0x0F10);
+    pub const MOVUPS_ST: SseOp = no_prefix(0x0F11);
+    pub const MOVSS: SseOp = prefix_f3(0x0F10);
+    pub const MOVSS_ST: SseOp = prefix_f3(0x0F11);
+    pub const MOVSD: SseOp = prefix_f2(0x0F10);
+    pub const MOVSD_ST: SseOp = prefix_f2(0x0F11);
+    pub const MOVLHPS: SseOp = no_prefix(0x0F16);
+    pub const MOVHLPS: SseOp = no_prefix(0x0F12);
+    pub const UNPCKLPS: SseOp = no_prefix(0x0F14);
+    pub const UNPCKHPS: SseOp = no_prefix(0x0F15);
+    pub const ROUNDPS: SseOp = prefix_66(0x0F3A08);
+    pub const ROUNDPD: SseOp = prefix_66(0x0F3A09);
+    pub const ROUNDSS: SseOp = prefix_66(0x0F3A0A);
+    pub const ROUNDSD: SseOp = prefix_66(0x0F3A0B);
+    pub const PCLMULQDQ: SseOp = prefix_66(0x0F3A44);
     // AES-NI and SHA: reached only behind run-time feature detection, like PCLMULQDQ.
-    pub const AESIMC: SseOp = p(0x0F38DB);
-    pub const AESENC: SseOp = p(0x0F38DC);
-    pub const AESENCLAST: SseOp = p(0x0F38DD);
-    pub const AESDEC: SseOp = p(0x0F38DE);
-    pub const AESDECLAST: SseOp = p(0x0F38DF);
-    pub const AESKEYGENASSIST: SseOp = p(0x0F3ADF);
-    pub const SHA1NEXTE: SseOp = n(0x0F38C8);
-    pub const SHA1MSG1: SseOp = n(0x0F38C9);
-    pub const SHA1MSG2: SseOp = n(0x0F38CA);
-    pub const SHA256MSG1: SseOp = n(0x0F38CC);
-    pub const SHA256MSG2: SseOp = n(0x0F38CD);
-    pub const SHA1RNDS4: SseOp = n(0x0F3ACC);
-    pub const CMPPS: SseOp = n(0x0FC2);
-    pub const CMPPD: SseOp = p(0x0FC2);
-    pub const CMPSS: SseOp = s(0x0FC2);
-    pub const CMPSD: SseOp = d(0x0FC2);
-    pub const SHUFPS: SseOp = n(0x0FC6);
-    pub const SHUFPD: SseOp = p(0x0FC6);
-    pub const CVTDQ2PS: SseOp = n(0x0F5B);
-    pub const CVTTPS2DQ: SseOp = s(0x0F5B);
-    pub const CVTPS2DQ: SseOp = p(0x0F5B);
-    pub const CVTPD2DQ: SseOp = d(0x0FE6);
-    pub const CVTTPD2DQ: SseOp = p(0x0FE6);
-    pub const PXOR: SseOp = p(0x0FEF);
-    pub const PAND: SseOp = p(0x0FDB);
-    pub const PANDN: SseOp = p(0x0FDF);
-    pub const POR: SseOp = p(0x0FEB);
-    pub const PADDB: SseOp = p(0x0FFC);
-    pub const PADDW: SseOp = p(0x0FFD);
-    pub const PADDD: SseOp = p(0x0FFE);
-    pub const PADDQ: SseOp = p(0x0FD4);
-    pub const PSUBB: SseOp = p(0x0FF8);
-    pub const PSUBW: SseOp = p(0x0FF9);
-    pub const PSUBD: SseOp = p(0x0FFA);
-    pub const PSUBQ: SseOp = p(0x0FFB);
-    pub const PMULLW: SseOp = p(0x0FD5);
-    pub const PMULLD: SseOp = p(0x0F3840);
-    pub const PMULUDQ: SseOp = p(0x0FF4);
-    pub const PCMPEQB: SseOp = p(0x0F74);
-    pub const PCMPEQW: SseOp = p(0x0F75);
-    pub const PCMPEQD: SseOp = p(0x0F76);
-    pub const PCMPEQQ: SseOp = p(0x0F3829);
-    pub const PCMPGTB: SseOp = p(0x0F64);
-    pub const PCMPGTW: SseOp = p(0x0F65);
-    pub const PCMPGTD: SseOp = p(0x0F66);
-    pub const PCMPGTQ: SseOp = p(0x0F3837);
-    pub const PMINUB: SseOp = p(0x0FDA);
-    pub const PMAXUB: SseOp = p(0x0FDE);
-    pub const PMINSW: SseOp = p(0x0FEA);
-    pub const PMAXSW: SseOp = p(0x0FEE);
-    pub const PMINSB: SseOp = p(0x0F3838);
-    pub const PMINSD: SseOp = p(0x0F3839);
-    pub const PMINUW: SseOp = p(0x0F383A);
-    pub const PMINUD: SseOp = p(0x0F383B);
-    pub const PMAXSB: SseOp = p(0x0F383C);
-    pub const PMAXSD: SseOp = p(0x0F383D);
-    pub const PMAXUW: SseOp = p(0x0F383E);
-    pub const PMAXUD: SseOp = p(0x0F383F);
-    pub const PMULHW: SseOp = p(0x0FE5);
-    pub const PMULHUW: SseOp = p(0x0FE4);
-    pub const PSHUFB: SseOp = p(0x0F3800);
-    pub const PSHUFD: SseOp = p(0x0F70);
-    pub const PSHUFLW: SseOp = d(0x0F70);
-    pub const PSHUFHW: SseOp = s(0x0F70);
-    pub const PUNPCKLBW: SseOp = p(0x0F60);
-    pub const PUNPCKLWD: SseOp = p(0x0F61);
-    pub const PUNPCKLDQ: SseOp = p(0x0F62);
-    pub const PUNPCKLQDQ: SseOp = p(0x0F6C);
-    pub const PUNPCKHBW: SseOp = p(0x0F68);
-    pub const PUNPCKHWD: SseOp = p(0x0F69);
-    pub const PUNPCKHDQ: SseOp = p(0x0F6A);
-    pub const PUNPCKHQDQ: SseOp = p(0x0F6D);
-    pub const PSADBW: SseOp = p(0x0FF6);
-    pub const PALIGNR: SseOp = p(0x0F3A0F);
+    pub const AESIMC: SseOp = prefix_66(0x0F38DB);
+    pub const AESENC: SseOp = prefix_66(0x0F38DC);
+    pub const AESENCLAST: SseOp = prefix_66(0x0F38DD);
+    pub const AESDEC: SseOp = prefix_66(0x0F38DE);
+    pub const AESDECLAST: SseOp = prefix_66(0x0F38DF);
+    pub const AESKEYGENASSIST: SseOp = prefix_66(0x0F3ADF);
+    pub const SHA1NEXTE: SseOp = no_prefix(0x0F38C8);
+    pub const SHA1MSG1: SseOp = no_prefix(0x0F38C9);
+    pub const SHA1MSG2: SseOp = no_prefix(0x0F38CA);
+    pub const SHA256MSG1: SseOp = no_prefix(0x0F38CC);
+    pub const SHA256MSG2: SseOp = no_prefix(0x0F38CD);
+    pub const SHA1RNDS4: SseOp = no_prefix(0x0F3ACC);
+    pub const CMPPS: SseOp = no_prefix(0x0FC2);
+    pub const CMPPD: SseOp = prefix_66(0x0FC2);
+    pub const CMPSS: SseOp = prefix_f3(0x0FC2);
+    pub const CMPSD: SseOp = prefix_f2(0x0FC2);
+    pub const SHUFPS: SseOp = no_prefix(0x0FC6);
+    pub const SHUFPD: SseOp = prefix_66(0x0FC6);
+    pub const CVTDQ2PS: SseOp = no_prefix(0x0F5B);
+    pub const CVTTPS2DQ: SseOp = prefix_f3(0x0F5B);
+    pub const CVTPS2DQ: SseOp = prefix_66(0x0F5B);
+    pub const CVTPD2DQ: SseOp = prefix_f2(0x0FE6);
+    pub const CVTTPD2DQ: SseOp = prefix_66(0x0FE6);
+    pub const PXOR: SseOp = prefix_66(0x0FEF);
+    pub const PAND: SseOp = prefix_66(0x0FDB);
+    pub const PANDN: SseOp = prefix_66(0x0FDF);
+    pub const POR: SseOp = prefix_66(0x0FEB);
+    pub const PADDB: SseOp = prefix_66(0x0FFC);
+    pub const PADDW: SseOp = prefix_66(0x0FFD);
+    pub const PADDD: SseOp = prefix_66(0x0FFE);
+    pub const PADDQ: SseOp = prefix_66(0x0FD4);
+    pub const PSUBB: SseOp = prefix_66(0x0FF8);
+    pub const PSUBW: SseOp = prefix_66(0x0FF9);
+    pub const PSUBD: SseOp = prefix_66(0x0FFA);
+    pub const PSUBQ: SseOp = prefix_66(0x0FFB);
+    pub const PMULLW: SseOp = prefix_66(0x0FD5);
+    pub const PMULLD: SseOp = prefix_66(0x0F3840);
+    pub const PMULUDQ: SseOp = prefix_66(0x0FF4);
+    pub const PCMPEQB: SseOp = prefix_66(0x0F74);
+    pub const PCMPEQW: SseOp = prefix_66(0x0F75);
+    pub const PCMPEQD: SseOp = prefix_66(0x0F76);
+    pub const PCMPEQQ: SseOp = prefix_66(0x0F3829);
+    pub const PCMPGTB: SseOp = prefix_66(0x0F64);
+    pub const PCMPGTW: SseOp = prefix_66(0x0F65);
+    pub const PCMPGTD: SseOp = prefix_66(0x0F66);
+    pub const PCMPGTQ: SseOp = prefix_66(0x0F3837);
+    pub const PMINUB: SseOp = prefix_66(0x0FDA);
+    pub const PMAXUB: SseOp = prefix_66(0x0FDE);
+    pub const PMINSW: SseOp = prefix_66(0x0FEA);
+    pub const PMAXSW: SseOp = prefix_66(0x0FEE);
+    pub const PMINSB: SseOp = prefix_66(0x0F3838);
+    pub const PMINSD: SseOp = prefix_66(0x0F3839);
+    pub const PMINUW: SseOp = prefix_66(0x0F383A);
+    pub const PMINUD: SseOp = prefix_66(0x0F383B);
+    pub const PMAXSB: SseOp = prefix_66(0x0F383C);
+    pub const PMAXSD: SseOp = prefix_66(0x0F383D);
+    pub const PMAXUW: SseOp = prefix_66(0x0F383E);
+    pub const PMAXUD: SseOp = prefix_66(0x0F383F);
+    pub const PMULHW: SseOp = prefix_66(0x0FE5);
+    pub const PMULHUW: SseOp = prefix_66(0x0FE4);
+    pub const PSHUFB: SseOp = prefix_66(0x0F3800);
+    pub const PSHUFD: SseOp = prefix_66(0x0F70);
+    pub const PSHUFLW: SseOp = prefix_f2(0x0F70);
+    pub const PSHUFHW: SseOp = prefix_f3(0x0F70);
+    pub const PUNPCKLBW: SseOp = prefix_66(0x0F60);
+    pub const PUNPCKLWD: SseOp = prefix_66(0x0F61);
+    pub const PUNPCKLDQ: SseOp = prefix_66(0x0F62);
+    pub const PUNPCKLQDQ: SseOp = prefix_66(0x0F6C);
+    pub const PUNPCKHBW: SseOp = prefix_66(0x0F68);
+    pub const PUNPCKHWD: SseOp = prefix_66(0x0F69);
+    pub const PUNPCKHDQ: SseOp = prefix_66(0x0F6A);
+    pub const PUNPCKHQDQ: SseOp = prefix_66(0x0F6D);
+    pub const PSADBW: SseOp = prefix_66(0x0FF6);
+    pub const PALIGNR: SseOp = prefix_66(0x0F3A0F);
     /// Shift-by-immediate groups: `/n` goes in the ModRM reg field.
-    pub const PSLLW: SseOp = p(0x0FF1);
-    pub const PSLLD: SseOp = p(0x0FF2);
-    pub const PSLLQ: SseOp = p(0x0FF3);
-    pub const PSRLW: SseOp = p(0x0FD1);
-    pub const PSRLD: SseOp = p(0x0FD2);
-    pub const PSRLQ: SseOp = p(0x0FD3);
-    pub const PSRAW: SseOp = p(0x0FE1);
-    pub const PSRAD: SseOp = p(0x0FE2);
-    pub const PSHIFTW: SseOp = p(0x0F71);
-    pub const PSHIFTD: SseOp = p(0x0F72);
-    pub const PSHIFTQ: SseOp = p(0x0F73);
-    pub const PINSRB: SseOp = p(0x0F3A20);
-    pub const PINSRW: SseOp = p(0x0FC4);
-    pub const PINSRD: SseOp = p(0x0F3A22);
-    pub const PEXTRB: SseOp = p(0x0F3A14);
-    pub const PEXTRW: SseOp = p(0x0F3A15);
-    pub const PEXTRD: SseOp = p(0x0F3A16);
-    pub const INSERTPS: SseOp = p(0x0F3A21);
-    pub const MOVMSKPS: SseOp = n(0x0F50);
-    pub const MOVMSKPD: SseOp = p(0x0F50);
-    pub const PMOVMSKB: SseOp = p(0x0FD7);
+    pub const PSLLW: SseOp = prefix_66(0x0FF1);
+    pub const PSLLD: SseOp = prefix_66(0x0FF2);
+    pub const PSLLQ: SseOp = prefix_66(0x0FF3);
+    pub const PSRLW: SseOp = prefix_66(0x0FD1);
+    pub const PSRLD: SseOp = prefix_66(0x0FD2);
+    pub const PSRLQ: SseOp = prefix_66(0x0FD3);
+    pub const PSRAW: SseOp = prefix_66(0x0FE1);
+    pub const PSRAD: SseOp = prefix_66(0x0FE2);
+    pub const PSHIFTW: SseOp = prefix_66(0x0F71);
+    pub const PSHIFTD: SseOp = prefix_66(0x0F72);
+    pub const PSHIFTQ: SseOp = prefix_66(0x0F73);
+    pub const PINSRB: SseOp = prefix_66(0x0F3A20);
+    pub const PINSRW: SseOp = prefix_66(0x0FC4);
+    pub const PINSRD: SseOp = prefix_66(0x0F3A22);
+    pub const PEXTRB: SseOp = prefix_66(0x0F3A14);
+    pub const PEXTRW: SseOp = prefix_66(0x0F3A15);
+    pub const PEXTRD: SseOp = prefix_66(0x0F3A16);
+    pub const INSERTPS: SseOp = prefix_66(0x0F3A21);
+    pub const MOVMSKPS: SseOp = no_prefix(0x0F50);
+    pub const MOVMSKPD: SseOp = prefix_66(0x0F50);
+    pub const PMOVMSKB: SseOp = prefix_66(0x0FD7);
 }
 
 /// Atomic read-modify-write ops implemented with a `cmpxchg` loop.
@@ -631,7 +631,7 @@ impl MInst {
     pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
         use OperandKind::*;
         let mut v = |r: &mut Reg, k: OperandKind| {
-            if r.is_virtual() || is_ra_preg(r.to_preg()) {
+            if r.is_virtual() || is_allocatable_preg(r.to_preg()) {
                 f(r, k)
             }
         };
@@ -705,13 +705,13 @@ impl MInst {
             MInst::Shift { rd, rn, .. } => {
                 v(rd, Def);
                 v(rn, Use);
-                v(&mut rr(RCX), Use)
+                v(&mut preg_to_reg(RCX), Use)
             }
             MInst::DoubleShift { rd, rn, rm, amt, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use);
-                if amt.is_none() { v(&mut rr(RCX), Use); }
+                if amt.is_none() { v(&mut preg_to_reg(RCX), Use); }
             }
             MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
@@ -722,21 +722,21 @@ impl MInst {
                 amode(mem, &mut v)
             }
             MInst::Cqo { .. } => {
-                v(&mut rr(RAX), Use);
-                v(&mut rr(RDX), Def)
+                v(&mut preg_to_reg(RAX), Use);
+                v(&mut preg_to_reg(RDX), Def)
             }
             MInst::Div { rm, .. } => {
-                v(&mut rr(RAX), Use);
-                v(&mut rr(RDX), Use);
+                v(&mut preg_to_reg(RAX), Use);
+                v(&mut preg_to_reg(RDX), Use);
                 v(rm, Use);
-                v(&mut rr(RAX), Def);
-                v(&mut rr(RDX), Def)
+                v(&mut preg_to_reg(RAX), Def);
+                v(&mut preg_to_reg(RDX), Def)
             }
             MInst::Mul1 { rm, .. } => {
-                v(&mut rr(RAX), Use);
+                v(&mut preg_to_reg(RAX), Use);
                 v(rm, Use);
-                v(&mut rr(RAX), Def);
-                v(&mut rr(RDX), Def)
+                v(&mut preg_to_reg(RAX), Def);
+                v(&mut preg_to_reg(RDX), Def)
             }
             MInst::FCopysign { rd, rn, rm, .. } | MInst::FMinMax { rd, rn, rm, .. } => {
                 v(rd, EarlyDef);
@@ -748,10 +748,10 @@ impl MInst {
                 v(rn, Use)
             }
             MInst::LockCmpxchg { mem, rnew, .. } => {
-                v(&mut rr(RAX), Use);
+                v(&mut preg_to_reg(RAX), Use);
                 amode(mem, &mut v);
                 v(rnew, Use);
-                v(&mut rr(RAX), Def)
+                v(&mut preg_to_reg(RAX), Def)
             }
             MInst::LockXadd { rd, rs, mem, .. } | MInst::Xchg { rd, rs, mem, .. } => {
                 v(rd, Def);
@@ -759,7 +759,7 @@ impl MInst {
                 amode(mem, &mut v)
             }
             MInst::AtomicRmwLoop { mem, rs, .. } => {
-                v(&mut rr(RAX), EarlyDef);
+                v(&mut preg_to_reg(RAX), EarlyDef);
                 amode(mem, &mut v);
                 v(rs, Use)
             }

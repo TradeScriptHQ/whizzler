@@ -32,7 +32,7 @@ pub struct AsmDesc {
     pub stack: bool,
 }
 
-fn typed(t: u8) -> Option<Type> {
+fn parse_type_tag(t: u8) -> Option<Type> {
     Some(match t {
         b'l' => Type::I32,
         b'q' => Type::I64,
@@ -43,7 +43,7 @@ fn typed(t: u8) -> Option<Type> {
     })
 }
 
-fn preg(vector: bool, n: &str) -> Option<PReg> {
+fn parse_preg(vector: bool, n: &str) -> Option<PReg> {
     let n: u8 = n.parse().ok().filter(|n| *n < 16)?;
     Some(if vector { xmm(n) } else { PReg(n) })
 }
@@ -53,7 +53,7 @@ fn value_reg(p: PReg) -> bool {
     p != RSP && p != RBP && p != R11 && p != XMM15
 }
 
-fn int(s: &str) -> Option<i64> {
+fn parse_signed_int(s: &str) -> Option<i64> {
     match s.strip_prefix('m') {
         Some(n) => n.parse::<i64>().ok().map(|n| -n),
         None => s.parse().ok(),
@@ -76,8 +76,8 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
         let (head, rest) = tok.split_at_checked(1)?;
         match head {
             "i" | "o" => {
-                let ty = typed(*rest.as_bytes().first()?)?;
-                let p = preg(ty.is_float() || ty == Type::V128, &rest[1..]).filter(|p| value_reg(*p))?;
+                let ty = parse_type_tag(*rest.as_bytes().first()?)?;
+                let p = parse_preg(ty.is_float() || ty == Type::V128, &rest[1..]).filter(|p| value_reg(*p))?;
                 if head == "i" {
                     d.args.push(AsmArg::Reg(ty, p));
                 } else {
@@ -91,7 +91,7 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                     b'x' => true,
                     _ => return None,
                 };
-                let p = preg(vector, &rest[1..]).filter(|p| *p != RSP && *p != RBP)?;
+                let p = parse_preg(vector, &rest[1..]).filter(|p| *p != RSP && *p != RBP)?;
                 d.clobbers.insert(p);
             }
             "r" => {
@@ -104,7 +104,7 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                     _ => return None,
                 };
                 let (arg, addend) = rest[k + 1..].split_once('a')?;
-                d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: int(addend)? });
+                d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: parse_signed_int(addend)? });
             }
             "t" if rest.is_empty() => d.stack = true,
             _ => return None,

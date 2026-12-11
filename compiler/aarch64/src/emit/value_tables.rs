@@ -181,12 +181,12 @@ fn read_arm(ec: &EmitCtx, sites: &Sites, at: u32, frameless: bool) -> Option<Arm
         && sites.metadata.binary_search(&at).is_err()
     {
         // A vector register's number is free for any use of its own.
-        if load & 1 << 26 == 0 && !is_ra_preg(PReg((w & 31) as u8)) { return None; }
+        if load & 1 << 26 == 0 && !is_allocatable_preg(PReg((w & 31) as u8)) { return None; }
         let (end, exit, branch) = read_exit(ec, sites, at + 4, frameless)?;
         return Some(Arm { end, value: off as u64, dest: w & 31, load, exit, branch, literal: None });
     }
     let dest = w & 31;
-    if !is_ra_preg(PReg(dest as u8)) { return None; }
+    if !is_allocatable_preg(PReg(dest as u8)) { return None; }
     let literal = sites.literals.get(&at).copied().filter(|_| w & 0xbf00_0000 == 0x1800_0000);
     let mut value = if let Some(k) = literal {
         let mask = if w >> 30 == 0 { u32::MAX as u64 } else { u64::MAX };

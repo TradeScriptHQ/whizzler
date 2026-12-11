@@ -89,7 +89,7 @@ pub(crate) fn compare_under_relation(known: IntCC, query: IntCC) -> Option<bool>
     decide_order(orders_in_domain(known, query.is_signed()), query)
 }
 
-fn less_cc(signed: bool, strict: bool) -> IntCC {
+fn less_than_cc(signed: bool, strict: bool) -> IntCC {
     match (signed, strict) {
         (false, false) => IntCC::Ule,
         (false, true) => IntCC::Ult,
@@ -360,7 +360,7 @@ impl State<'_> {
             // Upper bound of x valid in the queried range, if any.
             let bound: Option<u128> = match (iconst_of(f, y), fact_signed, signed) {
                 // x <=u c (unsigned fact, constant).
-                (Some((_, c)), _, true) if cc == IntCC::Eq => Some(sext(ty, c).max(0) as u128),
+                (Some((_, c)), _, true) if cc == IntCC::Eq => Some(sign_extend(ty, c).max(0) as u128),
                 (Some((_, c)), false, _) => {
                     let b = if strict { c.checked_sub(1) } else { Some(c) };
                     // For a signed query x is in [0, b] only if b <= smax.
@@ -368,7 +368,7 @@ impl State<'_> {
                 }
                 // x <=s c (signed fact, constant): no unsigned bound (x may be negative).
                 (Some((_, c)), true, true) => {
-                    let cs = sext(ty, c);
+                    let cs = sign_extend(ty, c);
                     let b = if strict { cs.saturating_sub(1) } else { cs };
                     Some(if b < 0 { 0 } else { b as u128 })
                 }
@@ -694,7 +694,7 @@ impl State<'_> {
     }
 
     fn proves_order(&self, f: &Function, signed: bool, strict: bool, x: Value, y: Value, cur: Block) -> bool {
-        let cc = less_cc(signed, strict);
+        let cc = less_than_cc(signed, strict);
         let (x, y) = comparison_sources(f, cc, x, y);
         self.query_base(f, cc, x, y, cur)
             .unwrap_or_else(|| self.proves_transitive_order(f, signed, strict, x, y, cur))
@@ -714,7 +714,7 @@ impl State<'_> {
                 return false;
             }
             let strict = strict && !strict_order(known);
-            self.query_base(f, less_cc(signed, strict), mid, y, cur) == Some(true)
+            self.query_base(f, less_than_cc(signed, strict), mid, y, cur) == Some(true)
         }))
     }
 
@@ -816,7 +816,7 @@ impl State<'_> {
         // covers the entire range of the index.
         if self.const_rel.contains_key(&y) {
             let max = crate::instcombine::umax_upto(f, x, 0, 2);
-            if self.query_constant(f, less_cc(false, strict).swap(), y, max, cur) == Some(true) {
+            if self.query_constant(f, less_than_cc(false, strict).swap(), y, max, cur) == Some(true) {
                 return true;
             }
         }
@@ -1055,7 +1055,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         return removed || c;
     }
     let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let (cfg, dt) = (&ana.cfg, ana.dom_tree());
     let Some(&entry) = dt.rpo.first() else { return removed };
     let nblocks = f.blocks.len();
     // The tables of the previous function on this thread, empty, so that
@@ -1707,15 +1707,15 @@ fn merge_loads(
             let addr = match m.loc.base {
                 Base::Val(v) => v,
                 Base::Slot(slot) => {
-                    let ptr_ty = f.ptr_ty();
-                    let (i, v) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
+                    let ptr_ty = f.pointer_type();
+                    let (i, v) = make_single_result_inst(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                     let insts = &mut f.blocks[p.index()].insts;
                     insts.insert(insts.len() - 1, i);
                     v
                 }
                 _ => unreachable!(),
             };
-            let (li, lv) = make1(f, InstData::Load { ty, flags, addr, offset: m.loc.off as i32 }, ty);
+            let (li, lv) = make_single_result_inst(f, InstData::Load { ty, flags, addr, offset: m.loc.off as i32 }, ty);
             let insts = &mut f.blocks[p.index()].insts;
             insts.insert(insts.len() - 1, li);
             vals[k] = Some(lv);
@@ -1846,7 +1846,7 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &whizzle
                 continue;
             }
             let Base::Val(addr) = l.base else { unreachable!() };
-            let (li, lv) = make1(f, InstData::Load { ty, flags, addr, offset: l.off as i32 }, ty);
+            let (li, lv) = make_single_result_inst(f, InstData::Load { ty, flags, addr, offset: l.off as i32 }, ty);
             let insts = &mut f.blocks[pm.block.index()].insts;
             insts.insert(insts.len() - 1, li);
             vals[k] = Some(lv);
@@ -2651,7 +2651,7 @@ fn process_block(
                 && let InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Sadd), args: [x, y] } = d
             {
                 let flag = f.result(inst, 1);
-                let k = iconst_of(f, y).map(|(t, k)| (k, sext(t, k)));
+                let k = iconst_of(f, y).map(|(t, k)| (k, sign_extend(t, k)));
                 if let Some((k, ks)) = k {
                     let signed = op == OverflowOp::Sadd;
                     if (k != 0 && (!signed || ks > 0)) && st.add_no_overflow(f, x, k, signed, b) {
@@ -2678,7 +2678,7 @@ fn process_block(
                                     f.replace_uses(sum, pr);
                                 }
                                 _ => {
-                                    let (ai, av) = make1(f, key, f.value_type(sum));
+                                    let (ai, av) = make_single_result_inst(f, key, f.value_type(sum));
                                     f.replace_uses(sum, av);
                                     st.pure.insert(pk, (ai, b));
                                     out.push(ai);
@@ -2901,7 +2901,7 @@ fn process_block(
                     }
                     if vt.bits() == ty.bits() && vt.is_float() != ty.is_float() {
                         ensure_out!(idx);
-                        let (bi, bv) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
+                        let (bi, bv) = make_single_result_inst(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
                         out.push(bi);
                         f.replace_uses(r, bv);
                         *alias_bloom |= 1u64 << (r.0 & 63);
@@ -3033,7 +3033,7 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
         let vt = f.value_type(v);
         let mut x = v;
         let emit = |f: &mut Function, out: &mut SmallVec<[Inst; 8]>, d: InstData, ty: Type| {
-            let (i, r) = make1(f, d, ty);
+            let (i, r) = make_single_result_inst(f, d, ty);
             out.push(i);
             r
         };
@@ -3081,12 +3081,12 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
             return None;
         }
         let shape = VecShape::I64x2;
-        let (splat, first) = make1(f, InstData::Splat { shape, arg: lo }, Type::V128);
+        let (splat, first) = make_single_result_inst(f, InstData::Splat { shape, arg: lo }, Type::V128);
         out.push(splat);
         if lo == hi {
             return Some(first);
         }
-        let (i, v) = make1(f, InstData::InsertLane { shape, lane: 1, args: [first, hi] }, Type::V128);
+        let (i, v) = make_single_result_inst(f, InstData::InsertLane { shape, lane: 1, args: [first, hi] }, Type::V128);
         out.push(i);
         return Some(v);
     }
@@ -3099,7 +3099,7 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
             && (l.off.wrapping_sub(m.loc.off) as u64).is_multiple_of(l.size)
     })?;
     let lane = (l.off.wrapping_sub(m.loc.off) as u64 / l.size) as u8;
-    let (i, v) = make1(f, InstData::ExtractLane { shape, lane, arg: m.val }, ty);
+    let (i, v) = make_single_result_inst(f, InstData::ExtractLane { shape, lane, arg: m.val }, ty);
     out.push(i);
     Some(v)
 }

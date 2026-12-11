@@ -50,7 +50,7 @@ impl Pointer {
                     fx.bcx.iadd_imm(a, self.offset)
                 }
             }
-            PointerBase::Dangling(align) => fx.bcx.iconst(fx.ptr_ty(), align.bytes() as i64 + self.offset),
+            PointerBase::Dangling(align) => fx.bcx.iconst(fx.pointer_type(), align.bytes() as i64 + self.offset),
         }
     }
 
@@ -77,14 +77,14 @@ impl Pointer {
                 Pointer { base: PointerBase::Addr(a), offset: self.offset }
             }
             PointerBase::Dangling(align) => {
-                let a = fx.bcx.iconst(fx.ptr_ty(), align.bytes() as i64);
+                let a = fx.bcx.iconst(fx.pointer_type(), align.bytes() as i64);
                 let a = fx.bcx.iadd(a, extra);
                 Pointer { base: PointerBase::Addr(a), offset: self.offset }
             }
         }
     }
 
-    fn addr_and_off(self, fx: &mut FunctionCx<'_, '_, '_>) -> (Value, i32, MemFlags) {
+    fn resolve_address_and_offset(self, fx: &mut FunctionCx<'_, '_, '_>) -> (Value, i32, MemFlags) {
         match self.base {
             PointerBase::Addr(v) => match i32::try_from(self.offset) {
                 Ok(o) => (v, o, MemFlags::NOTRAP),
@@ -102,12 +102,12 @@ impl Pointer {
     }
 
     pub fn load(self, fx: &mut FunctionCx<'_, '_, '_>, ty: Type, flags: MemFlags) -> Value {
-        let (a, o, f) = self.addr_and_off(fx);
+        let (a, o, f) = self.resolve_address_and_offset(fx);
         fx.bcx.load(ty, f.with(flags), a, o)
     }
 
     pub fn store(self, fx: &mut FunctionCx<'_, '_, '_>, v: Value, flags: MemFlags) {
-        let (a, o, f) = self.addr_and_off(fx);
+        let (a, o, f) = self.resolve_address_and_offset(fx);
         fx.bcx.store(f.with(flags), v, a, o)
     }
 }
@@ -191,7 +191,7 @@ impl<'tcx> CValue<'tcx> {
             CValueInner::Ref(ptr, None) => {
                 match layout.backend_repr {
                     BackendRepr::Scalar(s) => {
-                        let ty = fx.scalar_ty(s);
+                        let ty = fx.scalar_type(s);
                         let fl = fx.scalar_load_flags(s);
                         let v = ptr.load(fx, ty, fl);
                         fx.mark_nonnull(v, s)
@@ -200,11 +200,11 @@ impl<'tcx> CValue<'tcx> {
                         let ty = crate::simd::simd_abi_type(fx.tcx, layout);
                         ptr.load(fx, ty, MemFlags::default())
                     }
-                    _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
+                    _ => codegen_ice(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
                 }
             }
-            CValueInner::Ref(_, Some(_)) => bug(format_args!("load_scalar of unsized value")),
-            CValueInner::ScalarPair(..) => bug(format_args!("load_scalar of a pair ({:?})", layout.ty)),
+            CValueInner::Ref(_, Some(_)) => codegen_ice(format_args!("load_scalar of unsized value")),
+            CValueInner::ScalarPair(..) => codegen_ice(format_args!("load_scalar of a pair ({:?})", layout.ty)),
         }
     }
 
@@ -215,15 +215,15 @@ impl<'tcx> CValue<'tcx> {
             CValueInner::ScalarPair(a, b) => (a, b),
             CValueInner::Ref(ptr, None) => {
                 let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr else {
-                    bug(format_args!("load_scalar_pair on non-pair layout {:?}", layout.ty))
+                    codegen_ice(format_args!("load_scalar_pair on non-pair layout {:?}", layout.ty))
                 };
-                let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+                let (ta, tb) = (fx.scalar_type(a), fx.scalar_type(b));
                 let (fa, fb) = (fx.scalar_load_flags(a), fx.scalar_load_flags(b));
                 let va = ptr.load(fx, ta, fa);
                 let vb = ptr.offset_i64(fx, b_offset.bytes() as i64).load(fx, tb, fb);
                 (fx.mark_nonnull(va, a), fx.mark_nonnull(vb, b))
             }
-            _ => bug(format_args!("load_scalar_pair on {:?}", layout.ty)),
+            _ => codegen_ice(format_args!("load_scalar_pair on {:?}", layout.ty)),
         }
     }
 
@@ -262,7 +262,7 @@ impl<'tcx> CValue<'tcx> {
                 let (fptr, fl) = codegen_field(fx, ptr, None, layout, field);
                 CValue::by_ref(fptr, fl)
             }
-            CValueInner::Ref(_, Some(_)) => bug(format_args!("value_field of unsized by-ref value")),
+            CValueInner::Ref(_, Some(_)) => codegen_ice(format_args!("value_field of unsized by-ref value")),
         }
     }
 
@@ -306,17 +306,17 @@ impl<'tcx> CPlace<'tcx> {
     }
 
     pub fn new_var(fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> Self {
-        let BackendRepr::Scalar(s) = layout.backend_repr else { bug(format_args!("new_var on non-scalar")) };
-        let ty = fx.scalar_ty(s);
+        let BackendRepr::Scalar(s) = layout.backend_repr else { codegen_ice(format_args!("new_var on non-scalar")) };
+        let ty = fx.scalar_type(s);
         let var = fx.bcx.declare_var(ty);
         CPlace { inner: CPlaceInner::Var(var), layout }
     }
 
     pub fn new_var_pair(fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> Self {
         let BackendRepr::ScalarPair { a, b, .. } = layout.backend_repr else {
-            bug(format_args!("new_var_pair on non-pair"))
+            codegen_ice(format_args!("new_var_pair on non-pair"))
         };
-        let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+        let (ta, tb) = (fx.scalar_type(a), fx.scalar_type(b));
         let va = fx.bcx.declare_var(ta);
         let vb = fx.bcx.declare_var(tb);
         CPlace { inner: CPlaceInner::VarPair(va, vb), layout }
@@ -355,7 +355,7 @@ impl<'tcx> CPlace<'tcx> {
     pub fn to_ptr(self) -> Pointer {
         match self.inner {
             CPlaceInner::Addr(ptr, None) => ptr,
-            _ => bug(format_args!("expected sized memory place, found {:?}", self.inner)),
+            _ => codegen_ice(format_args!("expected sized memory place, found {:?}", self.inner)),
         }
     }
 
@@ -363,7 +363,7 @@ impl<'tcx> CPlace<'tcx> {
     pub fn to_ptr_unsized(self) -> (Pointer, Value) {
         match self.inner {
             CPlaceInner::Addr(ptr, Some(m)) => (ptr, m),
-            _ => bug(format_args!("expected unsized place")),
+            _ => codegen_ice(format_args!("expected unsized place")),
         }
     }
 
@@ -389,7 +389,7 @@ impl<'tcx> CPlace<'tcx> {
     fn write_cvalue_maybe_transmute(self, fx: &mut FunctionCx<'_, '_, 'tcx>, from: CValue<'tcx>) {
         let dst_layout = self.layout;
         if dst_layout.size != from.1.size {
-            bug(format_args!("write_cvalue size mismatch: {:?} <- {:?}", dst_layout.ty, from.1.ty));
+            codegen_ice(format_args!("write_cvalue size mismatch: {:?} <- {:?}", dst_layout.ty, from.1.ty));
         }
         match self.inner {
             CPlaceInner::Var(var) => {
@@ -420,7 +420,7 @@ impl<'tcx> CPlace<'tcx> {
                 fx.bcx.def_var(va, a);
                 fx.bcx.def_var(vb, b);
             }
-            CPlaceInner::Addr(_, Some(_)) => bug(format_args!("can't write to unsized place")),
+            CPlaceInner::Addr(_, Some(_)) => codegen_ice(format_args!("can't write to unsized place")),
             CPlaceInner::Addr(to_ptr, None) => {
                 if dst_layout.size == Size::ZERO {
                     return;
@@ -432,7 +432,7 @@ impl<'tcx> CPlace<'tcx> {
                             BackendRepr::ScalarPair { b_offset, .. } => b_offset,
                             _ => match dst_layout.backend_repr {
                                 BackendRepr::ScalarPair { b_offset, .. } => b_offset,
-                                _ => bug(format_args!("pair value without pair layout")),
+                                _ => codegen_ice(format_args!("pair value without pair layout")),
                             },
                         };
                         to_ptr.store(fx, a, MemFlags::default());
@@ -463,7 +463,7 @@ impl<'tcx> CPlace<'tcx> {
                         let align = dst_layout.align.bytes().min(from.1.align.bytes());
                         fx.emit_memcpy(to_ptr, from_ptr, dst_layout.size.bytes(), align);
                     }
-                    CValueInner::Ref(_, Some(_)) => bug(format_args!("write of unsized by-ref value")),
+                    CValueInner::Ref(_, Some(_)) => codegen_ice(format_args!("write of unsized by-ref value")),
                 }
             }
         }
@@ -479,7 +479,7 @@ impl<'tcx> CPlace<'tcx> {
                 }
                 match fx.scalar_projection(layout, fl, layout.fields.offset(field.index())) {
                     Some(0) => CPlace { inner: CPlaceInner::Var(var), layout: fl },
-                    _ => bug(format_args!("invalid field projection of SSA var {:?}.{:?}", layout.ty, field)),
+                    _ => codegen_ice(format_args!("invalid field projection of SSA var {:?}.{:?}", layout.ty, field)),
                 }
             }
             CPlaceInner::VarPair(a, b) => {
@@ -491,7 +491,7 @@ impl<'tcx> CPlace<'tcx> {
                     Some(0) => CPlace { inner: CPlaceInner::Var(a), layout: fl },
                     Some(1) => CPlace { inner: CPlaceInner::Var(b), layout: fl },
                     Some(2) => CPlace { inner: self.inner, layout: fl },
-                    _ => bug(format_args!("invalid field projection of SSA pair {:?}.{:?}", layout.ty, field)),
+                    _ => codegen_ice(format_args!("invalid field projection of SSA pair {:?}.{:?}", layout.ty, field)),
                 }
             }
             CPlaceInner::Addr(base, extra) => {
@@ -510,7 +510,7 @@ impl<'tcx> CPlace<'tcx> {
             ty::Array(elem_ty, _) => (fx.layout_of(*elem_ty), self.to_ptr()),
             ty::Slice(elem_ty) => (fx.layout_of(*elem_ty), self.to_ptr_unsized().0),
             ty::Str => (fx.layout_of(fx.tcx.types.u8), self.to_ptr_unsized().0),
-            _ => bug(format_args!("place_index on {:?}", self.layout.ty)),
+            _ => codegen_ice(format_args!("place_index on {:?}", self.layout.ty)),
         }
     }
 
@@ -578,7 +578,7 @@ pub(crate) fn codegen_field<'tcx>(
     // Unsized tail (dyn Trait): align the offset dynamically.
     let unaligned_offset = field_offset.bytes();
     let (_, mut unsized_align) = crate::base::size_and_align_of(fx, field_layout, extra);
-    let ptr = fx.ptr_ty();
+    let ptr = fx.pointer_type();
     if let ty::Adt(def, _) = layout.ty.kind()
         && let Some(packed) = def.repr().pack
     {
@@ -596,14 +596,14 @@ pub(crate) fn codegen_field<'tcx>(
 }
 
 #[track_caller]
-pub(crate) fn bug(args: std::fmt::Arguments<'_>) -> ! {
+pub(crate) fn codegen_ice(args: std::fmt::Arguments<'_>) -> ! {
     panic!("rustc_codegen_whizzler internal error: {}", args)
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     /// Converts `v` to IR type `ty` of the same size (bitcast for int<->float).
     pub fn bitcast_to(&mut self, v: Value, ty: Type) -> Value {
-        let from = self.bcx.ty(v);
+        let from = self.bcx.value_type(v);
         if from == ty {
             return v;
         }
@@ -619,7 +619,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     pub fn transmute_scalar(&mut self, v: Value, layout: TyAndLayout<'tcx>) -> Value {
         match layout.backend_repr {
             BackendRepr::Scalar(s) => {
-                let ty = self.scalar_ty(s);
+                let ty = self.scalar_type(s);
                 self.bitcast_to(v, ty)
             }
             _ => v,

@@ -464,7 +464,7 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn esc(s: &str) -> Cow<'_, str> {
+fn escape_manifest_field(s: &str) -> Cow<'_, str> {
     let mut chars = s.match_indices(['\\', '\n', '\t', '\r']).peekable();
     if chars.peek().is_none() {
         return Cow::Borrowed(s);
@@ -485,7 +485,7 @@ fn esc(s: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-pub(crate) fn unesc(s: &str) -> String {
+pub(crate) fn unescape_manifest_field(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_owned();
     }
@@ -663,10 +663,10 @@ pub struct Manifest {
 impl Manifest {
     pub fn to_text(&self) -> String {
         let mut s = String::from("whizzler-manifest\t1\n");
-        writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
+        writeln!(s, "crate\t{}", escape_manifest_field(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
         for (path, sha) in &self.inputs {
-            writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
+            writeln!(s, "in\t{sha}\t{}", escape_manifest_field(path)).unwrap();
         }
         for (name, value) in &self.env {
             match value {
@@ -674,16 +674,16 @@ impl Manifest {
                     // Older writers could mistake a literal backslash-n or
                     // backslash-r for a line break when reading rustc dep-info.
                     let kind = if v.contains(['\r', '\n']) { "env-multiline" } else { "env" };
-                    writeln!(s, "{kind}\t{}\t{}", esc(name), esc(v)).unwrap();
+                    writeln!(s, "{kind}\t{}\t{}", escape_manifest_field(name), escape_manifest_field(v)).unwrap();
                 }
-                None => writeln!(s, "unset\t{}", esc(name)).unwrap(),
+                None => writeln!(s, "unset\t{}", escape_manifest_field(name)).unwrap(),
             }
         }
         for o in &self.outputs {
-            writeln!(s, "out\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, esc(&o.rel)).unwrap();
+            writeln!(s, "out\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, escape_manifest_field(&o.rel)).unwrap();
         }
         if let Some((name, sha)) = &self.depinfo {
-            writeln!(s, "dep\t{sha}\t{}", esc(name)).unwrap();
+            writeln!(s, "dep\t{sha}\t{}", escape_manifest_field(name)).unwrap();
         }
         writeln!(s, "stderr\t{}\nstdout\t{}\nend", self.stderr, self.stdout).unwrap();
         s
@@ -700,22 +700,22 @@ impl Manifest {
         for line in lines {
             let mut fields = line.split('\t');
             match fields.next()? {
-                "crate" => m.crate_name = unesc(fields.next()?),
+                "crate" => m.crate_name = unescape_manifest_field(fields.next()?),
                 "created" => m.created = fields.next()?.parse().ok()?,
                 "ms" => m.compile_ms = fields.next()?.parse().ok()?,
                 "in" => {
                     let sha = fields.next()?;
-                    m.inputs.push((unesc(fields.next()?), sha.to_string()));
+                    m.inputs.push((unescape_manifest_field(fields.next()?), sha.to_string()));
                 }
                 kind @ ("env" | "env-multiline") => {
-                    let name = unesc(fields.next()?);
-                    let value = unesc(fields.next()?);
+                    let name = unescape_manifest_field(fields.next()?);
+                    let value = unescape_manifest_field(fields.next()?);
                     if kind == "env" && value.contains(['\r', '\n']) {
                         return None;
                     }
                     m.env.push((name, Some(value)));
                 }
-                "unset" => m.env.push((unesc(fields.next()?), None)),
+                "unset" => m.env.push((unescape_manifest_field(fields.next()?), None)),
                 "out" => {
                     let sha = fields.next()?.to_string();
                     let size = fields.next()?.parse().ok()?;
@@ -724,11 +724,11 @@ impl Manifest {
                         "1" => true,
                         _ => return None,
                     };
-                    m.outputs.push(Output { sha, size, exec, rel: unesc(fields.next()?) });
+                    m.outputs.push(Output { sha, size, exec, rel: unescape_manifest_field(fields.next()?) });
                 }
                 "dep" => {
                     let sha = fields.next()?;
-                    m.depinfo = Some((unesc(fields.next()?), sha.to_string()));
+                    m.depinfo = Some((unescape_manifest_field(fields.next()?), sha.to_string()));
                 }
                 "stderr" => m.stderr = fields.next()?.to_string(),
                 "stdout" => m.stdout = fields.next()?.to_string(),
@@ -1489,7 +1489,7 @@ impl Store {
         self.root.join("lto")
     }
 
-    fn tmp_path(&self) -> PathBuf {
+    fn temp_blob_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
     }
@@ -1614,7 +1614,7 @@ impl Store {
         if !fs::symlink_metadata(file).is_ok_and(|md| md.is_file()) {
             return false;
         }
-        let probe = self.tmp_path();
+        let probe = self.temp_blob_path();
         let cloned = self.with_store_parent(&probe, || clone_file(file, &probe)).is_ok();
         let _ = fs::remove_file(&probe);
         cloned
@@ -1711,7 +1711,7 @@ impl Store {
         if self.packed_present(sha) {
             return Ok(Method::Copy);
         }
-        let tmp = self.tmp_path();
+        let tmp = self.temp_blob_path();
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
@@ -1795,7 +1795,7 @@ impl Store {
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
-        let tmp = self.tmp_path();
+        let tmp = self.temp_blob_path();
         self.with_store_parent(&tmp, || clone_file(blob, &tmp))?;
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
@@ -2045,7 +2045,7 @@ impl Store {
     /// Writes `data` to a fresh private temporary file, then renames it over
     /// `dest`: readers see the old file or the whole new one.
     fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
-        let tmp = self.tmp_path();
+        let tmp = self.temp_blob_path();
         let result = self.with_store_parent(&tmp, || create_private_file(&tmp))
             .and_then(|mut file| file.write_all(data))
             .and_then(|()| self.with_store_parent(dest, || fs::rename(&tmp, dest)));
@@ -2260,7 +2260,7 @@ impl Store {
         // Whole-build replay records live beside `v1`; their blobs live in the
         // single `v1/blobs/` pool (legacy `replay/blobs/` entries, if any, are
         // still verified here).
-        let kept = crate::replay::kept(self.root.parent().unwrap_or(&self.root));
+        let kept = crate::replay::scan_replay_store(self.root.parent().unwrap_or(&self.root));
         for (path, name, _, _) in &kept.blobs {
             match crate::replay::blob_intact(path, name) {
                 Ok(true) => report.blobs_ok += 1,
@@ -2466,7 +2466,7 @@ impl Store {
         // Whole-build replay: a record ages from its last use (a replay touches it), and its blobs live in the
         // unified `v1/blobs/` pool so live replay SHAs stay protected during the single blob sweep below.
         let store_dir = self.root.parent().unwrap_or(&self.root);
-        let replay = crate::replay::kept(store_dir);
+        let replay = crate::replay::scan_replay_store(store_dir);
         let mut replay_named = std::collections::HashSet::new();
         for (path, used, len, shas) in replay.records {
             let age = now.duration_since(used).unwrap_or(Duration::ZERO);
@@ -2665,7 +2665,7 @@ pub struct GcReport {
     pub bytes_left: u64,
 }
 
-pub fn human(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= 1e9 {
         format!("{:.2} GB", b / 1e9)
@@ -3052,9 +3052,9 @@ mod tests {
     #[test]
     fn manifest_escaping_preserves_the_existing_wire_format() {
         let chars = "path/é\\n\n\t\rname";
-        assert_eq!(esc(chars), "path/é\\\\n\\n\\t\\rname");
-        assert_eq!(unesc(&esc(chars)), chars);
-        assert!(matches!(esc("src/lib.rs"), Cow::Borrowed(_)));
+        assert_eq!(escape_manifest_field(chars), "path/é\\\\n\\n\\t\\rname");
+        assert_eq!(unescape_manifest_field(&escape_manifest_field(chars)), chars);
+        assert!(matches!(escape_manifest_field("src/lib.rs"), Cow::Borrowed(_)));
     }
 
     #[test]

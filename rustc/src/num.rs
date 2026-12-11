@@ -5,9 +5,9 @@ use rustc_middle::mir::BinOp;
 use rustc_middle::ty::{self, Ty};
 
 use crate::base::{FunctionCx, type_sign};
-use crate::place::{CValue, bug};
+use crate::place::{CValue, codegen_ice};
 
-fn bin_op_to_intcc(op: BinOp, signed: bool) -> IntCC {
+fn bin_op_to_int_cond(op: BinOp, signed: bool) -> IntCC {
     match (op, signed) {
         (BinOp::Eq, _) => IntCC::Eq,
         (BinOp::Ne, _) => IntCC::Ne,
@@ -37,15 +37,15 @@ pub(crate) fn codegen_binop<'tcx>(
             let signed = type_sign(lty);
             let a = lhs.load_scalar(fx);
             let b = rhs.load_scalar(fx);
-            let v = fx.bcx.icmp(bin_op_to_intcc(bin_op, signed), a, b);
+            let v = fx.bcx.icmp(bin_op_to_int_cond(bin_op, signed), a, b);
             return CValue::by_val(v, fx.layout_of(fx.tcx.types.bool));
         }
         BinOp::Cmp if matches!(lty.kind(), ty::Bool | ty::Uint(_) | ty::Int(_) | ty::Char) => {
             let signed = type_sign(lty);
             let a = lhs.load_scalar(fx);
             let b = rhs.load_scalar(fx);
-            let gt = fx.bcx.icmp(bin_op_to_intcc(BinOp::Gt, signed), a, b);
-            let lt = fx.bcx.icmp(bin_op_to_intcc(BinOp::Lt, signed), a, b);
+            let gt = fx.bcx.icmp(bin_op_to_int_cond(BinOp::Gt, signed), a, b);
+            let lt = fx.bcx.icmp(bin_op_to_int_cond(BinOp::Lt, signed), a, b);
             let v = fx.bcx.isub(gt, lt);
             return CValue::by_val(v, fx.layout_of(fx.tcx.ty_ordering_enum(fx.mir.span)));
         }
@@ -59,14 +59,14 @@ pub(crate) fn codegen_binop<'tcx>(
                 BinOp::BitXor => fx.bcx.bxor(a, b),
                 BinOp::BitAnd => fx.bcx.band(a, b),
                 BinOp::BitOr => fx.bcx.bor(a, b),
-                _ => bug(format_args!("{bin_op:?} on bool")),
+                _ => codegen_ice(format_args!("{bin_op:?} on bool")),
             };
             CValue::by_val(v, fx.layout_of(fx.tcx.types.bool))
         }
         ty::Uint(_) | ty::Int(_) => codegen_int_binop(fx, bin_op, lhs, rhs),
         ty::Float(_) => codegen_float_binop(fx, bin_op, lhs, rhs),
         ty::RawPtr(..) | ty::FnPtr(..) => codegen_ptr_binop(fx, bin_op, lhs, rhs),
-        _ => bug(format_args!("{bin_op:?} on {lty:?}")),
+        _ => codegen_ice(format_args!("{bin_op:?} on {lty:?}")),
     }
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn codegen_int_binop<'tcx>(
     let signed = type_sign(lhs.layout().ty);
     let a = lhs.load_scalar(fx);
     let b = rhs.load_scalar(fx);
-    let ty = fx.bcx.ty(a);
+    let ty = fx.bcx.value_type(a);
     let op = match bin_op {
         BinOp::Add | BinOp::AddUnchecked => BinaryOp::Iadd,
         BinOp::Sub | BinOp::SubUnchecked => BinaryOp::Isub,
@@ -109,7 +109,7 @@ pub(crate) fn codegen_int_binop<'tcx>(
                 BinaryOp::Ushr
             }
         }
-        _ => bug(format_args!("int binop {bin_op:?}")),
+        _ => codegen_ice(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
     // On wasm32 the IR operation stays: `whizzler-wasm` calls the helper with
@@ -163,7 +163,7 @@ pub(crate) fn codegen_checked_int_binop<'tcx>(
         (BinOp::Sub, true) => OverflowOp::Ssub,
         (BinOp::Mul, false) => OverflowOp::Umul,
         (BinOp::Mul, true) => OverflowOp::Smul,
-        _ => bug(format_args!("checked {bin_op:?}")),
+        _ => codegen_ice(format_args!("checked {bin_op:?}")),
     };
     let (v, of) = fx.bcx.overflow(op, a, b);
     let out = fx.layout_of(Ty::new_tup(fx.tcx, &[lhs.layout().ty, fx.tcx.types.bool]));
@@ -179,7 +179,7 @@ pub(crate) fn codegen_saturating_int_binop<'tcx>(
     let signed = type_sign(lhs.layout().ty);
     let checked = codegen_checked_int_binop(fx, bin_op, lhs, rhs);
     let (val, of) = checked.load_scalar_pair(fx);
-    let ty = fx.bcx.ty(val);
+    let ty = fx.bcx.value_type(val);
     let r = rhs.load_scalar(fx);
     let (min, max) = int_min_max(fx, ty, signed);
     let v = match (bin_op, signed) {
@@ -240,7 +240,7 @@ fn quad_binop<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: BinOp, lhs: CValue<'t
         BinOp::Mul => "__multf3",
         BinOp::Div => "__divtf3",
         BinOp::Rem => "fmodf128",
-        _ => bug(format_args!("unsupported f128 operation {op:?}")),
+        _ => codegen_ice(format_args!("unsupported f128 operation {op:?}")),
     };
     let result = fx.create_stack_slot(16, 16);
     let out = result.get_addr(fx);
@@ -259,7 +259,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
     }
     let a = lhs.load_scalar(fx);
     let b = rhs.load_scalar(fx);
-    let ty = fx.bcx.ty(a);
+    let ty = fx.bcx.value_type(a);
     let v = match bin_op {
         BinOp::Add => fx.bcx.binary(BinaryOp::Fadd, a, b),
         BinOp::Sub => fx.bcx.binary(BinaryOp::Fsub, a, b),
@@ -288,7 +288,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
             let v = fx.bcx.fcmp(cc, a, b);
             return CValue::by_val(v, fx.layout_of(fx.tcx.types.bool));
         }
-        _ => bug(format_args!("float binop {bin_op:?}")),
+        _ => codegen_ice(format_args!("float binop {bin_op:?}")),
     };
     CValue::by_val(v, lhs.layout())
 }
@@ -307,7 +307,7 @@ fn codegen_ptr_binop<'tcx>(
             BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Ge | BinOp::Gt => {
                 let a = lhs.load_scalar(fx);
                 let b = rhs.load_scalar(fx);
-                let v = fx.bcx.icmp(bin_op_to_intcc(bin_op, false), a, b);
+                let v = fx.bcx.icmp(bin_op_to_int_cond(bin_op, false), a, b);
                 CValue::by_val(v, bool_layout)
             }
             BinOp::Offset => {
@@ -318,7 +318,7 @@ fn codegen_ptr_binop<'tcx>(
                 let base = lhs.load_scalar(fx);
                 CValue::by_val(fx.bcx.iadd(base, diff), lhs.layout())
             }
-            _ => bug(format_args!("{bin_op:?} on thin pointer")),
+            _ => codegen_ice(format_args!("{bin_op:?} on thin pointer")),
         }
     } else {
         let (lp, le) = lhs.load_scalar_pair(fx);
@@ -336,12 +336,12 @@ fn codegen_ptr_binop<'tcx>(
             }
             BinOp::Lt | BinOp::Le | BinOp::Ge | BinOp::Gt => {
                 let eq = fx.bcx.icmp(IntCC::Eq, lp, rp);
-                let cc = bin_op_to_intcc(bin_op, false);
+                let cc = bin_op_to_int_cond(bin_op, false);
                 let pc = fx.bcx.icmp(cc, lp, rp);
                 let ec = fx.bcx.icmp(cc, le, re);
                 fx.bcx.select(eq, ec, pc)
             }
-            _ => bug(format_args!("{bin_op:?} on wide pointer")),
+            _ => codegen_ice(format_args!("{bin_op:?} on wide pointer")),
         };
         CValue::by_val(v, bool_layout)
     }
@@ -350,7 +350,7 @@ fn codegen_ptr_binop<'tcx>(
 /// The C helpers take binary128 and i128 parameters in 16-byte indirect
 /// storage. A binary128 result uses sret, while an i128 result uses xmm0.
 fn quad_cast(fx: &mut FunctionCx<'_, '_, '_>, value: Value, signed: bool, to: Type, to_signed: bool) -> Value {
-    let from = fx.bcx.ty(value);
+    let from = fx.bcx.value_type(value);
     let by_ref = |fx: &mut FunctionCx<'_, '_, '_>, v| {
         let addr = fx.create_stack_slot(16, 16).get_addr(fx);
         fx.bcx.store(whizzler_ir::MemFlags::NOTRAP, v, addr, 0);
@@ -369,7 +369,7 @@ fn quad_cast(fx: &mut FunctionCx<'_, '_, '_>, value: Value, signed: bool, to: Ty
             (_, false) => (fx.bcx.int_cast(value, Type::I32, false), "__floatunsitf"),
         };
         let result = fx.create_stack_slot(16, 16).get_addr(fx);
-        fx.lib_call(name, &[Type::PTR, fx.bcx.ty(param)], &[], &[result, param]);
+        fx.lib_call(name, &[Type::PTR, fx.bcx.value_type(param)], &[], &[result, param]);
         return fx.bcx.load(Type::V128, whizzler_ir::MemFlags::NOTRAP, result, 0);
     }
     if to.is_float() {
@@ -420,7 +420,7 @@ pub(crate) fn int_or_float_cast(
     to: Type,
     to_signed: bool,
 ) -> Value {
-    let from_ty = fx.bcx.ty(from);
+    let from_ty = fx.bcx.value_type(from);
     if from_ty == Type::F16 && (to == Type::I128 || to == Type::V128) {
         let from = fx.bcx.unary(UnaryOp::FPromote, Type::F32, from);
         return int_or_float_cast(fx, from, from_signed, to, to_signed);
@@ -454,7 +454,7 @@ pub(crate) fn int_or_float_cast(
         }
         (false, true) => {
             if to == Type::I128 {
-                return float_to_i128_sat(fx, from, to_signed);
+                return float_to_i128_saturating(fx, from, to_signed);
             }
             if to.bits() < 32 {
                 // Saturate through i32, then clamp to the narrow range.
@@ -484,8 +484,8 @@ pub(crate) fn int_or_float_cast(
 }
 
 /// Saturating float -> i128/u128 conversion via compiler-builtins.
-fn float_to_i128_sat(fx: &mut FunctionCx<'_, '_, '_>, from: Value, signed: bool) -> Value {
-    let fty = fx.bcx.ty(from);
+fn float_to_i128_saturating(fx: &mut FunctionCx<'_, '_, '_>, from: Value, signed: bool) -> Value {
+    let fty = fx.bcx.value_type(from);
     let wasm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
     let raw = if crate::is_win64(&fx.tcx.sess.target) || wasm {
         fx.bcx.unary(if signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat }, Type::I128, from)

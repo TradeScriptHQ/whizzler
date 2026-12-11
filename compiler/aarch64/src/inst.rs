@@ -8,7 +8,7 @@
 
 use whizzler_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 
-use crate::regs::is_ra_preg;
+use crate::regs::is_allocatable_preg;
 
 /// Operand size of an integer instruction.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -755,7 +755,7 @@ impl MInst {
             }
         }
         let mut v = |r: &mut Reg, k: OperandKind| {
-            if r.is_virtual() || is_ra_preg(r.to_preg()) {
+            if r.is_virtual() || is_allocatable_preg(r.to_preg()) {
                 f(r, k)
             }
         };
@@ -976,7 +976,7 @@ impl MInst {
             }
         }
         let mut v = |r: Reg, k: OperandKind| {
-            if r.is_virtual() || is_ra_preg(r.to_preg()) {
+            if r.is_virtual() || is_allocatable_preg(r.to_preg()) {
                 f(r, k)
             }
         };

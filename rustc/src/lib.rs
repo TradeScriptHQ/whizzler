@@ -412,7 +412,7 @@ impl CodegenBackend for WhizzlerCodegenBackend {
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
-        let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
+        let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_micros()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         lto::relink_upstream_objects(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
@@ -614,7 +614,7 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
         h.finish()
     }
 
-    fn scan(data: &[u8], aliases: &mut Vec<Vec<u8>>, local_hashes: &mut Set<u64>) {
+    fn scan_object_text_symbols(data: &[u8], aliases: &mut Vec<Vec<u8>>, local_hashes: &mut Set<u64>) {
         let Ok(file) = object::File::parse(data) else { return };
         let mut seen: Set<(Option<object::SectionIndex>, u64)> = Set::default();
         for s in file.symbols() {
@@ -681,13 +681,13 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
         let mut local_hashes = Set::default();
         let Some(data) = map(path) else { return (aliases, local_hashes) };
         if !is_rlib {
-            scan(&data, &mut aliases, &mut local_hashes);
+            scan_object_text_symbols(&data, &mut aliases, &mut local_hashes);
         } else if let Ok(archive) = ArchiveFile::parse(&*data) {
             for member in archive.members().flatten() {
                 if member.name().ends_with(b".o")
                     && let Ok(obj) = member.data(&*data)
                 {
-                    scan(obj, &mut aliases, &mut local_hashes);
+                    scan_object_text_symbols(obj, &mut aliases, &mut local_hashes);
                 }
             }
         }
@@ -827,7 +827,7 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 #[allow(dead_code)]
-pub(crate) fn sym_name(s: Symbol) -> String {
+pub(crate) fn symbol_to_string(s: Symbol) -> String {
     s.as_str().to_string()
 }
 

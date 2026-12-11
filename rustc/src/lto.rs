@@ -172,7 +172,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     // What the program can run (LLVM's `globaldce` before `globalopt`): a
     // store in a function nothing calls (std's `set_output_capture`, for
     // the test harness) writes nothing.
-    let (live_f, live_d) = live(m);
+    let (live_f, live_d) = compute_live_symbols(m);
     // An address held in data can be loaded and written through.
     for (_, d) in datas.iter().enumerate().filter(|(i, _)| live_d[*i]) {
         for r in &d.relocs {
@@ -253,7 +253,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
 /// The functions and data the roots of a whole program reach (what
 /// another object can name, the personality routine, Mach-O
 /// initializers): through calls, addresses taken and relocations.
-fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
+fn compute_live_symbols(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
     use ir::{InstData, Linkage, Symbol};
     let decls = &m.decls;
     let mut live_f = vec![false; decls.funcs.len()];
@@ -420,7 +420,7 @@ fn bitcode_requested(sess: &rustc_session::Session) -> bool {
 /// way, without a word: under `whizzler`'s automatic mode and under `-C lto`
 /// (`WHIZZLER_LTO=1` asks for the step by name and fails instead).
 pub(crate) fn lenient() -> bool {
-    auto() || !enabled()
+    is_auto_mode() || !enabled()
 }
 
 /// `WHIZZLER_DYLIB_LTO=1`: a Rust `dylib` (with `WHIZZLER_LTO` on) links the
@@ -449,7 +449,7 @@ fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType) -> Exports {
 /// again), and an executable that cannot use it is built without a word.
 /// Only for the targets where the mode is measured and tested
 /// ([`auto_target`]); elsewhere `WHIZZLER_LTO=1` asks for it.
-pub(crate) fn auto() -> bool {
+pub(crate) fn is_auto_mode() -> bool {
     std::env::var("WHIZZLER_LTO").is_ok_and(|v| v == "auto")
 }
 
@@ -492,7 +492,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     if !asked || (!dev_lazy && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No) || tcx.sess.opts.incremental.is_some() {
         return Role::None;
     }
-    if auto() && !auto_target(&tcx.sess.target) {
+    if is_auto_mode() && !auto_target(&tcx.sess.target) {
         return Role::None;
     }
     if library {
@@ -516,7 +516,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     // A WebAssembly `cdylib` (a module whose exports JavaScript or a host
     // calls) is a whole program under the contract of its exports.
     let cdylib = types == [CrateType::Cdylib] && tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
-    if !dylib && !cdylib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
+    if !dylib && !cdylib && (types != [CrateType::Executable] || (is_auto_mode() && tcx.sess.opts.test)) {
         return Role::None;
     }
     let crate_type = if dylib { CrateType::Dylib } else if cdylib { CrateType::Cdylib } else { CrateType::Executable };
@@ -540,7 +540,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             // are other images, linked before this one: they resolve none
             // of its symbols, and it only declares theirs.
             Some(Linkage::Dynamic | Linkage::IncludedFromDylib) if dylib => continue,
-            Some(_) => return note(tcx, "a dependency is linked dynamically"),
+            Some(_) => return warn_lto_fallback(tcx, "a dependency is linked dynamically"),
         }
         let src = tcx.used_crate_source(cnum);
         let Some(rlib) = src.rlib.as_ref() else { continue };
@@ -550,7 +550,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
                 match assembly_helper(rlib, &ir, allow_helpers) {
                     Ok(Some(bytes)) => helpers.push(AssemblyHelper { module: ir.clone(), bytes }),
                     Ok(None) => {}
-                    Err(()) => return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
+                    Err(()) => return warn_lto_fallback(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
                 }
             }
             deps.push(ir);
@@ -563,7 +563,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     helpers.sort_unstable_by(|a, b| a.module.cmp(&b.module));
     if deps.is_empty() { return Role::None; }
     if let Some((_, name)) = boundaries.first().filter(|_| dylib || cdylib) {
-        return note(tcx, &format!("crate `{name}` has no whizzler IR"));
+        return warn_lto_fallback(tcx, &format!("crate `{name}` has no whizzler IR"));
     }
     // What the boundaries name stays what it is for them: a root of the walk that selects bodies, and never made
     // local. Their objects then find every function and static they reference in the program's one module, and
@@ -585,7 +585,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         for (rlib, name) in &boundaries {
             match undefined_symbols(rlib, tcx.sess.target.is_like_darwin) {
                 Some(found) => names.extend(found),
-                None => return note(tcx, &format!("crate `{name}` has no whizzler IR, and its objects cannot be read")),
+                None => return warn_lto_fallback(tcx, &format!("crate `{name}` has no whizzler IR, and its objects cannot be read")),
             }
         }
         Some(Exports::new(names))
@@ -668,7 +668,7 @@ fn stub_marker(name: &str) -> String {
 }
 
 /// See [`STUB`].
-pub(crate) fn stub() -> Option<String> {
+pub(crate) fn deferred_stub_marker() -> Option<String> {
     STUB.lock().unwrap().clone()
 }
 
@@ -687,7 +687,7 @@ pub(crate) fn reset_state() {
 
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
-    auto()
+    is_auto_mode()
         && deferred_target(&tcx.sess.target)
         && std::env::var_os("__WHIZZLER_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
@@ -896,7 +896,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     Ok(true)
 }
 
-fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
+fn warn_lto_fallback(tcx: TyCtxt<'_>, why: &str) -> Role {
     if lenient() {
         return Role::None;
     }
@@ -906,8 +906,8 @@ fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
 
 /// Writes `module` (with the names of the functions only Rust code
 /// references, and the ones assembly names) to `path`.
-pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
-    write_as(path, module, private, asm_syms, level, None).map(drop)
+pub(crate) fn write_sidecar_module(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
+    write_sidecar_module_for_target(path, module, private, asm_syms, level, None).map(drop)
 }
 
 fn module_identity_bin<'a>(
@@ -938,7 +938,7 @@ fn module_identity_bin<'a>(
 
 /// Return the identity to include in the archive symbol. The header also
 /// records the producer's target for native fallback.
-pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
+pub(crate) fn write_sidecar_module_for_target(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
     write_as_with_digest(path, module, private, asm_syms, level, deferred_target, false).map(|(id, _)| id)
 }
 
@@ -1447,7 +1447,7 @@ fn make_scans(files: Vec<Scan>) -> Scans {
 impl Scans {
     /// The nodes the program reaches: from the roots of the modules and
     /// from `own`, the names the executable's own module declares.
-    fn live(&self, own: &mut dyn Iterator<Item = &str>) -> Vec<bool> {
+    fn compute_live_symbols(&self, own: &mut dyn Iterator<Item = &str>) -> Vec<bool> {
         let mut live = vec![false; self.defs.len()];
         let mut work: Vec<u32> = Vec::new();
         for &r in &self.roots {
@@ -1483,7 +1483,7 @@ impl Scans {
     /// `WHIZZLER_LTO_PRUNE=1` takes this path whatever the size of the
     /// modules (see [`EAGER_MAX`]).
     fn load(self, own: &[&str], snapshot: Option<pruned::Location>) -> Result<Vec<Loaded>, String> {
-        let live = if crate::env_flag("WHIZZLER_LTO_NO_PRUNE") || crate::env_flag("WHIZZLER_LTO_NO_INTERNALIZE") { None } else { Some(self.live(&mut own.iter().copied())) };
+        let live = if crate::env_flag("WHIZZLER_LTO_NO_PRUNE") || crate::env_flag("WHIZZLER_LTO_NO_INTERNALIZE") { None } else { Some(self.compute_live_symbols(&mut own.iter().copied())) };
         self.parse(live, snapshot.map(|s| (s, pruned::root_key(own))))
     }
 
@@ -1605,7 +1605,7 @@ impl Request {
         let root = cache_root();
         if let Some(root) = &root {
             let object_hint = std::fs::read_to_string(hint_path(root, &hint)).ok();
-            let selection = std::fs::read_to_string(pruned::Location::hint(root, &program)).ok();
+            let selection = std::fs::read_to_string(pruned::Location::cache_generation_hint(root, &program)).ok();
             if (object_hint.is_some() || selection.is_some()) && let Some(key) = deps_key_of(&paths) {
                 if object_hint.as_deref() == Some(&key) {
                     return Fetched { deps_key: Some(key), inputs: Inputs::ObjectHint };
@@ -1638,7 +1638,7 @@ impl Fetch {
 static PROGRAM: crate::PerCompile<String> = crate::PerCompile::new();
 static HINT: crate::PerCompile<String> = crate::PerCompile::new();
 
-pub(crate) fn hint() -> &'static str {
+pub(crate) fn cache_generation_hint() -> &'static str {
     HINT.get().map_or("none", |h| h.as_str())
 }
 
@@ -1935,7 +1935,7 @@ pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut 
     if !drops_upstream_objects(sess) {
         return;
     }
-    let merged = crate::driver::merged();
+    let merged = crate::driver::merged_lto_module_paths();
     let mut rlibs: Vec<PathBuf> = Vec::new();
     for ty in info.crate_types.iter().filter(|t| **t != CrateType::Rlib) {
         let Some(list) = info.dependency_formats.get(ty) else { continue };

@@ -26,10 +26,10 @@ impl Lower<'_> {
                     syms.push(Some((target, offset)));
                 }
                 AsmArg::Reg(ty, p) => {
-                    if self.ty(a) != ty {
-                        return Err(CodegenError::Invalid(format!("inline assembly {desc}: operand type {}", self.ty(a))));
+                    if self.value_type(a) != ty {
+                        return Err(CodegenError::Invalid(format!("inline assembly {desc}: operand type {}", self.value_type(a))));
                     }
-                    let r = self.reg(a);
+                    let r = self.value_reg(a);
                     moves.push((Reg::preg(p), r, ty));
                     uses.insert(p);
                     syms.push(None);
@@ -54,7 +54,7 @@ impl Lower<'_> {
         let clobbers = d.clobbers.union(defs);
         self.c.asm_regs = self.c.asm_regs.union(clobbers).union(uses);
         self.c.has_calls |= d.stack;
-        let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true });
+        let info = self.push_call_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true });
         let idx = self.c.asm.len() as u32;
         self.c.asm.push((d.code, relocs));
         self.emit(MInst::Asm { idx, info });
@@ -62,7 +62,7 @@ impl Lower<'_> {
             if self.c.uses[r.index()] == 0 {
                 continue;
             }
-            let rd = self.vreg(r);
+            let rd = self.value_vreg(r);
             self.emit(copy_inst(ty, rd, Reg::preg(p)));
         }
         Ok(())

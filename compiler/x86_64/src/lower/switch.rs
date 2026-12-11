@@ -173,7 +173,7 @@ impl Lower<'_> {
         if !data.cases.iter().all(|c| args_of(c.1).is_some()) {
             return None;
         }
-        let (ranges, n) = self.switch_ranges(self.ty(arg), data, false, |_| {});
+        let (ranges, n) = self.switch_ranges(self.value_type(arg), data, false, |_| {});
         let (mut lo, hi) = (ranges.first()?.lo, ranges.last()?.hi);
         let span = hi - lo;
         if ranges.len() < 3 || (span >= 3 * n && span >= 64) || span >= 1 << 12 {
@@ -184,7 +184,7 @@ impl Lower<'_> {
         let mut edges: SmallVec<[&[Value]; 16]> = ranges.iter().map(|r| f.list(args_of(r.dest).unwrap())).collect();
         let shared = |edges: &[&[Value]], k: usize| edges.iter().all(|e| self.same_switch_arg(e[k], edges[0][k]));
         let table = |edges: &[&[Value]], k: usize| {
-            let ty = self.ty(edges[0][k]);
+            let ty = self.value_type(edges[0][k]);
             ty.is_int() && ty.bits() <= 64 && edges.iter().all(|e| self.iconst(e[k]).is_some())
         };
         let fits = |edges: &[&[Value]]| (0..len).all(|k| shared(edges, k) || table(edges, k));
@@ -214,7 +214,7 @@ impl Lower<'_> {
         let mut bytes = 0;
         let mut args = SmallVec::new();
         for (k, &first) in edges[0].iter().enumerate() {
-            let ty = self.ty(first);
+            let ty = self.value_type(first);
             if !tables.contains(&k) {
                 args.push(self.iconst(first).map_or(TableArg::Value(f.resolve(first)), |c| TableArg::Const(ty, c)));
                 continue;
@@ -259,7 +259,7 @@ impl Lower<'_> {
         for &arg in &p.args {
             regs.push(match arg {
                 TableArg::Value(v) => RetArg::Value(v),
-                TableArg::Const(ty, c) => RetArg::Reg(self.load_const(op_sz(ty), c), ty),
+                TableArg::Const(ty, c) => RetArg::Reg(self.load_const(alu_size(ty), c), ty),
                 TableArg::Table(ty, start, len) => {
                     let rd = self.new_int();
                     let values = &self.c.table_values[start as usize..(start + len) as usize];
@@ -280,7 +280,7 @@ impl Lower<'_> {
             let regs: SmallVec<[Reg; 4]> = regs
                 .into_iter()
                 .map(|a| match a {
-                    RetArg::Value(v) => self.reg(v),
+                    RetArg::Value(v) => self.value_reg(v),
                     RetArg::Reg(r, _) => r,
                 })
                 .collect();
@@ -300,8 +300,8 @@ impl Lower<'_> {
 
     /// The selector zero extended to the size it is tested at.
     fn switch_selector(&mut self, arg: Value) -> (Reg, Sz) {
-        let sz = op_sz(self.ty(arg));
-        (if sz == Sz::Q { self.reg(arg) } else { self.ext32(arg, false) }, sz)
+        let sz = alu_size(self.value_type(arg));
+        (if sz == Sz::Q { self.value_reg(arg) } else { self.extend_to_32(arg, false) }, sz)
     }
 
     pub(super) fn lower_switch(&mut self, arg: Value, table: SwitchRef) {
@@ -310,7 +310,7 @@ impl Lower<'_> {
         let default = data.default;
         let pow2 = self.pow2_switch(arg, data);
         let mut discarded = SmallVec::<[BlockCall; 16]>::new();
-        let (ranges, n) = self.switch_ranges(self.ty(arg), data, pow2.is_some(), |d| discarded.push(d));
+        let (ranges, n) = self.switch_ranges(self.value_type(arg), data, pow2.is_some(), |d| discarded.push(d));
         for d in discarded {
             self.discard_switch_edge(d);
         }
@@ -328,9 +328,9 @@ impl Lower<'_> {
             Some(Pow2Sel::Count(count)) => {
                 // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.
                 self.consume(arg);
-                let rn = self.reg(count);
+                let rn = self.value_reg(count);
                 let rd = self.new_int();
-                let imm = self.ty(arg).bits() as i32 - 1;
+                let imm = self.value_type(arg).bits() as i32 - 1;
                 self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd, rn, imm });
                 (rd, Sz::L)
             }
@@ -372,7 +372,7 @@ impl Lower<'_> {
         if pow2_switch_off() {
             return None;
         }
-        let ty = self.ty(arg);
+        let ty = self.value_type(arg);
         if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
             return None;
         }
@@ -397,7 +397,7 @@ impl Lower<'_> {
             && !self.c.fused[d.index()]
             && let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *f.inst(d)
             && self.iconst(one) == Some(1)
-            && matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64)
+            && matches!(self.value_type(n), Type::I8 | Type::I16 | Type::I32 | Type::I64)
         {
             let n = f.resolve(n);
             self.c.uses[n.index()] += 1;
@@ -493,9 +493,9 @@ impl Lower<'_> {
             self.edge_target(ranges[j].dest)
         } else {
             if guard.is_some() {
-                self.dup_args(default);
+                self.bump_edge_arg_uses(default);
             }
-            self.edge_target_ex(default, guard.is_some())
+            self.edge_target_with_force(default, guard.is_some())
         };
         self.bit_test(mask, (hi - base) as u32, idx);
         self.emit(MInst::CondBr { cc: Cc::B, taken: dest, not_taken: miss });
@@ -510,9 +510,9 @@ impl Lower<'_> {
         let guard = (!exhaustive).then(|| self.switch_guard(idx, sz, span, default, holes));
         let miss = if holes {
             if guard.is_some() {
-                self.dup_args(default);
+                self.bump_edge_arg_uses(default);
             }
-            self.edge_target_ex(default, guard.is_some())
+            self.edge_target_with_force(default, guard.is_some())
         } else {
             if exhaustive {
                 self.discard_switch_edge(default);
@@ -534,7 +534,7 @@ impl Lower<'_> {
     /// Split the bounds check from the indexed dispatch: a bit test wraps
     /// its index and table loads must stay within the table.
     fn switch_guard(&mut self, idx: Reg, sz: Sz, span: u64, default: BlockCall, split: bool) -> (u32, Vec<MInst>) {
-        let taken = self.edge_target_ex(default, split);
+        let taken = self.edge_target_with_force(default, split);
         let dispatch = self.new_mblock_id();
         self.cmp_imm(idx, span, sz);
         self.emit(MInst::CondBr { cc: Cc::A, taken, not_taken: dispatch });
@@ -543,7 +543,7 @@ impl Lower<'_> {
 
     fn finish_switch_guard(&mut self, guard: Option<(u32, Vec<MInst>)>, args: (u32, u32)) {
         if let Some((dispatch, cur)) = guard {
-            self.push_aux(dispatch, args);
+            self.finish_aux_block(dispatch, args);
             self.c.cur = cur;
         }
     }
@@ -571,7 +571,7 @@ impl Lower<'_> {
             let cc = self.switch_test(sel, sz, test);
             self.emit(MInst::CondBr { cc, taken, not_taken });
             if let Some(saved) = saved {
-                self.push_aux(id, (0, 0));
+                self.finish_aux_block(id, (0, 0));
                 self.c.cur = saved;
             }
         }
@@ -602,10 +602,10 @@ impl Lower<'_> {
                 let t = self.edge_target(r.dest);
                 let next = if k + 1 == ranges.len() {
                     if *ndef > 0 {
-                        self.dup_args(default);
+                        self.bump_edge_arg_uses(default);
                     }
                     *ndef += 1;
-                    self.edge_target_ex(default, force)
+                    self.edge_target_with_force(default, force)
                 } else {
                     self.new_mblock_id()
                 };
