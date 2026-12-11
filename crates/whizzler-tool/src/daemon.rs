@@ -367,6 +367,21 @@ fn connect_or_spawn(whizzlerd: &Path, slot: &SlotLock) -> Option<UnixStream> {
     Some(stream)
 }
 
+/// Upper bound on file descriptors to mark `FD_CLOEXEC` when detaching a
+/// `whizzlerd` worker. Capped so high `RLIMIT_NOFILE` values (e.g. 1M in
+/// Linux containers) never make `pre_exec` slow.
+#[cfg(unix)]
+fn max_open_fd_limit() -> libc::c_int {
+    const FALLBACK: libc::c_int = 1024;
+    const CAP: libc::c_int = 8192;
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `rl` is a valid mutable `rlimit` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
+        return FALLBACK;
+    }
+    (rl.rlim_cur.min(CAP as libc::rlim_t) as libc::c_int).max(256)
+}
+
 /// Starts a detached `whizzlerd` listening on `sock_path` and connects to
 /// it, or says why it is not listening.
 #[cfg(unix)]
@@ -404,9 +419,17 @@ fn spawn_worker(whizzlerd: &Path, sock_path: &Path) -> Result<UnixStream, String
         }
     }
     // Detach into its own session so the warm worker survives after `whizzler build` exits.
+    // Mark all inherited FDs (> 2) close-on-exec so `whizzlerd` never holds Cargo jobserver
+    // pipes, scheduler lock files (`owner`/slots), or caller pipes open for its 300s idle
+    // lifetime. Using `F_SETFD`/`FD_CLOEXEC` (rather than `close`) preserves Rust's internal
+    // exec-error pipe, which already has `FD_CLOEXEC`.
+    let max_fd = max_open_fd_limit();
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setsid();
+            for fd in 3..max_fd {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             Ok(())
         });
     }
@@ -963,5 +986,63 @@ mod tests {
         handle.join().unwrap();
         assert!(!sock.exists(), "worker should have unlinked socket before EOF");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spawn_worker_closes_inherited_fds_before_exec() {
+        let dir = PathBuf::from(format!("/tmp/whizzler-tool-test-{}-cloexec", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("worker.pid");
+        let sock = dir.join("worker-0.sock");
+        let fake_whizzlerd = dir.join("fake-whizzlerd.sh");
+        fs::write(
+            &fake_whizzlerd,
+            format!("#!/bin/sh\necho $$ > '{}'\necho READY\nsleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_whizzlerd, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Simulate a non-CLOEXEC FD (like scheduler's `share_with_children` lock or
+        // Cargo's jobserver pipe) held by the wrapper when `spawn_worker` runs.
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        assert_eq!(unsafe { libc::fcntl(write_fd, libc::F_SETFD, 0) }, 0);
+
+        // `fake-whizzlerd.sh` prints READY without binding `sock`, so `spawn_worker`
+        // returns Err("cannot connect ...") while the detached child stays alive.
+        let res = spawn_worker(&fake_whizzlerd, &sock);
+        assert!(res.is_err(), "fake worker does not bind sock");
+
+        struct KillGroup(Option<libc::pid_t>);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // `spawn_worker` called `setsid()`, so `-pid` kills the whole session/group.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+            }
+        }
+        let child_pid = fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<libc::pid_t>().ok());
+        let _kill = KillGroup(child_pid);
+
+        // Close our write end; if the detached worker inherited `write_fd`, a
+        // non-blocking read on `read_fd` returns EAGAIN instead of 0 (EOF).
+        unsafe { libc::close(write_fd) };
+        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(read_fd) };
+
+        assert_eq!(
+            n, 0,
+            "detached worker inherited non-CLOEXEC write_fd (read returned {n}, err={err})"
+        );
+        drop(_kill);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
