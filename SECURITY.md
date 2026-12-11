@@ -1,33 +1,29 @@
-# Security policy
+# Security Policy
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
-Please do not open a public issue for a security problem.
+Do not open a public GitHub issue for security vulnerabilities.
 
-Report it privately through GitHub's
-[private vulnerability reporting](https://github.com/TradeScriptHQ/whizzler/security/advisories/new)
-("Report a vulnerability" on the repository's **Security** tab). Include:
+Report issues privately using GitHub's [private vulnerability reporting](https://github.com/TradeScriptHQ/whizzler/security/advisories/new) ("Report a vulnerability" under the repository's **Security** tab). Please include:
 
-- the affected component (`whizzler` CLI, `rustc_codegen_whizzler` plugin, a backend crate),
-- the whizzler commit or version and the host / target triple,
-- steps or a minimal input that reproduces it, and the impact you expect.
+- The affected component (`whizzler-tool` CLI, `whizzlerd` daemon, `rustc_codegen_whizzler` plugin, or a backend/object crate).
+- The `whizzler` version or commit hash and host/target triple.
+- Reproduction steps or a minimal test case, along with expected impact.
 
-You should get an acknowledgement within 7 days. Fixes are released on
-`main` and credited in the advisory unless you prefer to stay anonymous.
+Reports are acknowledged within 7 days. Fixes land on `main` and are credited in the advisory unless you request anonymity.
 
-## Supported versions
+## Supported Versions
 
-whizzler has no stable release line yet: only the latest `main` receives
-security fixes.
+Only the latest `main` branch receives security fixes.
 
 ## Scope
 
-In scope: miscompilations that break memory safety of safe Rust, the
-`whizzler` tool's handling of untrusted inputs (crate sources, `Cargo.toml`,
-registry and git data, archives), its local cache
-(`~/.whizzler`, the build store) and temporary files, and the loading of the
-codegen plugin.
+**In scope:**
+- Miscompilations that violate the memory safety of safe Rust.
+- Handling of untrusted repository inputs (`Cargo.toml`, crate sources, registry/git data, archives) in `whizzler-tool` and `whizzlerd`.
+- Integrity and isolation of `~/.whizzler`, the shared build store, upstream mirror ingestion, and temporary files.
+- Backend plugin verification and loading.
 
-Out of scope: code you explicitly ask whizzler to run (build scripts,
-proc-macros, tests), and anything requiring an already compromised user
-account.
+**Out of scope:**
+- Code you explicitly ask `whizzler` to execute (build scripts, proc-macros, tests).
+- Attacks that require an already compromised user account.
