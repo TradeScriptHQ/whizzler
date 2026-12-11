@@ -78,7 +78,18 @@ whizzler timings --release  # inspect per-crate store hits, phases, and critical
 | **1-line incremental edit** | `57.0 s` | **`22.2 – 26.9 s`** | **2.1 – 2.6×** |
 | **New worktree / `rm -rf target` (`uv` `--release`)** | `452.8 s` | **`0.02 – 0.36 s`** | **>1,000×** |
 
-> **Generated code speed vs LLVM:** On single-file `ripgrep` release scans (565 MB file, Apple M4 Pro), `whizzler`'s LLVM-free backend now runs **10.7% faster** on literal search (`80.7 ms` vs `90.4 ms`), **23.3% faster** on pure no-match scans (`78.8 ms` vs `102.7 ms`), and **23.8% faster** on alternations (`168.2 ms` vs `220.7 ms`), with bit-identical output across all 10 workloads. Need LLVM's backend for a specific target or workload? Pass `--llvm` and keep the shared store.
+### Generated Code Speed — `ripgrep 16.0.0` (565 MB file, Apple M4 Pro)
+> Release binary runtime (`rg` compiled by `cargo --release` vs `whizzler --release`, median of 10 runs, bit-identical output on every workload).
+
+| Search Workload | `cargo` (LLVM) | `whizzler` | Speedup |
+|---|---:|---:|---:|
+| **Alternation (`unsafe\|unwrap\|expect\|panic!`)** | `220.7 ms` | **`168.2 ms`** | **23.8% faster** |
+| **No match (pure scan)** | `102.7 ms` | **`78.8 ms`** | **23.3% faster** |
+| **Literal (`PhantomData`)** | `90.4 ms` | **`80.7 ms`** | **10.7% faster** |
+| **Class regex (`[A-Z][a-z]+Error\b`)** | `158.9 ms` | **`149.8 ms`** | **5.7% faster** |
+| **Multi-file regex (`-n` over Rust std tree)** | `65.0 ms` | **`64.0 ms`** | **1.5% faster** |
+
+Need LLVM's backend for a specific target or workload? Pass `--llvm` and keep `whizzler`'s shared store and replay cache.
 
 ---
 
