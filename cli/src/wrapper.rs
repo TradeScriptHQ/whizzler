@@ -3684,10 +3684,42 @@ fn delta_sidecar(rlib: &Path, ext: &str) -> PathBuf {
     delta_dir_for(rlib).join(format!("{name}.whizzler-delta.{ext}"))
 }
 
-/// CoW baseline backup for an rlib (`ext`: `rlib`, `rmeta`, `d`) in `<profile>/.whizzler-delta/`.
+/// CoW baseline backup for an rlib (`ext`: `rlib`, `rmeta`, `d`) in `<profile>/.whizzler-delta/`,
+/// and (`ext`: `abi`) the identity of the `.whizzler-abi` they were saved with ([`baselines_match_abi`]).
 fn delta_base_path(rlib: &Path, ext: &str) -> PathBuf {
     let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
     delta_dir_for(rlib).join(format!("{name}.whizzler-base-{ext}"))
+}
+
+/// The `.whizzler-abi` that `whizzlerd` compares a delta against (`delta.rs`).
+fn delta_abi_path(rlib: &Path) -> PathBuf {
+    let name = rlib.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
+    delta_dir_for(rlib).join(format!("{name}.whizzler-abi"))
+}
+
+/// Which `.whizzler-abi` is on disk. `delta.rs` writes a new file on every miss, so this
+/// changes even when its contents do not.
+fn abi_identity(rlib: &Path) -> Option<String> {
+    let meta = fs::metadata(delta_abi_path(rlib)).ok()?;
+    let modified = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let file = String::new();
+    Some(format!("{file}:{}:{modified}", meta.len()))
+}
+
+/// Whether the baselines were saved with the `.whizzler-abi` on disk now. The worker writes
+/// that file on a miss, but this wrapper saves the baselines only once the compile returns: a
+/// build stopped in between (a dev loop that kills `whizzler build` when a file changes) leaves
+/// a new `.whizzler-abi` beside the previous compile's baselines. Every delta from then on
+/// would restore that older `.rmeta` and `.rlib`, and the crates that depend on it fail
+/// (E0463, "can't find crate", once a dependency's hash has changed).
+fn baselines_match_abi(rlib: &Path) -> bool {
+    abi_identity(rlib).is_some_and(|abi| fs::read_to_string(delta_base_path(rlib, "abi")).is_ok_and(|stamp| stamp == abi))
 }
 
 fn cow_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -3713,21 +3745,39 @@ fn cow_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     fs::copy(src, dst).map(|_| ())
 }
 
-fn save_delta_baselines(inv: &Invocation, rlib: &Path) {
+/// Keeps the unit's outputs as the baseline of its next delta, stamped with the `.whizzler-abi`
+/// that describes them. `abi_before`: the [`abi_identity`] before this compile. A compile through
+/// the worker's full path wrote a new one; one that left it alone (rustc without the worker, or
+/// outputs taken from the store) is not described by it, so it goes, and the next delta request
+/// compiles in full and writes both again.
+fn save_delta_baselines(inv: &Invocation, rlib: &Path, abi_before: Option<&str>) {
+    let stamp = delta_base_path(rlib, "abi");
+    let _ = fs::remove_file(&stamp);
     let _ = fs::create_dir_all(delta_dir_for(rlib));
+    let mut saved = true;
     for (emit, path) in delta_outputs(inv, rlib) {
-        if path.is_file() {
-            let ext = match emit {
-                "dep-info" => "d",
-                "metadata" => "rmeta",
-                _ => "rlib",
-            };
-            let _ = cow_clone_file(&path, &delta_base_path(rlib, ext));
+        let ext = match emit {
+            "dep-info" => "d",
+            "metadata" => "rmeta",
+            _ => "rlib",
+        };
+        saved &= path.is_file() && cow_clone_file(&path, &delta_base_path(rlib, ext)).is_ok();
+    }
+    match abi_identity(rlib) {
+        Some(abi) if saved && abi_before != Some(abi.as_str()) => {
+            let _ = fs::write(&stamp, abi);
         }
+        Some(_) => {
+            let _ = fs::remove_file(delta_abi_path(rlib));
+        }
+        None => {}
     }
 }
 
 fn restore_delta_baselines(inv: &Invocation, rlib: &Path) -> bool {
+    if !baselines_match_abi(rlib) {
+        return false;
+    }
     for (emit, path) in delta_outputs(inv, rlib) {
         let ext = match emit {
             "dep-info" => "d",
@@ -3962,6 +4012,14 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         let started = SystemTime::now();
         let clock = Instant::now();
         let delta = delta_rlib(inv, uses_whizzler, clippy, std::env::var_os("WHIZZLER_DELTA").as_deref());
+        // Baselines the `.whizzler-abi` does not describe are never restored; without that file
+        // the worker compiles this one in full and writes it again, and the baselines follow.
+        if let Some(rlib) = delta.as_deref()
+            && !baselines_match_abi(rlib)
+        {
+            let _ = fs::remove_file(delta_abi_path(rlib));
+        }
+        let abi_before = delta.as_deref().and_then(abi_identity);
         let attempt = delta.as_deref().and_then(|rlib| try_delta(inv, compiler, rargs, &extra, sdkroot, bootstrap, rlib));
         let hit = attempt.as_ref().is_some_and(|(_, _, hit)| *hit);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3987,7 +4045,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         if !hit && let Some(rlib) = inv.rlib_path() {
             remove_delta_sidecars(&rlib);
             if run.as_ref().is_ok_and(|(e, ..)| e.code == Some(0)) && delta.is_some() {
-                save_delta_baselines(inv, &rlib);
+                save_delta_baselines(inv, &rlib, abi_before.as_deref());
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 {
                     let dep_info = inv.out_dir.join(format!("{}.d", inv.output_stem()));
@@ -4120,10 +4178,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         let _ = fs::remove_file(delta_dir_for(artifact).join(format!("{name}.whizzler-abi")));
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let cold_abi_before = cold_delta_rlib.as_deref().and_then(abi_identity);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let record_cold_fast_edit = || {
         if let Some(ref artifact) = cold_delta_rlib {
             if artifact.extension().and_then(|e| e.to_str()) == Some("rlib") {
-                save_delta_baselines(inv, artifact);
+                save_delta_baselines(inv, artifact, cold_abi_before.as_deref());
             }
             let name = artifact.file_name().and_then(|n| n.to_str()).unwrap_or("lib");
             let abi_file = delta_dir_for(artifact).join(format!("{name}.whizzler-abi"));
@@ -5565,6 +5625,70 @@ mod tests {
         assert!(rlib.is_file());
         assert!(!delta_sidecar(&rlib, "o").exists());
         assert!(!delta_sidecar(&rlib, "roots").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baselines_are_restored_only_with_the_abi_they_were_saved_with() {
+        let dir = std::env::temp_dir().join(format!("whizzler-delta-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("debug").join("build").join("foo").join("abc").join("out");
+        fs::create_dir_all(&out).unwrap();
+        let cmd = format!(
+            "--crate-name foo --crate-type lib src/lib.rs --emit=dep-info,metadata,link -C metadata=abc \
+             -C extra-filename=-abc --out-dir {} -C incremental=/t/incremental",
+            out.display()
+        );
+        let inv = parse_invocation(&cmd).unwrap();
+        let rlib = inv.rlib_path().unwrap();
+        let rmeta = out.join("libfoo-abc.rmeta");
+        let compile = |version: &str| {
+            for (_, path) in delta_outputs(&inv, &rlib) {
+                fs::write(path, version).unwrap();
+            }
+        };
+        // What `delta.rs` does on a miss: a new file over the old one.
+        let worker_writes_abi = |version: &str| {
+            let tmp = dir.join("abi.tmp");
+            fs::write(&tmp, version).unwrap();
+            fs::rename(&tmp, delta_abi_path(&rlib)).unwrap();
+        };
+        fs::create_dir_all(delta_dir_for(&rlib)).unwrap();
+
+        // A full compile through the worker: it writes the `.whizzler-abi`, then this wrapper keeps the outputs.
+        let before = abi_identity(&rlib);
+        worker_writes_abi("abi 1");
+        compile("v1");
+        save_delta_baselines(&inv, &rlib, before.as_deref());
+        assert!(baselines_match_abi(&rlib));
+        fs::remove_file(&rmeta).unwrap();
+        assert!(restore_delta_baselines(&inv, &rlib));
+        assert_eq!(fs::read(&rmeta).unwrap(), b"v1");
+
+        // The next build is killed after the worker wrote its `.whizzler-abi` and before the
+        // outputs were kept: the v1 baselines must not come back with it.
+        worker_writes_abi("abi 2");
+        assert!(!baselines_match_abi(&rlib));
+        fs::remove_file(&rmeta).unwrap();
+        assert!(!restore_delta_baselines(&inv, &rlib));
+        assert!(!rmeta.exists());
+
+        // The full compile after it writes both again.
+        let before = abi_identity(&rlib);
+        worker_writes_abi("abi 2");
+        compile("v2");
+        save_delta_baselines(&inv, &rlib, before.as_deref());
+        fs::remove_file(&rmeta).unwrap();
+        assert!(restore_delta_baselines(&inv, &rlib));
+        assert_eq!(fs::read(&rmeta).unwrap(), b"v2");
+
+        // rustc without the worker leaves the `.whizzler-abi` alone, and it does not describe the
+        // new outputs: it goes, so the next delta request compiles in full.
+        let before = abi_identity(&rlib);
+        compile("v3");
+        save_delta_baselines(&inv, &rlib, before.as_deref());
+        assert!(!delta_abi_path(&rlib).exists());
+        assert!(!baselines_match_abi(&rlib));
         let _ = fs::remove_dir_all(&dir);
     }
 

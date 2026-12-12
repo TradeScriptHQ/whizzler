@@ -612,7 +612,7 @@ fn fail_delta_closed(delta_rlibs: &[PathBuf], session: Option<&Path>) -> i32 {
         let _ = fs::remove_file(delta_obj_path(rlib));
         let _ = fs::remove_file(delta_roots_path(rlib));
         let _ = fs::remove_file(delta_abi_path(rlib));
-        for ext in ["rlib", "rmeta", "d"] {
+        for ext in ["rlib", "rmeta", "d", "abi"] {
             let _ = fs::remove_file(delta_sidecar_path(rlib, &format!("whizzler-base-{ext}")));
         }
         let _ = fs::remove_file(rlib);
