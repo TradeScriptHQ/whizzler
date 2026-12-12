@@ -4262,20 +4262,15 @@ fn emit_body(
                 if em.last_cmp == Some(mi) {
                     continue;
                 }
-                // Fold `tst rn, #mask; b.eq/b.ne` when `rn` holds a known constant.
+                // Fold terminal immediate compares after allocation and edge copies.
                 if i + 2 == mb.end
                     && skip_at == NONE
                     && bumped.is_none()
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                     && !edge_csel::has_selects(selects, i + 1)
-                    && let MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd, rn, bits } = mi
-                    && rd == zero_reg()
-                    && let Some(val) = em.constants.get(rn.to_preg())
-                    && let Some(mask) = decode_logical_imm(bits, sz)
-                    && let MInst::CondBr { kind: CondBrKind::Cond(c @ (Cond::Eq | Cond::Ne)), taken, not_taken } = lc.insts[i as usize + 1]
+                    && let MInst::CondBr { kind: CondBrKind::Cond(c), taken, not_taken } = lc.insts[i as usize + 1]
+                    && let Some(take) = constant_compare(&em.constants, mi, c)
                 {
-                    let masked = if sz == Size::W { (val as u32 & mask as u32) as u64 } else { val & mask };
-                    let take = if c == Cond::Eq { masked == 0 } else { masked != 0 };
                     let jump = MInst::Jump { target: if take { taken } else { not_taken } };
                     em.emit_inst(&jump, next, forward, &lc.jt_targets)?;
                     em.last_cmp = None;
@@ -4316,6 +4311,14 @@ fn emit_body(
                 // the index of a loop that starts at zero: one `cbz`.)
                 let (cmp, br) = (lc.insts[tb.start as usize], lc.insts[tb.end as usize - 1]);
                 if tb.end - tb.start == 2
+                    && let MInst::CondBr { kind: CondBrKind::Cond(c), taken, not_taken } = br
+                    && let Some(take) = constant_compare(&em.constants, cmp, c)
+                {
+                    // Only this incoming edge has the known value. Keep the
+                    // original loop test for subsequent iterations.
+                    let jump = MInst::Jump { target: if take { taken } else { not_taken } };
+                    em.emit_inst(&jump, next, forward, &lc.jt_targets)?;
+                } else if tb.end - tb.start == 2
                     && let Some(z) = em.zero_test(&cmp, &br)
                 {
                     em.emit_inst(&z, next, forward, &lc.jt_targets)?;
@@ -4877,6 +4880,51 @@ fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool
         }
     }
     false
+}
+
+// Called for compares with a discarded destination only. In the immediate
+// SUBS encoding register 31 denotes SP, so never interpret it as zero.
+fn constant_compare(constants: &IntConstants, mi: MInst, cond: Cond) -> Option<bool> {
+    let (sz, lhs, rhs) = match mi {
+        MInst::AluRRImm12 { op: AluOp::Subs, sz, rn, imm, lsl12, .. } if rn != zero_reg() => {
+            (sz, constants.get(rn.to_preg())?, u64::from(imm) << if lsl12 { 12 } else { 0 })
+        }
+        MInst::AluRRImmLogic { op: AluOp::Ands, sz, rn, bits, .. }
+            if matches!(cond, Cond::Eq | Cond::Ne) =>
+        {
+            (sz, constants.get(rn.to_preg())? & decode_logical_imm(bits, sz)?, 0)
+        }
+        _ => return None,
+    };
+    compare_values(sz, lhs, rhs, cond)
+}
+
+fn compare_values(sz: Size, lhs: u64, rhs: u64, cond: Cond) -> Option<bool> {
+    let (a, b) = if sz == Size::W { (lhs as u32 as u64, rhs as u32 as u64) } else { (lhs, rhs) };
+    let signed = |v: u64| if sz == Size::W { v as i32 as i64 } else { v as i64 };
+    Some(match cond {
+        Cond::Eq => a == b,
+        Cond::Ne => a != b,
+        Cond::Hs => a >= b,
+        Cond::Lo => a < b,
+        Cond::Hi => a > b,
+        Cond::Ls => a <= b,
+        Cond::Ge => signed(a) >= signed(b),
+        Cond::Lt => signed(a) < signed(b),
+        Cond::Gt => signed(a) > signed(b),
+        Cond::Le => signed(a) <= signed(b),
+        _ => return None,
+    })
+}
+
+#[test]
+fn compare_respects_operand_width_and_signedness() {
+    assert_eq!(compare_values(Size::W, 1 << 32, 0, Cond::Eq), Some(true));
+    assert_eq!(compare_values(Size::W, 1 << 31, 32, Cond::Lt), Some(true));
+    assert_eq!(compare_values(Size::W, 1 << 31, 32, Cond::Lo), Some(false));
+    assert_eq!(compare_values(Size::X, 1 << 31, 32, Cond::Lt), Some(false));
+    assert_eq!(compare_values(Size::X, 0, 32, Cond::Ge), Some(false));
+    assert_eq!(compare_values(Size::X, 0, 32, Cond::Vs), None);
 }
 
 /// A flag-setting compare with no other effect.
@@ -5846,14 +5894,32 @@ impl Emitter<'_> {
         } else if (-256..256).contains(&off) {
             self.emit_word(enc_ldst_simm9(base_word, rt, base, off as i32));
         } else {
-            // (bit 26 set: rt is a SIMD&FP register, v17 does not clash.)
-            if (rt == 17 && base_word & (1 << 26) == 0) || base == 17 {
+            // (bit 26 set: rt is a SIMD&FP register, v16/v17 do not clash.)
+            let gpr = base_word & (1 << 26) == 0;
+            // Reuse a cached x17 (`page_base`) or x16 (`far_base`) if it
+            // already holds `base + b` within direct load/store reach.
+            for (rn, cached) in [(17, self.page_base), (16, self.far_base)] {
+                if !matches!(base, 16 | 17 | 31)
+                    && (!gpr || rt != rn)
+                    && let Some((b_reg, b)) = cached
+                    && b_reg == base
+                    && let Some(low) = off.checked_sub(b)
+                {
+                    let scaled = low >= 0 && low % size == 0 && low / size < 4096;
+                    if scaled || (-256..256).contains(&low) {
+                        self.emit_word(if scaled { enc_ldst_uimm(base_word, rt, rn, (low / size) as u32) }
+                            else { enc_ldst_simm9(base_word, rt, rn, low as i32) });
+                        return Ok(());
+                    }
+                }
+            }
+            if (rt == 17 && gpr) || base == 17 {
                 // x17 is the data or the base (a stack-to-stack move or a
                 // rematerialized constant, in a frame over 32 KB): the
                 // offset goes in x16, which may hold the scratch value of
                 // the same parallel move, so it is saved below sp around
                 // the access. (Lowering sp keeps the frame above it safe.)
-                if rt == 16 && base_word & (1 << 26) == 0 {
+                if rt == 16 && gpr {
                     return internal_err(format!("internal: x16 and x17 both taken in a large-offset access (off {off})"));
                 }
                 let off = if base == 31 { off + 16 } else { off };
@@ -5984,6 +6050,20 @@ impl Emitter<'_> {
         {
             self.emit_word(pair(rn, d as i32));
             return Ok(());
+        }
+        // Reuse a cached x16 (`far_base`) or x17 (`page_base`) if it already
+        // reaches this pair, avoiding a duplicate base materialization.
+        for (rn, cached) in [(16, self.far_base), (17, self.page_base)] {
+            if !matches!(base, 16 | 17 | 31)
+                && (fp || (r1 != rn && r2 != rn))
+                && let Some((b_reg, b)) = cached
+                && b_reg == base
+                && let Some(d) = off.checked_sub(b)
+                && pair_fits(d, size)
+            {
+                self.emit_word(pair(rn, d as i32));
+                return Ok(());
+            }
         }
         // Out of reach of direct addressing: from x16, when several pairs share it.
         if (base == 31 || (base != 16 && (fp || (r1 != 16 && r2 != 16))))

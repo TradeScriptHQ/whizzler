@@ -3467,7 +3467,10 @@ impl RegAllocator {
     /// nearest jump back to the loop's header (for an enclosing loop: past
     /// its end) by its distance from the header. Without this the value
     /// that a loop reads on every turn is the first one evicted in it, and
-    /// every back edge reloads it.
+    /// every back edge reloads it. If `it` has no such real use, fall back
+    /// to its next block-argument use after the current instruction so
+    /// loop-carried values passed on an edge do not get an infinite spill
+    /// distance.
     fn next_use_around(&self, it: &Interval, start: u32) -> u32 {
         let u = it.next_reg_use(&self.uses, start).unwrap_or(u32::MAX);
         let b = self.inst_block[(start / 2) as usize] as usize;
@@ -3490,6 +3493,12 @@ impl RegAllocator {
                 }
             }
             h = self.loop_parent[h as usize];
+        }
+        if u == u32::MAX
+            && !self.is_remat(it.vreg)
+            && let Some(&x) = it.uses(&self.uses).iter().find(|&&x| x & 1 == 0 && (x >> 1) > (start | 1))
+        {
+            return x >> 1;
         }
         u
     }
@@ -5254,6 +5263,101 @@ impl RegAllocator {
             k = e;
         }
         Ok(wide_scratch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_inst(f: &mut RaFunc, ops: &[(VReg, OperandKind)]) {
+        let start = f.operands.len() as u32;
+        for &(v, k) in ops {
+            f.operands.push(Operand::new(Reg::vreg(v), k));
+        }
+        f.add_inst(start, 0, NO_CLOBBER);
+    }
+
+    fn two_reg_env() -> RegEnv {
+        RegEnv {
+            allocatable: [vec![PReg(0), PReg(1)], Vec::new()],
+            callee_saved: PRegSet::EMPTY,
+            partially_saved: PRegSet::EMPTY,
+        }
+    }
+
+    #[test]
+    fn next_use_around_falls_back_to_non_current_block_arg() {
+        let mut f = RaFunc::default();
+        let init = f.new_vreg(RegClass::Int);
+        let init2 = f.new_vreg(RegClass::Int);
+        let both = f.new_vreg(RegClass::Int);
+        let loop_val = f.new_vreg(RegClass::Int);
+        let carried = f.new_vreg(RegClass::Int);
+        let sink = f.new_vreg(RegClass::Int);
+        let next_val = f.new_vreg(RegClass::Int);
+        let tmp = f.new_vreg(RegClass::Int);
+
+        // b0: insts 0..4, jumps to b1(init, init2, both) at pos 6.
+        f.begin_block();
+        add_inst(&mut f, &[(init, OperandKind::Def)]);
+        add_inst(&mut f, &[(init2, OperandKind::Def)]);
+        add_inst(&mut f, &[(both, OperandKind::Def)]);
+        add_inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(init);
+        f.add_arg(init2);
+        f.add_arg(both);
+
+        // b1 (loop header): insts 4..7, params (loop_val, carried, sink) at pos 8.
+        f.begin_block();
+        f.add_param(loop_val);
+        f.add_param(carried);
+        f.add_param(sink);
+        add_inst(
+            &mut f,
+            &[
+                (next_val, OperandKind::Def),
+                (loop_val, OperandKind::Use),
+                (carried, OperandKind::Use),
+                (sink, OperandKind::Use),
+            ],
+        );
+        add_inst(&mut f, &[(tmp, OperandKind::Def)]);
+        add_inst(&mut f, &[(tmp, OperandKind::Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+
+        // b2 (latch): insts 7..9, jumps to b1(next_val, carried, both) at pos 16.
+        f.begin_block();
+        add_inst(&mut f, &[]);
+        add_inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(next_val);
+        f.add_arg(carried);
+        f.add_arg(both);
+
+        // b3 (exit): inst 9, real use of `both` at pos 18.
+        f.begin_block();
+        add_inst(&mut f, &[(both, OperandKind::Use)]);
+
+        let env = two_reg_env();
+        let mut ra = RegAllocator::new();
+        ra.prepare(&f, &env).unwrap();
+        ra.find_loops(&f);
+        ra.build_copy_adjacency(f.vreg_class.len());
+        ra.build_intervals(&f, &env).unwrap();
+
+        let interval = |v: VReg| &ra.intervals[ra.vreg_interval[v.index()] as usize];
+        // Loop-carried value with no real use after start falls back to latch block arg.
+        assert_eq!(ra.next_use_around(interval(next_val), 11), 16);
+        // Current-instruction block-arg use is excluded (both even and odd positions).
+        assert_eq!(ra.next_use_around(interval(next_val), 16), u32::MAX);
+        assert_eq!(ra.next_use_around(interval(next_val), 17), u32::MAX);
+        // Real forward use takes precedence over an earlier block-arg use.
+        assert_eq!(ra.next_use_around(interval(both), 11), 18);
+        // Real loop-wraparound use takes precedence over a latch block-arg use.
+        assert_eq!(ra.next_use_around(interval(carried), 11), 18);
     }
 }
 

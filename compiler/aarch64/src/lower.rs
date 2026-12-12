@@ -1696,12 +1696,14 @@ impl<'a> Lower<'a> {
     /// and an `add` of two bounded values whose sum stays below the sign
     /// bit of the type (so neither is a negative constant `lower_addsub`
     /// turns into a `sub`, and the sum cannot wrap). Nothing else: not a
-    /// `sub` (it may go below zero), a `mul`, a left shift, a call result
-    /// or a parameter (except those `known_zext_base` / `zext_param`
-    /// prove). The narrow operations whose operand `lower_logic` or
-    /// `lower_addsub` may fold (`bnot`, `ishl`, rotations) are never
-    /// bounded themselves, so a folded operand never stands for a bounded
-    /// one; a narrow right shift is never folded (`shifted_operand`).
+    /// `sub` (it may go below zero), a `mul`, a call result or a parameter
+    /// (except those `known_zext_base` / `zext_param` prove), and only a
+    /// left shift by a nonzero constant whose shifted width stays within
+    /// the type (identical for standalone `lsl` and folded `, lsl #k`).
+    /// The other narrow operations whose operand `lower_logic` or
+    /// `lower_addsub` may fold (`bnot`, rotations) are never bounded
+    /// themselves, so a folded operand never stands for a bounded one;
+    /// a narrow right shift is never folded (`shifted_operand`).
     fn known_width(&self, v: Value, full: bool, depth: u32) -> u32 {
         let top = if full { 64 } else { 32 };
         let f = self.f;
@@ -1712,6 +1714,9 @@ impl<'a> Lower<'a> {
         }
         let b = ty.bits();
         if b < 64 && (if full { self.known_zext_base(v) } else { b < 32 && self.known_zext32_at(v, 3) }) {
+            if let Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v) {
+                return self.value_type(*arg).bits().min(top);
+            }
             return b.min(top);
         }
         let mut known = top;
@@ -1761,6 +1766,14 @@ impl<'a> Lower<'a> {
                     }
                     _ => top,
                 },
+                BinaryOp::Ishl if !full && b <= 32 => {
+                    // Both standalone and folded LSL read the low word.
+                    // Only infer a width if no bit escapes the IR type.
+                    let Some(k) = self.iconst(y) else { return known };
+                    let k = (k & (b as u64 - 1)) as u32;
+                    let width = w(x) + k;
+                    if k != 0 && width <= b { width } else { top }
+                }
                 // Narrow: a `csel` of the two operands extended to 32 bits
                 // (`extend_to_32`); wider: a `csel` / `csinc` / `csinv` picking one
                 // of the operands or the constant 0, 1, all ones.
@@ -2842,6 +2855,12 @@ impl<'a> Lower<'a> {
         // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
         // compare may itself be emitted later, at the branch that uses it:
         // nothing may write memory from the load to the end of the block.)
+        // Put an already zero-extended operand first so `rm`'s extension folds
+        // into `cmp` instead of emitting a separate `uxtb`/`uxth` for `rn`.
+        if !exact && !signed && self.iconst(b).is_none() && !self.known_zext32(a) && self.known_zext32(b) {
+            std::mem::swap(&mut a, &mut b);
+            cc = cc.swap();
+        }
         let ra = if !exact && self.is_range_check(cc, a, b) {
             self.value_reg(a)
         } else if signed
@@ -2872,13 +2891,17 @@ impl<'a> Lower<'a> {
             }
         }
         let rb = self.value_reg(b);
-        let ext = match (bits, signed) {
-            (8, false) => ExtOp::Uxtb,
-            (8, true) => ExtOp::Sxtb,
-            (16, false) => ExtOp::Uxth,
-            _ => ExtOp::Sxth,
-        };
-        self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zero_reg(), rn: ra, rm: rb, ext, amt: 0 });
+        if !signed && self.known_zext32(b) {
+            self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: zero_reg(), rn: ra, rm: rb });
+        } else {
+            let ext = match (bits, signed) {
+                (8, false) => ExtOp::Uxtb,
+                (8, true) => ExtOp::Sxtb,
+                (16, false) => ExtOp::Uxth,
+                _ => ExtOp::Sxth,
+            };
+            self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zero_reg(), rn: ra, rm: rb, ext, amt: 0 });
+        }
         int_cond(cc)
     }
 

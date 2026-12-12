@@ -300,6 +300,63 @@ impl State<'_> {
             facts.push((cc, k, at));
         }
     }
+    fn leaf_umax(&self, f: &Function, v: Value, cur: Block) -> u128 {
+        let v = f.resolve(v);
+        let full = mask(f.value_type(v), u128::MAX);
+        if let Some((_, c)) = iconst_of(f, v) { return c; }
+        let mut hi = full;
+        if self.const_rel_bloom & condition_bit(v) != 0 && let Some(facts) = self.const_rel.get(&v) {
+            for &(cc, k, at) in facts {
+                if self.dominates(at, cur) && k <= full && let Some((l, h)) = comparison_range(cc, k, full) && l <= h {
+                    hi = hi.min(h);
+                }
+            }
+        }
+        if matches!(f.value_inst_data(v), Some(InstData::Unary { op: UnaryOp::Uext, .. } | InstData::Binary { op: BinaryOp::Band, .. })) {
+            hi = hi.min(crate::instcombine::umax_upto(f, v, 0, 1));
+        }
+        hi
+    }
+    // Bound (index & mask) + zero_extend(max(floor, offset)), optionally
+    // biased down by a constant. Neither arithmetic step may wrap.
+    fn masked_sum_range(&self, f: &Function, x: Value, cur: Block) -> Option<(u128, u128)> {
+        let full = mask(f.value_type(x), u128::MAX);
+        let (sum, bias) = match unsigned_offset(f, x) {
+            Some((base, k)) if k != 0 => (base, full - k + 1),
+            _ => (x, 0),
+        };
+        let &InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = f.value_inst_data(sum)? else { return None };
+        for (idx, offset) in [(a, b), (b, a)] {
+            let idx = f.resolve(idx);
+            if !matches!(f.value_inst_data(idx), Some(InstData::Binary { op: BinaryOp::Band, .. })) {
+                continue;
+            }
+            let src = unsigned_source(f, f.resolve(offset));
+            let Some(&InstData::Binary { op: BinaryOp::Umax, args }) = f.value_inst_data(src) else { continue };
+            let floor = args.into_iter().filter_map(|v| iconst_of(f, f.resolve(v)).map(|(_, k)| k)).max()?;
+            let hi = self.leaf_umax(f, src, cur);
+            let idx_hi = self.leaf_umax(f, idx, cur);
+            if bias <= floor && floor <= hi && idx_hi <= full - hi {
+                return Some((floor - bias, idx_hi + hi - bias));
+            }
+        }
+        None
+    }
+
+    fn record_shifted_constant(&mut self, f: &Function, cc: IntCC, v: Value, k: u128, at: Block) {
+        if !matches!(cc, IntCC::Ult | IntCC::Ule) { return; }
+        let Some((base, off)) = unsigned_offset(f, v) else { return };
+        let full = mask(f.value_type(v), u128::MAX);
+        if k > full { return; }
+        let Some((_, upper)) = comparison_range(cc, k, full) else { return };
+        // (base - d) <= upper implies base <= d + upper only when
+        // translating the entire interval back cannot wrap.
+        let d = full - off + 1;
+        if let Some(hi) = d.checked_add(upper).filter(|&hi| hi < full) {
+            self.add_const_rel(IntCC::Ule, base, hi, at);
+        }
+    }
+
     fn query_constant(&self, f: &Function, cc: IntCC, x: Value, k: u128, cur: Block) -> Option<bool> {
         let max = mask(f.value_type(x), u128::MAX);
         // An unsigned query can use a zero extension's narrower source.
@@ -310,7 +367,11 @@ impl State<'_> {
         let bit = condition_bit(x);
         let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
         let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
-        if facts.is_none() && truth.is_none() {
+        let sum = match f.value_inst_data(x) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args }) if f.value_type(x).is_int() => Some(args),
+            _ => None,
+        };
+        if facts.is_none() && truth.is_none() && sum.is_none() {
             return None;
         }
         let yes = comparison_range(cc, k, max);
@@ -329,12 +390,21 @@ impl State<'_> {
         {
             return Some(result);
         }
-        for &(known, bound, blk) in facts? {
+        for &(known, bound, blk) in facts.into_iter().flatten() {
             if self.dominates(blk, cur)
                 && let Some(range) = comparison_range(known, bound, max)
                 && let Some(result) = decide(range)
             {
                 return Some(result);
+            }
+        }
+        if let Some([a, b]) = sum {
+            let (ah, bh) = (self.leaf_umax(f, a, cur), self.leaf_umax(f, b, cur));
+            if ah <= max - bh && let Some(answer) = decide((0, ah + bh)) {
+                return Some(answer);
+            }
+            if matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge) {
+                return self.masked_sum_range(f, x, cur).and_then(decide);
             }
         }
         None
@@ -428,6 +498,7 @@ impl State<'_> {
         let (ka, kb) = (iconst_of(f, a), iconst_of(f, b));
         let mut record_constant = |cc, original, source, k| {
             self.add_const_rel(cc, original, k, at);
+            self.record_shifted_constant(f, cc, source, k, at);
             if source != original && k <= mask(f.value_type(source), u128::MAX) {
                 self.add_const_rel(cc, source, k, at);
             }
@@ -512,6 +583,13 @@ impl State<'_> {
                 if f.value_type(p) == ty || !signed {
                     let (l, r) = comparison_sources(f, cc, lo, p);
                     self.add_rel(cc, l, r, at);
+                    // A bound derived from x < min(y, K) is also available
+                    // to interval queries, which index facts by x alone.
+                    if !signed && let Some((_, k)) = iconst_of(f, r)
+                        && k <= mask(f.value_type(l), u128::MAX)
+                    {
+                        self.add_const_rel(cc, l, k, at);
+                    }
                     if depth > 1 {
                         self.record_min_max(f, cc, l, r, at, depth - 1);
                     }
@@ -719,7 +797,7 @@ impl State<'_> {
     }
 
     fn query_cmp(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
-        if self.fact_conditions == 0 {
+        if self.fact_conditions == 0 && self.const_rel.is_empty() {
             return None;
         }
         let (a, b) = comparison_sources(f, cc, x, y);
@@ -970,6 +1048,34 @@ fn normalize(d: &mut InstData) -> bool {
         }
         _ => false,
     }
+}
+
+/// Reuse a dominating offset calculation: (a + b) + c becomes
+/// (a + c) + b. Integer addition wraps at the same width in either order.
+fn reassociate_iadd(f: &Function, st: &State<'_>, block: Block, key: InstData) -> Option<InstData> {
+    let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = key else { return None };
+    let (inner, c) = if iconst_of(f, x).is_some() { (y, x) } else { (x, y) };
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.value_inst_data(inner)? else { return None };
+    if iconst_of(f, c).is_none() || iconst_of(f, a).is_some() || iconst_of(f, b).is_some() {
+        return None;
+    }
+    // Only replace a local addition, and prefer an exact match.
+    let (_, ib) = *st.pure.get(&pack_pure_key(f.value_inst_data(inner)?)?)?;
+    if ib != block || st.pure.get(&pack_pure_key(&key)?).is_some_and(|&(_, pb)| st.dominates(pb, block)) {
+        return None;
+    }
+    for (base, index) in [(a, b), (b, a)] {
+        let mut probe = InstData::Binary { op: BinaryOp::Iadd, args: [base, c] };
+        normalize(&mut probe);
+        if let Some(&(prev, pb)) = st.pure.get(&pack_pure_key(&probe)?)
+            && pb != block && st.dominates(pb, block)
+        {
+            let mut rewritten = InstData::Binary { op: BinaryOp::Iadd, args: [f.first_result(prev), index] };
+            normalize(&mut rewritten);
+            return Some(rewritten);
+        }
+    }
+    None
 }
 
 pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
@@ -1224,6 +1330,19 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     st.record_condition(f, cond, then_dest.block == b, b, 3);
                 }
                 if !f.block_params(b).is_empty() && cfg.preds(b).len() >= 2 {
+                    // A merge is bounded only if every edge, including all
+                    // backedges, provides a bounded argument.
+                    if let Some(edges) = incoming_edges(f, cfg.preds(b), b) {
+                        for (k, &param) in f.block_params(b).iter().enumerate() {
+                            let ty = f.value_type(param);
+                            if !ty.is_int() || f.resolve(param) != param { continue; }
+                            let full = mask(ty, u128::MAX);
+                            let bound = merged_param_umax(f, cfg, &edges, k, ty, &mut 8);
+                            if bound < full {
+                                st.add_const_rel(IntCC::Ule, param, bound, b);
+                            }
+                        }
+                    }
                     st.record_inductive(f, cfg, dt, &mut joins, b);
                 }
                 if track_mem {
@@ -2129,6 +2248,33 @@ fn incoming_edges(f: &Function, preds: &[Block], b: Block) -> Option<JoinEdges> 
     Some(edges)
 }
 
+/// Follow forwarded parameters through nested joins. The shared budget
+/// limits both fan-out and cycles. Any unknown input gives the full range.
+fn merged_param_umax(
+    f: &Function, cfg: &whizzler_ir::analysis::Cfg, edges: &JoinEdges,
+    k: usize, ty: Type, budget: &mut usize,
+) -> u128 {
+    let full = mask(ty, u128::MAX);
+    if edges.is_empty() { return full; }
+    let mut hi = 0;
+    for &(_, t, e) in edges {
+        let Some(&raw) = f.list(edge(f, t, e).args).get(k) else { return full };
+        let arg = f.resolve(raw);
+        if f.value_type(arg) != ty { return full; }
+        let mut bound = crate::instcombine::umax_upto(f, arg, 0, 2);
+        if bound == full {
+            let ValueDef::Param(block, index) = f.value_def(arg) else { return full };
+            if *budget == 0 || Some(block) == f.entry_block() { return full; }
+            *budget -= 1;
+            let Some(inputs) = incoming_edges(f, cfg.preds(block), block) else { return full };
+            bound = merged_param_umax(f, cfg, &inputs, index as usize, ty, budget);
+            if bound == full { return full; }
+        }
+        hi = hi.max(bound);
+    }
+    hi
+}
+
 /// Loads at the start of a join whose location every way in has stored or
 /// loaded, while nothing of it was known at the immediate dominator:
 ///
@@ -2757,6 +2903,12 @@ fn process_block(
                     crate::alias::forget_shared();
                 }
             }
+            if let Some(rewritten) = reassociate_iadd(f, st, b, key) {
+                key = rewritten;
+                f.insts[inst.index()] = key;
+                crate::alias::forget_shared();
+                changed = true;
+            }
             // The sum, difference or product an overflow check above
             // already made (`checked_add` tests `add_with_overflow`, then
             // adds unchecked): that value, so the check and the result are
@@ -3118,3 +3270,240 @@ fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
     mem.push(m);
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whizzler_ir::builder::{FunctionBuilder, SsaState};
+
+    fn run_cse(f: &mut Function) {
+        let decls = ModuleDecls::default();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        run(f, &cx);
+        whizzler_ir::verify::verify_function(f, Some(&decls)).unwrap();
+    }
+
+    #[test]
+    fn reassociate_dominating_iadd() {
+        let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64]);
+        let mut f = Function::new("reassociate_dominating_iadd", sig);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let (entry, body) = (b.create_block(), b.create_block());
+        let base = b.append_block_param(entry, Type::I64);
+        let idx = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let adjusted = b.iadd_imm(base, -16);
+        b.jump(body, &[]);
+        b.switch_to_block(body);
+        let combined = b.iadd(base, idx);
+        let addr = b.iadd_imm(combined, -16);
+        b.ret(&[addr]);
+        b.finalize();
+
+        let decls = ModuleDecls::default();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(&mut f, &cx));
+        whizzler_ir::verify::verify_function(&f, Some(&decls)).unwrap();
+        let Some(&InstData::Binary { op: BinaryOp::Iadd, args }) = f.value_inst_data(addr) else {
+            panic!("expected iadd");
+        };
+        assert!(args == [adjusted, idx] || args == [idx, adjusted]);
+        assert!(!run(&mut f, &cx));
+    }
+
+    #[test]
+    fn masked_loop_bound_requires_every_edge() {
+        for masked in [false, true] {
+            let sig = Signature::new(&[Type::I64, Type::I8], &[Type::I8]);
+            let mut f = Function::new("unmasked_backedge", sig);
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+
+            let entry = b.create_block();
+            let header = b.create_block();
+            let exit = b.create_block();
+
+            let init = b.append_block_param(entry, Type::I64);
+            let cont = b.append_block_param(entry, Type::I8);
+            let p = b.append_block_param(header, Type::I64);
+
+            b.switch_to_block(entry);
+            let p0 = b.band_imm(init, 0x7fff);
+            b.jump(header, &[p0]);
+
+            b.switch_to_block(header);
+            let check = b.icmp_imm(IntCC::Uge, p, 0x8000);
+            let next = b.iadd_imm(p, 1);
+            let next = if masked { b.band_imm(next, 0x7fff) } else { next };
+            b.brif(cont, header, &[next], exit, &[]);
+
+            b.switch_to_block(exit);
+            b.ret(&[check]);
+            b.finalize();
+
+            run_cse(&mut f);
+            assert_eq!(iconst_of(&f, check), masked.then_some((Type::I8, 0)));
+        }
+    }
+
+    #[test]
+    fn adjacent_masked_sum_bounds() {
+        for floor in [0, 1] {
+            let mut f = Function::new("adjacent", Signature::new(&[Type::I64, Type::I32, Type::I32], &[Type::I8]));
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let check = b.create_block();
+            let exit = b.create_block();
+            let idx = b.append_block_param(entry, Type::I64);
+            let len = b.append_block_param(entry, Type::I32);
+            let raw = b.append_block_param(entry, Type::I32);
+            b.switch_to_block(entry);
+            let cap = b.iconst(Type::I32, 18);
+            let min = b.iconst(Type::I32, floor);
+            let limit = b.binary(BinaryOp::Umin, len, cap);
+            let off = b.binary(BinaryOp::Umax, min, raw);
+            let stop = b.icmp(IntCC::Ule, limit, off);
+            b.brif(stop, exit, &[], check, &[]);
+            b.switch_to_block(check);
+            let masked = b.band_imm(idx, 127);
+            let ext = b.unary(UnaryOp::Uext, Type::I64, off);
+            let sum = b.iadd(masked, ext);
+            let prev = b.iadd_imm(sum, -1);
+            let a = b.icmp_imm(IntCC::Ult, prev, 145);
+            let z = b.icmp_imm(IntCC::Ult, sum, 145);
+            let both = b.band(a, z);
+            b.ret(&[both]);
+            b.switch_to_block(exit);
+            b.ret(&[stop]);
+            b.finalize();
+            run_cse(&mut f);
+            assert_eq!(iconst_of(&f, a), (floor == 1).then_some((Type::I8, 1)));
+            assert_eq!(iconst_of(&f, z), Some((Type::I8, 1)));
+        }
+    }
+
+    #[test]
+    fn shifted_sum_bounds() {
+        for (off, guard_k, limit, expect) in [
+            (-1, 0x102, 0x8102, Some((Type::I8, 1))),
+            (-1, 0x102, 0x8101, None),
+            (1, 2, 0x8102, None),
+            (-1, -2, 0x8102, None),
+        ] {
+            let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I8]);
+            let mut f = Function::new("shifted_sum_bounds", sig);
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let (entry, then_b, else_b) = (b.create_block(), b.create_block(), b.create_block());
+            let (x, y) = (b.append_block_param(entry, Type::I64), b.append_block_param(entry, Type::I64));
+            b.switch_to_block(entry);
+            let shifted = b.iadd_imm(x, off);
+            let cond = b.icmp_imm(IntCC::Ult, shifted, guard_k);
+            b.brif(cond, then_b, &[], else_b, &[]);
+            b.switch_to_block(then_b);
+            let masked = b.band_imm(y, 0x7fff);
+            let sum = b.iadd(x, masked);
+            let check = b.icmp_imm(IntCC::Ult, sum, limit);
+            b.ret(&[check]);
+            b.switch_to_block(else_b);
+            b.ret(&[cond]);
+            b.finalize();
+            run_cse(&mut f);
+            assert_eq!(iconst_of(&f, check), expect);
+        }
+    }
+
+    #[test]
+    fn nested_param_merge_upper_bound() {
+        for masked in [false, true] {
+            let sig = Signature::new(&[Type::I64, Type::I8, Type::I8, Type::I8], &[Type::I8]);
+            let mut f = Function::new("nested_param_merge_upper_bound", sig);
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+
+            let entry = b.create_block();
+            let outer = b.create_block();
+            let inner = b.create_block();
+            let left = b.create_block();
+            let right = b.create_block();
+            let join = b.create_block();
+            let exit = b.create_block();
+
+            let x = b.append_block_param(entry, Type::I64);
+            let c1 = b.append_block_param(entry, Type::I8);
+            let c2 = b.append_block_param(entry, Type::I8);
+            let c3 = b.append_block_param(entry, Type::I8);
+            let v_outer = b.append_block_param(outer, Type::I64);
+            let v_inner = b.append_block_param(inner, Type::I64);
+            let v_join = b.append_block_param(join, Type::I64);
+
+            b.switch_to_block(entry);
+            let x0 = b.band_imm(x, 0x7fff);
+            b.jump(outer, &[x0]);
+
+            b.switch_to_block(outer);
+            b.jump(inner, &[v_outer]);
+
+            b.switch_to_block(inner);
+            let check = b.icmp_imm(IntCC::Ult, v_inner, 0x8000);
+            let m1 = b.band_imm(x, 0x7fff);
+            let m2 = if masked { b.band_imm(v_inner, 0x7fff) } else { b.iadd_imm(v_inner, 1) };
+            b.brif(c1, inner, &[m1], left, &[]);
+
+            b.switch_to_block(left);
+            b.brif(c2, join, &[m1], right, &[]);
+
+            b.switch_to_block(right);
+            b.jump(join, &[m2]);
+
+            b.switch_to_block(join);
+            b.brif(c3, outer, &[v_join], exit, &[]);
+
+            b.switch_to_block(exit);
+            b.ret(&[check]);
+            b.finalize();
+
+            run_cse(&mut f);
+            assert_eq!(iconst_of(&f, check), masked.then_some((Type::I8, 1)));
+        }
+    }
+
+    #[test]
+    fn cyclic_param_merge_fails_closed() {
+        let sig = Signature::new(&[Type::I64, Type::I8], &[Type::I8]);
+        let mut f = Function::new("cyclic_param_merge_fails_closed", sig);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+
+        let entry = b.create_block();
+        let a = b.create_block();
+        let c = b.create_block();
+        let exit = b.create_block();
+
+        let x = b.append_block_param(entry, Type::I64);
+        let cond = b.append_block_param(entry, Type::I8);
+        let pa = b.append_block_param(a, Type::I64);
+        let pc = b.append_block_param(c, Type::I64);
+
+        b.switch_to_block(entry);
+        let x0 = b.band_imm(x, 0x7fff);
+        b.jump(a, &[x0]);
+
+        b.switch_to_block(a);
+        let check = b.icmp_imm(IntCC::Ult, pa, 0x8000);
+        b.jump(c, &[pa]);
+
+        b.switch_to_block(c);
+        b.brif(cond, a, &[pc], exit, &[]);
+
+        b.switch_to_block(exit);
+        b.ret(&[check]);
+        b.finalize();
+
+        run_cse(&mut f);
+        assert_eq!(iconst_of(&f, check), None);
+    }
+
+}

@@ -181,6 +181,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "stack_color", run: stackcolor::run },
     Pass { name: "merge_tails", run: tailmerge::run },
+    Pass { name: "merge_brif", run: ifconv::merge_brif },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -293,7 +294,7 @@ impl Requirement {
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
-            "hoist" | "sink" | "merge_ends" | "merge_tails" => Self::ThreeBlocks,
+            "hoist" | "sink" | "merge_ends" | "merge_tails" | "merge_brif" => Self::ThreeBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
@@ -485,6 +486,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "stack_color",
             "merge_ends",
             "merge_tails",
+            "merge_brif",
             "layout",
             "compact",
         ],
@@ -548,6 +550,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "stack_color",
             "merge_ends",
             "merge_tails",
+            "merge_brif",
             "layout",
             "compact",
         ],
@@ -664,7 +667,7 @@ pub(crate) fn options() -> &'static Options {
                     "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
                         | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
-                        | "merge_tails" | "slice_cmp" | "append_copy"
+                        | "merge_tails" | "merge_brif" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
                 dirties_heap: !matches!(
@@ -672,7 +675,7 @@ pub(crate) fn options() -> &'static Options {
                     "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
                         | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
-                        | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
+                        | "merge_tails" | "merge_brif" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
                 ),
                 reads_attrs: matches!(

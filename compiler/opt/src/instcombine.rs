@@ -130,7 +130,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     // pre-passes apply, eliminating 3 full-function walks.
     let mut resolved = crate::util::pipe_operands_resolved(f);
     let mut has_v128_cand = false;
-    let mut has_bor64 = false;
+    let mut has_join_bor = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
     let has_call_indirect = std::cell::Cell::new(false);
@@ -142,7 +142,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                      resolved: bool,
                      check_pre: bool,
                      has_v128_cand: &mut bool,
-                     has_bor64: &mut bool,
+                     has_join_bor: &mut bool,
                      has_rem: &mut bool,
                      has_non_entry_int_param: &mut bool| {
         sc.uses.clear();
@@ -191,8 +191,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Binary { op, args: [a, b2] } => {
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
-                        } else if check_pre && run_vecload && op == BinaryOp::Bor && !*has_bor64 && f.value_type(a) == Type::I64 {
-                            *has_bor64 = true;
+                        } else if check_pre && run_vecload && op == BinaryOp::Bor && !*has_join_bor
+                            && matches!(f.value_type(a), Type::I16 | Type::I32 | Type::I64)
+                        {
+                            *has_join_bor = true;
                         }
                         bump!(a);
                         bump!(b2);
@@ -276,12 +278,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         }
     };
 
-    scan_uses(f, &mut sc, resolved, true, &mut has_v128_cand, &mut has_bor64, &mut has_rem, &mut has_non_entry_int_param);
+    scan_uses(f, &mut sc, resolved, true, &mut has_v128_cand, &mut has_join_bor, &mut has_rem, &mut has_non_entry_int_param);
     let mut pre_changed = false;
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
-    if has_bor64 && crate::vecload::join_words(f) {
+    if has_join_bor && crate::vecload::join_words(f) {
         pre_changed = true;
     }
     if has_non_entry_int_param && fold_ord_params(f) {

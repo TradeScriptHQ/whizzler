@@ -582,3 +582,161 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
         })
         .collect()
 }
+
+const MAX_BRIF_MERGE_INSTS: usize = 4;
+
+fn same_block_call(f: &Function, a: BlockCall, b: BlockCall) -> bool {
+    a.block == b.block && {
+        let (xa, xb) = (f.list(a.args), f.list(b.args));
+        xa.len() == xb.len() && xa.iter().zip(xb).all(|(&x, &y)| f.resolve(x) == f.resolve(y))
+    }
+}
+
+fn cheap_brif_merge_inst(f: &Function, i: Inst) -> Option<bool> {
+    match *f.inst(i) {
+        InstData::Iconst { ty, .. } if ty.is_int() && ty.bits() <= 64 => Some(false),
+        InstData::Unary { op: UnaryOp::Uext, ty, .. } if ty.is_int() && ty.bits() <= 64 => Some(true),
+        InstData::Binary { op: BinaryOp::Isub | BinaryOp::Band, args: [x, _] }
+            if f.value_type(x).is_int() && f.value_type(x).bits() <= 64 =>
+        {
+            Some(true)
+        }
+        InstData::Icmp { args: [x, _], .. } if f.value_type(x).is_int() && f.value_type(x).bits() <= 64 => Some(true),
+        _ => None,
+    }
+}
+
+/// Merge a raw integer `brif` and a single-predecessor parameterless middle
+/// block that exits to the same destination and arguments, forming
+/// `(raw == 0) | icmp` for conditional-compare (`ccmp`) lowering.
+pub fn merge_brif(f: &mut Function, _cx: &PassCtx) -> bool {
+
+    let Some(entry) = f.entry_block() else { return false };
+    if f.layout.len() < 3 {
+        return false;
+    }
+    let mut npreds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+        }
+    }
+    let mut uses: Option<Vec<u32>> = None;
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let h = f.layout[bi];
+        if h != entry && npreds[h.index()] == 0 {
+            continue;
+        }
+        let Some(t) = f.terminator(h) else { continue };
+        let InstData::Brif { cond: raw, then_dest, else_dest: exit_dest } = *f.inst(t) else { continue };
+        let mid = then_dest.block;
+        let exit = exit_dest.block;
+        if mid == entry || mid == h || mid == exit || exit == h {
+            continue;
+        }
+        if npreds[mid.index()] != 1 || f.blocks[mid.index()].cold {
+            continue;
+        }
+        if !f.block_params(mid).is_empty() || !f.list(then_dest.args).is_empty() {
+            continue;
+        }
+        let raw = f.resolve(raw);
+        if !matches!(f.value_inst_data(raw), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 64) {
+            continue;
+        }
+        let Some((&mid_term, mid_body)) = f.block_insts(mid).split_last() else { continue };
+        let InstData::Brif { cond: mid_cond, then_dest: mid_then, else_dest: cont_dest } = *f.inst(mid_term) else {
+            continue;
+        };
+        if cont_dest.block == mid || cont_dest.block == exit || !same_block_call(f, mid_then, exit_dest) {
+            continue;
+        }
+        let mid_cond = f.resolve(mid_cond);
+        let Some(mid_cmp_inst) = f.value_inst(mid_cond) else { continue };
+        if !matches!(*f.inst(mid_cmp_inst), InstData::Icmp { args: [x, _], .. } if f.value_type(x).is_int() && f.value_type(x).bits() <= 64) {
+            continue;
+        }
+        let mut cost = 0;
+        if !mid_body.contains(&mid_cmp_inst) || !mid_body.iter().all(|&i| {
+            let Some(count) = cheap_brif_merge_inst(f, i) else { return false };
+            cost += usize::from(count);
+            cost <= MAX_BRIF_MERGE_INSTS
+        }) {
+            continue;
+        }
+        // Only merge when the middle `icmp` is single-use so AArch64 can fuse it into `ccmp`.
+        let u = uses.get_or_insert_with(|| use_counts(f));
+        if u.get(mid_cond.index()).copied() != Some(1) {
+            continue;
+        }
+        let raw_ty = f.value_type(raw);
+        let mid_insts = std::mem::take(&mut f.blocks[mid.index()].insts);
+        let (&last, body) = mid_insts.split_last().unwrap();
+        let mut moved: Vec<Inst> = body.to_vec();
+        // Keep the (now unreachable) middle block well-formed until cleanup.
+        f.blocks[mid.index()].insts = vec![last];
+        drop_speculation_unsafe_flags(f, &moved);
+        let (zi, zv) = make_single_result_inst(f, InstData::Iconst { ty: raw_ty, imm: 0 }, raw_ty);
+        let (eqi, eqv) = make_single_result_inst(f, InstData::Icmp { cc: IntCC::Eq, args: [raw, zv] }, Type::I8);
+        let (bori, comb) = make_single_result_inst(f, InstData::Binary { op: BinaryOp::Bor, args: [eqv, mid_cond] }, Type::I8);
+        moved.push(zi);
+        moved.push(eqi);
+        moved.push(bori);
+        let insts = &mut f.blocks[h.index()].insts;
+        let term = insts.pop().unwrap();
+        insts.extend(moved);
+        insts.push(term);
+        f.insts[term.index()] = InstData::Brif { cond: comb, then_dest: exit_dest, else_dest: cont_dest };
+        npreds[mid.index()] = 0;
+        npreds[exit.index()] = npreds[exit.index()].saturating_sub(1);
+        changed = true;
+    }
+    if changed {
+        f.emit_order.clear();
+        remove_unreachable_blocks(f);
+        pipe_fast_mark_cfg_dirty();
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whizzler_ir::builder::{FunctionBuilder, SsaState};
+
+    #[test]
+    fn merge_load_guard_requires_same_exit_arguments_and_safe_body() {
+        for (different, store, expected) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let mut f = Function::new("guard", Signature::new(&[Type::I64, Type::I64], &[Type::I64]));
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let mid = b.create_block();
+            let cont = b.create_block();
+            let exit = b.create_block();
+            let addr = b.append_block_param(entry, Type::I64);
+            let limit = b.append_block_param(entry, Type::I64);
+            let result = b.append_block_param(exit, Type::I64);
+            b.switch_to_block(entry);
+            let raw = b.load(Type::I16, MemFlags::trusted(), addr, 0);
+            b.brif(raw, mid, &[], exit, &[limit]);
+            b.switch_to_block(mid);
+            if store {
+                b.store(MemFlags::trusted(), raw, addr, 0);
+            }
+            let wide = b.unary(UnaryOp::Uext, Type::I64, raw);
+            let cmp = b.icmp(IntCC::Ult, limit, wide);
+            b.brif(cmp, exit, &[if different { addr } else { limit }], cont, &[]);
+            b.switch_to_block(cont);
+            b.ret(&[wide]);
+            b.switch_to_block(exit);
+            b.ret(&[result]);
+            b.finalize();
+            let decls = ModuleDecls::default();
+            let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+            assert_eq!(merge_brif(&mut f, &cx), expected);
+            whizzler_ir::verify::verify_function(&f, None).unwrap();
+        }
+    }
+}
