@@ -32,6 +32,9 @@ struct DaemonCallbacks {
     started: Instant,
     #[cfg(unix)]
     early_reply: Option<std::os::unix::net::UnixStream>,
+    /// Set before any reply goes out, so [`watch_client`] lets the client hang up after it.
+    #[cfg(unix)]
+    answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     replied_early: bool,
 }
 
@@ -79,6 +82,7 @@ impl rustc_driver::Callbacks for DaemonCallbacks {
                     self.delta_hit = true;
                     #[cfg(unix)]
                     if let Some(mut stream) = self.early_reply.take() {
+                        self.answered.store(true, std::sync::atomic::Ordering::Release);
                         let _ = std::io::stdout().flush();
                         let _ = std::io::stderr().flush();
                         let ms = self.started.elapsed().as_secs_f64() * 1e3;
@@ -413,6 +417,7 @@ impl Drop for StdioRedirect {
 fn handle_compile(
     req: CompileRequest,
     #[cfg(unix)] early_reply: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)] answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (bool, i32, f64, bool, bool) {
     let t0 = Instant::now();
 
@@ -458,6 +463,8 @@ fn handle_compile(
             started: t0,
             #[cfg(unix)]
             early_reply,
+            #[cfg(unix)]
+            answered,
             replied_early: false,
         };
         let res = rustc_driver::catch_fatal_errors(|| {
@@ -495,6 +502,76 @@ fn handle_compile(
         }
         Err(_) => (false, 101, elapsed_ms, false, false),
     }
+}
+
+/// Whether the client at the other end of `stream` has hung up. Never blocks and never
+/// consumes what the client sent.
+#[cfg(unix)]
+fn client_hung_up(stream: &std::os::unix::net::UnixStream, wait_ms: libc::c_int) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut poll, 1, wait_ms) } <= 0 {
+        return false;
+    }
+    if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        return true;
+    }
+    let mut byte = 0u8;
+    let read = unsafe {
+        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+    };
+    match read {
+        0 => true,
+        n if n > 0 => {
+            // More than its request (no client sends that): look again after the wait
+            // instead of spinning on a socket that stays readable.
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms.max(0) as u64));
+            false
+        }
+        _ => {
+            let kind = std::io::Error::last_os_error().kind();
+            !matches!(kind, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
+        }
+    }
+}
+
+/// Stops this worker when the client of the compile it is running hangs up before the reply.
+///
+/// Every client (`whizzler build`'s rustc wrapper, the fast-edit bypass, `whizzler watch`)
+/// waits for the reply, so a hang-up before it means the client was killed: Ctrl-C, or a dev
+/// loop that restarts `whizzler build` when a file changes. rustc cannot be stopped partway,
+/// so the worker would finish the abandoned compile and keep writing into `target/` while
+/// the next build already runs (and that build's wrapper can take this slot, then wait behind
+/// it). The worker exits instead, taking the request's output files the client would have
+/// removed; the pool spawns a new worker on the slot's next request.
+#[cfg(unix)]
+fn watch_client(
+    stream: &std::os::unix::net::UnixStream,
+    answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    request_files: Vec<String>,
+    sock_path: PathBuf,
+) {
+    use std::sync::atomic::Ordering;
+    let Ok(stream) = stream.try_clone() else { return };
+    let _ = std::thread::Builder::new()
+        .name("whizzlerd-client".into())
+        .spawn(move || {
+            while !answered.load(Ordering::Acquire) {
+                if !client_hung_up(&stream, 100) {
+                    continue;
+                }
+                // A client may hang up once it has its reply, and only then.
+                if answered.load(Ordering::Acquire) {
+                    return;
+                }
+                for file in &request_files {
+                    let _ = std::fs::remove_file(file);
+                }
+                let _ = std::fs::remove_file(&sock_path);
+                unsafe { libc::_exit(0) };
+            }
+        });
 }
 
 #[cfg(unix)]
@@ -639,6 +716,7 @@ fn main() {
                     }
                     busy.store(true, Ordering::Relaxed);
                     let mut already_replied = false;
+                    let answered = std::sync::Arc::new(AtomicBool::new(false));
                     let reply = match CompileRequest::from_json(trimmed) {
                         Ok(req) => {
                             let early = if req.delta_rlib.is_some() {
@@ -646,8 +724,11 @@ fn main() {
                             } else {
                                 None
                             };
+                            let request_files =
+                                req.stdout_path.iter().chain(&req.stderr_path).cloned().collect();
+                            watch_client(reader.get_ref(), answered.clone(), request_files, sock_path.clone());
                             let (ok, exit_code, compile_ms, delta_hit, replied_early) =
-                                handle_compile(req, early);
+                                handle_compile(req, early, answered.clone());
                             already_replied = replied_early;
                             format!(
                                 "{{\"ok\":{ok},\"exit_code\":{exit_code},\"compile_ms\":{compile_ms:.2},\"delta_hit\":{delta_hit}}}\n"
@@ -658,6 +739,7 @@ fn main() {
                             format!("{{\"ok\":false,\"exit_code\":2,\"error\":{msg}}}\n")
                         }
                     };
+                    answered.store(true, Ordering::Release);
                     busy.store(false, Ordering::Relaxed);
                     last_activity.store(now_secs(), Ordering::Relaxed);
                     if !already_replied
@@ -678,4 +760,28 @@ fn main() {
 fn main() {
     eprintln!("whizzlerd is currently supported on Unix hosts only");
     std::process::exit(1);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::client_hung_up;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_client_has_hung_up_only_once_it_closes_its_end() {
+        let (worker, mut client) = UnixStream::pair().unwrap();
+        assert!(!client_hung_up(&worker, 0));
+        assert!(!client_hung_up(&worker, 20));
+
+        // Bytes from a client still connected are not a hang-up, and are left to be read.
+        client.write_all(b"PING\n").unwrap();
+        assert!(!client_hung_up(&worker, 0));
+        let mut line = [0u8; 5];
+        (&worker).read_exact(&mut line).unwrap();
+        assert_eq!(&line, b"PING\n");
+
+        drop(client);
+        assert!(client_hung_up(&worker, 100));
+    }
 }
